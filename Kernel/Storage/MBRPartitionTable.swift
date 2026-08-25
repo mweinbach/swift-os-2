@@ -294,7 +294,11 @@ enum SwiftOSABMediaLayout {
         guard let data = table.partition(at: 3) else {
             return .failure(.missingPartition(index: 3))
         }
-        guard selector.type == .fat12,
+        // Some Raspberry Pi 5 EEPROM releases discover the small FAT12
+        // selector only when its MBR type advertises FAT32 LBA. The MBR byte
+        // is a firmware hint, not filesystem proof: selector mutation still
+        // requires complete FAT12, rescue, and immutable-layout validation.
+        guard selector.type == .fat12 || selector.type == .fat32LBA,
               selector.isBootable,
               selector.range.startBlock == 1
         else {

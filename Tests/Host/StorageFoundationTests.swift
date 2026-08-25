@@ -418,6 +418,73 @@ struct StorageFoundationTests {
                 count: 200
             )
             value = device
+            guard case .table(let firmwareSelectorTable) =
+                    MBRPartitionDiscovery.read(
+                        from: &value,
+                        scratch: scratch
+                    )
+            else { fail("firmware-compatible selector MBR parsing") }
+            guard case .layout(let firmwareMedia) = SwiftOSABMediaLayout.select(
+                from: firmwareSelectorTable
+            )
+            else {
+                fail("firmware-compatible FAT32 LBA selector hint was rejected")
+            }
+            expect(
+                firmwareMedia.selector.type == .fat32LBA,
+                "firmware-compatible selector hint was not retained"
+            )
+            expect(
+                firmwareMedia.partition(for: .a).index == 1
+                    && firmwareMedia.partition(for: .b).index == 2
+                    && firmwareMedia.data.index == 3,
+                "firmware-compatible selector hint changed A/B ownership"
+            )
+            if case .layout = SwiftOSMediaLayout.select(
+                from: firmwareSelectorTable
+            ) {
+                fail("A/B selector hint was mistaken for legacy FAT32 media")
+            }
+
+            device.bytes[446] = 0
+            value = device
+            guard case .table(let nonbootableSelectorTable) =
+                    MBRPartitionDiscovery.read(
+                        from: &value,
+                        scratch: scratch
+                    )
+            else { fail("nonbootable firmware-selector MBR parsing") }
+            expect(
+                SwiftOSABMediaLayout.select(from: nonbootableSelectorTable)
+                    == .failure(.selectorMustBeBootableFAT),
+                "nonbootable firmware-compatible selector was accepted"
+            )
+
+            device.bytes[446] = 0x80
+            device.bytes[462] = 0x80
+            value = device
+            guard case .table(let bootablePayloadTable) =
+                    MBRPartitionDiscovery.read(
+                        from: &value,
+                        scratch: scratch
+                    )
+            else { fail("bootable payload MBR parsing") }
+            expect(
+                SwiftOSABMediaLayout.select(from: bootablePayloadTable)
+                    == .failure(.slotMustBeNonbootableFAT32(slot: .a)),
+                "firmware-compatible selector allowed a bootable payload"
+            )
+
+            device.bytes[462] = 0
+            writePartition(
+                to: device,
+                index: 0,
+                status: 0x80,
+                type: MBRPartitionType.fat32.rawValue,
+                start: 1,
+                count: 9
+            )
+            value = device
             guard case .table(let wrongSelectorTable) =
                     MBRPartitionDiscovery.read(
                         from: &value,
@@ -427,7 +494,7 @@ struct StorageFoundationTests {
             expect(
                 SwiftOSABMediaLayout.select(from: wrongSelectorTable)
                     == .failure(.selectorMustBeBootableFAT),
-                "FAT32 partition was accepted as the immutable FAT12 selector"
+                "unsupported FAT32 CHS selector hint was accepted"
             )
 
             writePartition(
