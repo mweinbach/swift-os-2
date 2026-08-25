@@ -93,6 +93,12 @@ private struct DeviceTreePhandleProperties {
     var legacyValue: UInt32?
 }
 
+private enum DeviceTreeDirectChildSelection {
+    case absent
+    case invalid
+    case available(UInt)
+}
+
 /// A deliberately small, allocation-free view of one Device Tree property
 /// containing big-endian 32-bit cells. Platform discovery uses this for short
 /// hardware specifiers such as `interrupts`; larger or byte-oriented
@@ -581,11 +587,18 @@ struct FlattenedDeviceTree {
     func chosenConsole(
         compatibleWith compatibility: StaticString
     ) -> DeviceTreeConsoleSelection {
-        guard let chosenOffset = uniqueDirectChildNodeOffset(
-                  atNode: structureStart,
-                  named: "chosen"
-              )
-        else { return .absent }
+        let chosenOffset: UInt
+        switch directChildNodeSelection(
+            atNode: structureStart,
+            named: "chosen"
+        ) {
+        case .absent:
+            return .absent
+        case .invalid:
+            return .invalid
+        case .available(let offset):
+            chosenOffset = offset
+        }
 
         guard let propertyCount = directPropertyOccurrenceCount(
                   atNode: chosenOffset,
@@ -1909,22 +1922,38 @@ struct FlattenedDeviceTree {
         atNode parentOffset: UInt,
         named expected: StaticString
     ) -> UInt? {
-        guard readStructureWord(at: parentOffset) == Self.beginNode else {
+        switch directChildNodeSelection(atNode: parentOffset, named: expected) {
+        case .available(let offset):
+            return offset
+        case .absent, .invalid:
             return nil
         }
+    }
+
+    /// Keeps a genuinely absent direct child distinct from malformed or
+    /// duplicate ownership so firmware-selected resources can fail closed.
+    private func directChildNodeSelection(
+        atNode parentOffset: UInt,
+        named expected: StaticString
+    ) -> DeviceTreeDirectChildSelection {
+        guard readStructureWord(at: parentOffset) == Self.beginNode else {
+            return .invalid
+        }
         var cursor = parentOffset + 4
-        guard skipNodeName(cursor: &cursor) else { return nil }
+        guard skipNodeName(cursor: &cursor) else { return .invalid }
         var match: UInt?
         var sawChild = false
 
         while cursor < structureEnd {
-            guard let token = readStructureWord(at: cursor) else { return nil }
+            guard let token = readStructureWord(at: cursor) else {
+                return .invalid
+            }
             switch token {
             case Self.property:
                 guard !sawChild,
                       let rawLength = readStructureWord(at: cursor + 4),
                       readStructureWord(at: cursor + 8) != nil
-                else { return nil }
+                else { return .invalid }
                 let valueOffset = cursor + 12
                 guard Self.range(
                           offset: valueOffset,
@@ -1932,7 +1961,7 @@ struct FlattenedDeviceTree {
                           fits: structureEnd
                       ), let next = Self.align4(valueOffset + UInt(rawLength)),
                       next <= structureEnd
-                else { return nil }
+                else { return .invalid }
                 cursor = next
             case Self.noOperation:
                 cursor += 4
@@ -1944,18 +1973,21 @@ struct FlattenedDeviceTree {
                     at: nameOffset,
                     equals: expected
                 )
-                guard skipNode(cursor: &cursor) else { return nil }
+                guard skipNode(cursor: &cursor) else { return .invalid }
                 if matches {
-                    guard match == nil else { return nil }
+                    guard match == nil else { return .invalid }
                     match = childOffset
                 }
             case Self.endNode:
-                return match
+                if let match {
+                    return .available(match)
+                }
+                return .absent
             default:
-                return nil
+                return .invalid
             }
         }
-        return nil
+        return .invalid
     }
 
     /// Dynamic path segments remain in the immutable FDT, so resolving an
@@ -2164,7 +2196,7 @@ struct FlattenedDeviceTree {
     }
 
     private func uniqueNodeOffset(forPhandle phandle: UInt32) -> UInt? {
-        guard phandle != 0 else { return nil }
+        guard phandle != 0, phandle != UInt32.max else { return nil }
         var cursor = structureStart
         var match: UInt?
         var ownerCount = 0
@@ -2329,10 +2361,14 @@ struct FlattenedDeviceTree {
         let standard = properties.standardValue
         let legacy = properties.legacyValue
         if properties.standardCount != 0 {
-            guard let standard, standard != 0 else { return false }
+            guard let standard, standard != 0, standard != UInt32.max else {
+                return false
+            }
         }
         if properties.legacyCount != 0 {
-            guard let legacy, legacy != 0 else { return false }
+            guard let legacy, legacy != 0, legacy != UInt32.max else {
+                return false
+            }
         }
         if let standard, let legacy {
             guard standard == legacy else { return false }

@@ -71,6 +71,20 @@ struct RaspberryPiFirmwareConsoleDiscoveryTests {
             )
         }
 
+        var missingChosen = fixture
+        missingChosen.includeChosen = false
+        withFixture(missingChosen) { tree, address in
+            expect(
+                tree.chosenConsole(compatibleWith: "arm,pl011") == .absent,
+                "a missing chosen node was not distinguished from corruption"
+            )
+            expect(
+                Platform.discover(deviceTreeAddress: address)?.serial
+                    .baseAddress == 0x10_7d00_1000,
+                "a genuinely missing chosen node disabled legacy fallback"
+            )
+        }
+
         fixture.stdout = consoleCString("missing-console:115200n8")
         withFixture(fixture) { tree, address in
             expect(
@@ -111,6 +125,10 @@ struct RaspberryPiFirmwareConsoleDiscoveryTests {
         var duplicateSelection = FirmwareConsoleFixture()
         duplicateSelection.duplicateStdout = true
         fixtures.append(duplicateSelection)
+
+        var duplicateChosen = FirmwareConsoleFixture()
+        duplicateChosen.duplicateChosen = true
+        fixtures.append(duplicateChosen)
 
         var disabledDevice = FirmwareConsoleFixture()
         disabledDevice.selectedStatus = "disabled"
@@ -248,11 +266,23 @@ struct RaspberryPiFirmwareConsoleDiscoveryTests {
         malformedProperty.controllerPhandleExtraCell = true
         fixtures.append(malformedProperty)
 
+        var reservedPhandle = FirmwareConsoleFixture()
+        reservedPhandle.controllerStandardPhandle = UInt32.max
+        reservedPhandle.interruptParent = UInt32.max
+        fixtures.append(reservedPhandle)
+
+        var reservedLegacyPhandle = FirmwareConsoleFixture()
+        reservedLegacyPhandle.controllerStandardPhandle = nil
+        reservedLegacyPhandle.controllerLegacyPhandle = UInt32.max
+        reservedLegacyPhandle.interruptParent = UInt32.max
+        fixtures.append(reservedLegacyPhandle)
+
         for index in fixtures.indices {
-            withFixture(fixtures[index]) { tree, address in
+            let fixture = fixtures[index]
+            withFixture(fixture) { tree, address in
                 expect(
                     tree.propertyCells(
-                        nodePhandle: 1,
+                        nodePhandle: fixture.interruptParent,
                         property: "#interrupt-cells"
                     ) == nil,
                     "ambiguous controller phandle fixture \(index) resolved"
@@ -287,8 +317,10 @@ struct RaspberryPiFirmwareConsoleDiscoveryTests {
 private struct FirmwareConsoleFixture {
     var stdout: [UInt8]? = consoleCString("serial10:115200n8")
     var alias = consoleCString("/soc@2000000000/serial@1000")
+    var includeChosen = true
     var includeAliases = true
     var duplicateAlias = false
+    var duplicateChosen = false
     var duplicateStdout = false
     var selectedStatus: String?
     var busStatus: String?
@@ -299,6 +331,7 @@ private struct FirmwareConsoleFixture {
     var rootBoardIdentity = true
     var spoofChildBoardIdentity = false
     var controllerStandardPhandle: UInt32? = 1
+    var interruptParent: UInt32 = 1
     var controllerLegacyPhandle: UInt32?
     var duplicateControllerPhandleProperty = false
     var controllerPhandleExtraCell = false
@@ -345,18 +378,32 @@ private func makeFirmwareConsoleFixture(
     )
     consoleProperty(
         offsets["interrupt-parent"]!,
-        consoleBE32(1),
+        consoleBE32(fixture.interruptParent),
         into: &structure
     )
 
-    consoleBeginNode("chosen", into: &structure)
-    if let stdout = fixture.stdout {
-        consoleProperty(offsets["stdout-path"]!, stdout, into: &structure)
-        if fixture.duplicateStdout {
+    if fixture.includeChosen {
+        consoleBeginNode("chosen", into: &structure)
+        if let stdout = fixture.stdout {
+            consoleProperty(offsets["stdout-path"]!, stdout, into: &structure)
+            if fixture.duplicateStdout {
+                consoleProperty(
+                    offsets["stdout-path"]!,
+                    stdout,
+                    into: &structure
+                )
+            }
+        }
+        consoleEndNode(into: &structure)
+    }
+
+    if fixture.duplicateChosen {
+        consoleBeginNode("chosen", into: &structure)
+        if let stdout = fixture.stdout {
             consoleProperty(offsets["stdout-path"]!, stdout, into: &structure)
         }
+        consoleEndNode(into: &structure)
     }
-    consoleEndNode(into: &structure)
 
     if fixture.includeAliases {
         consoleBeginNode("aliases", into: &structure)
