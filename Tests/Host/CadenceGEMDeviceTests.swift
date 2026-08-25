@@ -77,9 +77,18 @@ private final class TestHardware {
     var ticksPerSpin = UInt64(0)
     var basicStatusReadyAfterSpinCount: Int?
     var transmitUsedAfterSpinCount: Int?
+    var broadcomAuxiliaryMiscShadow: UInt16?
+    var broadcomClockControlShadow: UInt16?
+    var broadcomAuxiliaryMiscSelected = false
+    var broadcomClockControlSelected = false
+    var mdioCommandCount = 0
+    var mdioStuckAfterCommandCount: Int?
 
     func read32(at offset: UInt) -> UInt32 {
-        if offset == CadenceGEMRegisterLayout.networkStatus && mdioStuck {
+        if offset == CadenceGEMRegisterLayout.networkStatus,
+           mdioStuck
+               || mdioStuckAfterCommandCount.map({ mdioCommandCount >= $0 })
+                   == true {
             return 0
         }
         return registerValues[offset, default: 0]
@@ -94,11 +103,18 @@ private final class TestHardware {
             registerValues[offset] = value
         }
         if offset == CadenceGEMRegisterLayout.phyMaintenance {
+            mdioCommandCount += 1
             let operation = UInt8(truncatingIfNeeded: value >> 28) & 3
             let register = UInt8(truncatingIfNeeded: value >> 18) & 0x1f
             if operation == 2 {
                 let phyValue: UInt16
-                if register == 1,
+                if register == 0x18, broadcomAuxiliaryMiscSelected,
+                   let auxiliary = broadcomAuxiliaryMiscShadow {
+                    phyValue = auxiliary
+                } else if register == 0x1c, broadcomClockControlSelected,
+                          let clock = broadcomClockControlShadow {
+                    phyValue = (3 << 10) | clock
+                } else if register == 1,
                    let readyAfter = basicStatusReadyAfterSpinCount,
                    spinCount >= readyAfter {
                     phyValue = (1 << 5) | (1 << 2)
@@ -108,7 +124,21 @@ private final class TestHardware {
                 registerValues[offset] = value & 0xffff_0000
                     | UInt32(phyValue)
             } else if operation == 1 {
-                phyRegisters[register] = UInt16(truncatingIfNeeded: value)
+                let phyValue = UInt16(truncatingIfNeeded: value)
+                if register == 0x18, phyValue == 0x7007 {
+                    broadcomAuxiliaryMiscSelected = true
+                } else if register == 0x18, phyValue & 0x8007 == 0x8007,
+                          broadcomAuxiliaryMiscShadow != nil {
+                    broadcomAuxiliaryMiscShadow = phyValue
+                } else if register == 0x1c, phyValue == 3 << 10 {
+                    broadcomClockControlSelected = true
+                } else if register == 0x1c,
+                          phyValue & 0xfc00 == 0x8000 | (3 << 10),
+                          broadcomClockControlShadow != nil {
+                    broadcomClockControlShadow = phyValue & 0x03ff
+                } else {
+                    phyRegisters[register] = phyValue
+                }
             }
         }
         if offset == CadenceGEMRegisterLayout.networkControl,
@@ -236,6 +266,7 @@ private final class TestBoard: CadenceGEMBoardControl {
     var preparationResult = CadenceGEMBoardPreparationResult.ready
     var linkStatus = CadenceGEMBoardLinkStatus.up(.gigabitFullDuplex)
     var requiresRGMIIUserIO = false
+    var requiresBroadcomRGMIIClockDelays = false
     var hardware: TestHardware?
     var preparationCalls: [UInt64] = []
 
@@ -253,6 +284,17 @@ private final class TestBoard: CadenceGEMBoardControl {
                default: 0
            ] != 1 {
             return .down
+        }
+        if requiresBroadcomRGMIIClockDelays {
+            guard hardware?.broadcomAuxiliaryMiscShadow.map({
+                      $0 & 0x0100 != 0
+                  }) == true,
+                  hardware?.broadcomClockControlShadow.map({
+                      $0 & 0x0200 != 0
+                  }) == true
+            else {
+                return .down
+            }
         }
         return linkStatus
     }
@@ -377,12 +419,13 @@ struct CadenceGEMDeviceTests {
         validatesDMAStorageAndConfiguration()
         initializesMACDMAClause22AndLink()
         selectsRGMIIBeforeStartingPHYAutonegotiation()
+        programsBroadcomRGMIIClockDelaysBeforeAutonegotiation()
         reportsBoundedInitializationFailures()
         receivesAndRecyclesBuffersWithCacheOwnership()
         transmitsAndReportsBoundedCompletionFailures()
         acceptsUsedDescriptorReadAfterSuccessfulTransmit()
         mapsRP1WrapperStatusWithoutEmbeddingBringUpPolicy()
-        print("cadence GEM network device: 8 groups passed")
+        print("cadence GEM network device: 9 groups passed")
     }
 
     private static func validatesDMAStorageAndConfiguration() {
@@ -570,6 +613,83 @@ struct CadenceGEMDeviceTests {
             interfaceWrite < firstMDIOCommand,
             "RGMII was selected after PHY autonegotiation had started"
         )
+    }
+
+    private static func programsBroadcomRGMIIClockDelaysBeforeAutonegotiation() {
+        do {
+            let fixture = GEMFixture()
+            fixture.hardware.phyRegisters[3] = 0x84a2
+            fixture.hardware.broadcomAuxiliaryMiscShadow = 0x0060
+            fixture.hardware.broadcomClockControlShadow = 0x0025
+            fixture.board.requiresBroadcomRGMIIClockDelays = true
+            var device = fixture.makeDevice()
+
+            expect(
+                device.initialize() == .ready,
+                "BCM54213PE RGMII-ID link failed because internal clock delays were not configured"
+            )
+            expect(
+                fixture.hardware.broadcomAuxiliaryMiscShadow == 0x8167,
+                "BCM54213PE internal RX skew was not enabled with preserved AUX shadow fields"
+            )
+            expect(
+                fixture.hardware.broadcomClockControlShadow == 0x0225,
+                "BCM54213PE internal TX delay was not enabled with preserved shadow fields"
+            )
+            let phyWrites = fixture.hardware.writes.compactMap {
+                (offset, command) -> (UInt8, UInt16)? in
+                guard offset == CadenceGEMRegisterLayout.phyMaintenance,
+                      command >> 28 & 3 == 1
+                else {
+                    return nil
+                }
+                return (
+                    UInt8(truncatingIfNeeded: command >> 18) & 0x1f,
+                    UInt16(truncatingIfNeeded: command)
+                )
+            }
+            expect(
+                phyWrites.map(\.0) == [0x18, 0x18, 0x1c, 0x1c, 0],
+                "BCM54213PE shadow programming was omitted or reordered after autonegotiation"
+            )
+            expect(
+                phyWrites.map(\.1)
+                    == [0x7007, 0x8167, 0x0c00, 0x8e25, 0x1200],
+                "BCM54213PE shadow-selection or write-enable encoding is incorrect"
+            )
+        }
+
+        do {
+            let fixture = GEMFixture(maximumPollCount: 3)
+            fixture.hardware.phyRegisters[3] = 0x84a2
+            fixture.hardware.broadcomAuxiliaryMiscShadow = 0x0060
+            fixture.hardware.broadcomClockControlShadow = 0x0025
+            fixture.hardware.mdioStuckAfterCommandCount = 3
+            var device = fixture.makeDevice()
+
+            expect(
+                device.initialize() == .mdioTimedOut,
+                "BCM54213PE shadow-access timeout continued into unsafe autonegotiation"
+            )
+            expect(
+                fixture.hardware.phyRegisters[0] == nil,
+                "autonegotiation started after a failed Broadcom shadow transaction"
+            )
+        }
+
+        do {
+            let fixture = GEMFixture()
+            fixture.hardware.broadcomAuxiliaryMiscShadow = 0x0060
+            fixture.hardware.broadcomClockControlShadow = 0x0025
+            var device = fixture.makeDevice()
+
+            expect(device.initialize() == .ready, "generic PHY initialization failed")
+            expect(
+                !fixture.hardware.broadcomAuxiliaryMiscSelected
+                    && !fixture.hardware.broadcomClockControlSelected,
+                "Broadcom vendor-specific shadow pages were written on an unrelated PHY"
+            )
+        }
     }
 
     private static func reportsBoundedInitializationFailures() {

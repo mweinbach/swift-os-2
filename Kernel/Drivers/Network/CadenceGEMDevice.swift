@@ -421,6 +421,22 @@ struct CadenceGEMNetworkDevice<
         static var managementIdle: UInt32 { 1 << 2 }
     }
 
+    private enum BroadcomRGMII {
+        static var modelIdentifier: UInt32 { 0x600d_84a0 }
+        static var modelMask: UInt32 { 0xffff_fff0 }
+        static var auxiliaryControl: UInt8 { 0x18 }
+        static var auxiliaryMiscellaneousShadow: UInt16 { 0x0007 }
+        static var auxiliaryShadowReadShift: UInt16 { 12 }
+        static var auxiliaryWriteEnable: UInt16 { 1 << 15 }
+        static var receiveClockDelay: UInt16 { 1 << 8 }
+        static var shadowControl: UInt8 { 0x1c }
+        static var clockControlShadow: UInt16 { 3 }
+        static var shadowSelectionShift: UInt16 { 10 }
+        static var shadowDataMask: UInt16 { 0x03ff }
+        static var shadowWriteEnable: UInt16 { 1 << 15 }
+        static var transmitClockDelay: UInt16 { 1 << 9 }
+    }
+
     private var registers: Registers
     private var dma: DMA
     private var board: Board
@@ -503,6 +519,9 @@ struct CadenceGEMNetworkDevice<
             return failInitialization(
                 .phyNotFound(identifier1: identifier1, identifier2: identifier2)
             )
+        }
+        guard configurePHYInterface() else {
+            return failInitialization(.mdioTimedOut)
         }
 
         guard writeClause22(
@@ -859,6 +878,56 @@ struct CadenceGEMNetworkDevice<
                 | NetworkConfiguration.fullDuplex
         }
         registers.write32(value, at: CadenceGEMRegisterLayout.networkConfiguration)
+    }
+
+    private mutating func configurePHYInterface() -> Bool {
+        let identifier = UInt32(phyIdentifier1) << 16
+            | UInt32(phyIdentifier2)
+        guard identifier & BroadcomRGMII.modelMask
+                == BroadcomRGMII.modelIdentifier
+        else {
+            return true
+        }
+
+        // The BCM54213PE on Raspberry Pi 5 implements `rgmii-id` inside the
+        // external PHY: RX skew and TX clock delay live behind two distinct
+        // Clause 22 shadow selectors. Preserve each shadow's unrelated bits.
+        let auxiliarySelection = BroadcomRGMII.auxiliaryMiscellaneousShadow
+            | BroadcomRGMII.auxiliaryMiscellaneousShadow
+                << BroadcomRGMII.auxiliaryShadowReadShift
+        guard writeClause22(
+                  BroadcomRGMII.auxiliaryControl,
+                  value: auxiliarySelection
+              ), let auxiliary = readClause22(
+                  BroadcomRGMII.auxiliaryControl
+              ), writeClause22(
+                  BroadcomRGMII.auxiliaryControl,
+                  value: auxiliary
+                      | BroadcomRGMII.auxiliaryWriteEnable
+                      | BroadcomRGMII.receiveClockDelay
+                      | BroadcomRGMII.auxiliaryMiscellaneousShadow
+              )
+        else {
+            return false
+        }
+
+        let clockSelection = BroadcomRGMII.clockControlShadow
+            << BroadcomRGMII.shadowSelectionShift
+        guard writeClause22(
+                  BroadcomRGMII.shadowControl,
+                  value: clockSelection
+              ), let clock = readClause22(BroadcomRGMII.shadowControl),
+              writeClause22(
+                  BroadcomRGMII.shadowControl,
+                  value: BroadcomRGMII.shadowWriteEnable
+                      | clockSelection
+                      | (clock & BroadcomRGMII.shadowDataMask)
+                      | BroadcomRGMII.transmitClockDelay
+              )
+        else {
+            return false
+        }
+        return true
     }
 
     private func configuredDMAValue() -> UInt32 {
