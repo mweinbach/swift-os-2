@@ -324,8 +324,7 @@ struct DWC2USBDebugGadgetTests {
                     "display replaced SUPD traffic before the tty was opened"
                 )
 
-                setControlLineState(
-                    1,
+                preservesHostEndpointHaltWhileDisplayPolling(
                     bank: bank,
                     gadget: &gadget
                 )
@@ -1005,6 +1004,76 @@ struct DWC2USBDebugGadgetTests {
             gadget: &gadget
         )
         completeEndpointZero(bank: bank, gadget: &gadget)
+    }
+
+    private static func preservesHostEndpointHaltWhileDisplayPolling(
+        bank: USBDebugGadgetRegisterBank,
+        gadget: inout DWC2USBDebugGadget<USBDebugGadgetTestRegisters>
+    ) {
+        guard let endpointControl = DWC2RegisterLayout.inEndpointControl(2)
+        else { fail("halted CDC IN endpoint register is missing") }
+
+        injectSetup(
+            [
+                0x02,
+                USBStandardRequest.setFeature,
+                UInt8(USBFeatureSelector.endpointHalt),
+                0,
+                USBDebugDeviceIdentity.cdcDataInEndpoint,
+                0,
+                0,
+                0,
+            ],
+            bank: bank,
+            gadget: &gadget
+        )
+        completeEndpointZero(bank: bank, gadget: &gadget)
+        expect(
+            bank.words[Int(endpointControl / 4)]
+                & DWC2CoreBits.endpointStall != 0,
+            "SET_FEATURE did not halt CDC data IN"
+        )
+
+        let transmittedWordCount = bank.endpointTwoTransmitWords.count
+        setControlLineState(1, bank: bank, gadget: &gadget)
+        expect(gadget.isDisplaySessionOpen, "DTR did not open the halted session")
+        for _ in 0..<3 {
+            expect(gadget.service() != .faulted, "halted CDC endpoint faulted")
+            expect(
+                bank.words[Int(endpointControl / 4)]
+                    & DWC2CoreBits.endpointStall != 0,
+                "background display polling cleared the host-owned CDC halt"
+            )
+            expect(
+                bank.endpointTwoTransmitWords.count == transmittedWordCount,
+                "background display traffic escaped through a halted endpoint"
+            )
+        }
+
+        injectSetup(
+            [
+                0x02,
+                USBStandardRequest.clearFeature,
+                UInt8(USBFeatureSelector.endpointHalt),
+                0,
+                USBDebugDeviceIdentity.cdcDataInEndpoint,
+                0,
+                0,
+                0,
+            ],
+            bank: bank,
+            gadget: &gadget
+        )
+        completeEndpointZero(bank: bank, gadget: &gadget)
+        expect(
+            bank.words[Int(endpointControl / 4)]
+                & DWC2CoreBits.endpointStall == 0,
+            "CLEAR_FEATURE did not release CDC data IN"
+        )
+        expect(
+            bank.endpointTwoTransmitWords.count > transmittedWordCount,
+            "CDC display traffic did not resume after CLEAR_FEATURE"
+        )
     }
 
     private static func boundReceiveFIFOServiceWork(

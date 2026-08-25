@@ -99,6 +99,7 @@ enum DWC2TransferResult: Equatable {
     case invalidEndpoint
     case invalidBuffer
     case invalidTransferSize
+    case endpointHalted
     case fifoBusy
 }
 
@@ -685,6 +686,8 @@ struct DWC2Controller<Registers: DWC2RegisterAccess> {
             : DWC2RegisterLayout.outEndpointControl(endpoint)
         guard let offset else { return false }
         var control = read(offset)
+        let isHalted = control & DWC2CoreBits.endpointStall != 0
+        guard isHalted != halted else { return true }
         if halted {
             control |= DWC2CoreBits.endpointStall
         } else {
@@ -746,7 +749,11 @@ struct DWC2Controller<Registers: DWC2RegisterAccess> {
         guard state == .connected || state == .configured else {
             return .invalidState
         }
+        guard endpoint == 0 || state == .configured else {
+            return .invalidState
+        }
         guard endpoint < maximumEndpointNumber + 1,
+              endpoint < DWC2CompositeFIFOPlan.endpointCount,
               let control = DWC2RegisterLayout.inEndpointControl(endpoint),
               let transferSize = DWC2RegisterLayout.inEndpointTransferSize(
                   endpoint
@@ -756,6 +763,10 @@ struct DWC2Controller<Registers: DWC2RegisterAccess> {
         }
         guard bytes.count == 0 || bytes.baseAddress != nil else {
             return .invalidBuffer
+        }
+        if endpoint != 0,
+           read(control) & DWC2CoreBits.endpointStall != 0 {
+            return .endpointHalted
         }
 
         let encodedTransfer: UInt32
@@ -829,6 +840,9 @@ struct DWC2Controller<Registers: DWC2RegisterAccess> {
               )
         else {
             return .invalidTransferSize
+        }
+        guard read(control) & DWC2CoreBits.endpointStall == 0 else {
+            return .endpointHalted
         }
         write(encoded, transferSize)
         var endpointControl = read(control)

@@ -135,11 +135,12 @@ struct DWC2DeviceControllerTests {
         handlesResetEnumerationAndConfiguration()
         queuesEndpointZeroOnlyWithGlobalCapacity()
         queuesBoundedInAndOutTransfers()
+        preservesHaltedEndpointsAndDataToggleState()
         waitsForDataEndpointDisablesBeforeResetAndDeconfiguration()
         quiescesControllerForRestartWithBoundedAHBWait()
         drainsReceivePacketsAndMalformedEntries()
         reportsInterruptSnapshots()
-        print("DWC2 device controller: 11 groups passed")
+        print("DWC2 device controller: 12 groups passed")
     }
 
     private static func initializesADeviceCapableCore() {
@@ -535,6 +536,104 @@ struct DWC2DeviceControllerTests {
             expect(
                 resetTrace.fifoFlushWriteCount == 0,
                 "bus reset flushed a FIFO still owned by an active endpoint"
+            )
+        }
+    }
+
+    private static func preservesHaltedEndpointsAndDataToggleState() {
+        withReadyController { controller, _ in
+            expect(controller.connect(), "preconfiguration halt fixture did not connect")
+            expect(controller.handleBusReset(), "preconfiguration bus reset failed")
+            let payload = [UInt8](repeating: 0x5a, count: 16)
+            expect(
+                payload.withUnsafeBytes {
+                    controller.queueInTransfer(endpoint: 2, bytes: $0)
+                } == .invalidState,
+                "an unconfigured data endpoint accepted IN traffic"
+            )
+        }
+
+        withConfiguredController { controller, words in
+            guard let inputControl = DWC2RegisterLayout.inEndpointControl(2),
+                  let outputControl = DWC2RegisterLayout.outEndpointControl(2),
+                  let inputFIFOStatus = DWC2RegisterLayout.inEndpointFIFOStatus(2)
+            else { fail("halt-preservation endpoint registers missing") }
+
+            words[Int(inputControl / 4)] &= ~DWC2CoreBits.setData0PID
+            words[Int(outputControl / 4)] &= ~DWC2CoreBits.setData0PID
+            expect(
+                controller.setEndpointHalt(endpointAddress: 0x82, halted: false)
+                    && controller.setEndpointHalt(
+                        endpointAddress: 0x02,
+                        halted: false
+                    ),
+                "idempotent endpoint halt synchronization failed"
+            )
+            expect(
+                words[Int(inputControl / 4)] & DWC2CoreBits.setData0PID == 0
+                    && words[Int(outputControl / 4)]
+                        & DWC2CoreBits.setData0PID == 0,
+                "an unrelated control request reset active endpoint data toggles"
+            )
+
+            expect(
+                controller.setEndpointHalt(endpointAddress: 0x82, halted: true)
+                    && controller.setEndpointHalt(
+                        endpointAddress: 0x02,
+                        halted: true
+                    ),
+                "host endpoint halt requests were not accepted"
+            )
+            words[Int(inputFIFOStatus / 4)] = 128
+            let payload = [UInt8](repeating: 0x5a, count: 16)
+            expect(
+                payload.withUnsafeBytes {
+                    controller.queueInTransfer(endpoint: 4, bytes: $0)
+                } == .invalidEndpoint,
+                "an endpoint outside the composite FIFO plan accepted traffic"
+            )
+            expect(
+                payload.withUnsafeBytes {
+                    controller.queueInTransfer(endpoint: 2, bytes: $0)
+                } == .endpointHalted,
+                "background IN traffic cleared a host-owned endpoint halt"
+            )
+            expect(
+                controller.armOutTransfer(endpoint: 2, byteCount: 512)
+                    == .endpointHalted,
+                "background OUT rearming cleared a host-owned endpoint halt"
+            )
+            expect(
+                words[Int(inputControl / 4)] & DWC2CoreBits.endpointStall != 0
+                    && words[Int(outputControl / 4)]
+                        & DWC2CoreBits.endpointStall != 0,
+                "a halted endpoint resumed before CLEAR_FEATURE"
+            )
+
+            expect(
+                controller.setEndpointHalt(endpointAddress: 0x82, halted: false)
+                    && controller.setEndpointHalt(
+                        endpointAddress: 0x02,
+                        halted: false
+                    ),
+                "CLEAR_FEATURE did not release halted endpoints"
+            )
+            expect(
+                words[Int(inputControl / 4)] & DWC2CoreBits.setData0PID != 0
+                    && words[Int(outputControl / 4)]
+                        & DWC2CoreBits.setData0PID != 0,
+                "CLEAR_FEATURE did not reset the data toggle exactly once"
+            )
+            expect(
+                payload.withUnsafeBytes {
+                    controller.queueInTransfer(endpoint: 2, bytes: $0)
+                } == .queued,
+                "cleared IN endpoint did not resume"
+            )
+            expect(
+                controller.armOutTransfer(endpoint: 2, byteCount: 512)
+                    == .queued,
+                "cleared OUT endpoint did not resume"
             )
         }
     }

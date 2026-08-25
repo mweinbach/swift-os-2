@@ -680,7 +680,7 @@ struct DWC2USBDebugGadget<Registers: DWC2RegisterAccess> {
             switch result {
             case .queued:
                 endpointTwoInFlight = .updateStatus
-            case .fifoBusy:
+            case .fifoBusy, .endpointHalted:
                 break
             case .invalidState, .invalidEndpoint,
                  .invalidBuffer, .invalidTransferSize:
@@ -703,7 +703,7 @@ struct DWC2USBDebugGadget<Registers: DWC2RegisterAccess> {
                 case .queued:
                     endpointTwoInFlight = .sdbg
                     sdbgInFlightByteCount = bytes.count
-                case .fifoBusy:
+                case .fifoBusy, .endpointHalted:
                     break
                 case .invalidState, .invalidEndpoint,
                      .invalidBuffer, .invalidTransferSize:
@@ -717,14 +717,20 @@ struct DWC2USBDebugGadget<Registers: DWC2RegisterAccess> {
            !updateStatusPending,
            sdbgSession.pendingOutboundByteCount == 0,
            endpointTwoOutNeedsRearm {
-            guard controller.armOutTransfer(
-                      endpoint: 2,
-                      byteCount: UInt32(
-                          controller.busSpeed.bulkMaximumPacketSize
-                      )
-                  ) == .queued
-            else { return fail() }
-            endpointTwoOutNeedsRearm = false
+            switch controller.armOutTransfer(
+                endpoint: 2,
+                byteCount: UInt32(
+                    controller.busSpeed.bulkMaximumPacketSize
+                )
+            ) {
+            case .queued:
+                endpointTwoOutNeedsRearm = false
+            case .endpointHalted:
+                break
+            case .invalidState, .invalidEndpoint, .invalidBuffer,
+                 .invalidTransferSize, .fifoBusy:
+                return fail()
+            }
         }
 
         if state == .configured,
@@ -754,7 +760,7 @@ struct DWC2USBDebugGadget<Registers: DWC2RegisterAccess> {
                 switch result {
                 case .queued:
                     endpointTwoInFlight = .display
-                case .fifoBusy:
+                case .fifoBusy, .endpointHalted:
                     break
                 case .invalidState, .invalidEndpoint,
                      .invalidBuffer, .invalidTransferSize:
@@ -894,15 +900,23 @@ struct DWC2USBDebugGadget<Registers: DWC2RegisterAccess> {
                 endpointTwoOutNeedsRearm = true
                 return USBDebugGadgetEvent.none
             }
-            guard controller.armOutTransfer(
-                      endpoint: status.endpoint,
-                      byteCount: UInt32(
-                          controller.busSpeed.bulkMaximumPacketSize
-                      )
-                  ) == .queued
-            else { return fail() }
-            if status.endpoint == 2 {
-                endpointTwoOutNeedsRearm = false
+            switch controller.armOutTransfer(
+                endpoint: status.endpoint,
+                byteCount: UInt32(
+                    controller.busSpeed.bulkMaximumPacketSize
+                )
+            ) {
+            case .queued:
+                if status.endpoint == 2 {
+                    endpointTwoOutNeedsRearm = false
+                }
+            case .endpointHalted:
+                if status.endpoint == 2 {
+                    endpointTwoOutNeedsRearm = true
+                }
+            case .invalidState, .invalidEndpoint, .invalidBuffer,
+                 .invalidTransferSize, .fifoBusy:
+                return fail()
             }
             return USBDebugGadgetEvent.none
 
