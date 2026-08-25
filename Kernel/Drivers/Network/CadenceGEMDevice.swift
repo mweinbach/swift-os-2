@@ -327,12 +327,15 @@ struct CadenceGEMNetworkDevice<
         static var receiveBufferOffset: UInt32 { 3 << 14 }
         static var fcsRemove: UInt32 { 1 << 17 }
         static var mdcDivider: UInt32 { 7 << 18 }
+        static var dataBusWidth: UInt32 { 3 << 21 }
+        static var dataBusWidth64: UInt32 { 1 << 21 }
         static var ignoreFCS: UInt32 { 1 << 26 }
 
         static var ownedMask: UInt32 {
             speed100 | fullDuplex | jumbo | copyAll | noBroadcast
                 | multicastHash | unicastHash | gigabit | pcsSelect
-                | receiveBufferOffset | fcsRemove | mdcDivider | ignoreFCS
+                | receiveBufferOffset | fcsRemove | mdcDivider
+                | dataBusWidth | ignoreFCS
         }
     }
 
@@ -850,6 +853,9 @@ struct CadenceGEMNetworkDevice<
         )
         value &= ~NetworkConfiguration.ownedMask
         value |= NetworkConfiguration.fcsRemove
+        // RP1 integrates a 64-bit GEM MAC datapath. DBW describes the MAC's
+        // hardware bus width, independently of our 32-bit DMA address format.
+        value |= NetworkConfiguration.dataBusWidth64
         value |= UInt32(configuration.mdcClockDividerEncoding) << 18
         registers.write32(value, at: CadenceGEMRegisterLayout.networkConfiguration)
     }

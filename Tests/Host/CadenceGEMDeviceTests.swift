@@ -69,6 +69,7 @@ private final class TestHardware {
     var completeTransmit = true
     var transmitErrorMask: UInt32 = 0
     var transmitStatusErrorMask: UInt32 = 0
+    var requires64BitDataBusForTransmit = false
     var transmitDescriptorCPUAddress: UInt64 = 0
     var transmitDescriptorCount: UInt16 = 2
     var transmitCompletionIndex: UInt16 = 0
@@ -153,8 +154,14 @@ private final class TestHardware {
                 var status = pointer.load(as: UInt32.self)
                 status |= (1 << 31) | transmitErrorMask
                 pointer.storeBytes(of: status, as: UInt32.self)
+                let configuredDataBusWidth = registerValues[
+                    CadenceGEMRegisterLayout.networkConfiguration,
+                    default: 0
+                ] >> 21 & 3
+                let busWidthError: UInt32 = requires64BitDataBusForTransmit
+                    && configuredDataBusWidth != 1 ? 1 << 4 : 0
                 registerValues[CadenceGEMRegisterLayout.transmitStatus]
-                    = (1 << 5) | transmitStatusErrorMask
+                    = (1 << 5) | transmitStatusErrorMask | busWidthError
                 transmitCompletionIndex = transmitCompletionIndex + 1
                     == transmitDescriptorCount ? 0 : transmitCompletionIndex + 1
             }
@@ -420,12 +427,13 @@ struct CadenceGEMDeviceTests {
         initializesMACDMAClause22AndLink()
         selectsRGMIIBeforeStartingPHYAutonegotiation()
         programsBroadcomRGMIIClockDelaysBeforeAutonegotiation()
+        configuresRP1s64BitDMADataBus()
         reportsBoundedInitializationFailures()
         receivesAndRecyclesBuffersWithCacheOwnership()
         transmitsAndReportsBoundedCompletionFailures()
         acceptsUsedDescriptorReadAfterSuccessfulTransmit()
         mapsRP1WrapperStatusWithoutEmbeddingBringUpPolicy()
-        print("cadence GEM network device: 9 groups passed")
+        print("cadence GEM network device: 10 groups passed")
     }
 
     private static func validatesDMAStorageAndConfiguration() {
@@ -688,6 +696,39 @@ struct CadenceGEMDeviceTests {
                 !fixture.hardware.broadcomAuxiliaryMiscSelected
                     && !fixture.hardware.broadcomClockControlSelected,
                 "Broadcom vendor-specific shadow pages were written on an unrelated PHY"
+            )
+        }
+    }
+
+    private static func configuresRP1s64BitDMADataBus() {
+        for inheritedWidth in [UInt32(0), UInt32(2), UInt32(3)] {
+            let fixture = GEMFixture()
+            fixture.hardware.requires64BitDataBusForTransmit = true
+            fixture.hardware.registerValues[
+                CadenceGEMRegisterLayout.networkConfiguration
+            ] = (inheritedWidth << 21) | (1 << 25)
+            var device = fixture.makeDevice()
+
+            expect(
+                device.initialize() == .ready,
+                "RP1 64-bit DMA data-bus fixture failed to initialize"
+            )
+            let networkConfiguration = fixture.hardware.registerValues[
+                CadenceGEMRegisterLayout.networkConfiguration,
+                default: 0
+            ]
+            expect(
+                networkConfiguration >> 21 & 3 == 1,
+                "RP1 GEM retained an incompatible 32-bit or 128-bit DMA data-bus width"
+            )
+            expect(
+                networkConfiguration & (1 << 25) != 0,
+                "DMA data-bus programming destroyed an unrelated network-configuration bit"
+            )
+            let frame = [UInt8](repeating: 0xa5, count: 60)
+            expect(
+                frame.withUnsafeBytes { device.transmit($0) } == .sent,
+                "RP1 GEM DMA reported a bus error because its 64-bit width was not programmed"
             )
         }
     }
