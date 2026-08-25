@@ -571,6 +571,7 @@ network-stack-host-test: | $(BUILD_DIR)
 		Kernel/Networking/DHCPv4Client.swift \
 		Kernel/Networking/IPv4PollingStack.swift \
 		Kernel/Networking/PollingNetworkService.swift \
+		Kernel/Networking/NetworkDatagramResponder.swift \
 		Tests/Host/PollingNetworkServiceTests.swift \
 		-o $(BUILD_DIR)/polling-network-service-host-tests
 	$(BUILD_DIR)/polling-network-service-host-tests

@@ -61,6 +61,12 @@ struct PollingNetworkService<Link: NetworkLink> {
         stack.networkConfiguration
     }
 
+    /// Replaces dynamic addressing without transferring device or scratch
+    /// ownership to the caller.
+    mutating func configureStatically(_ configuration: IPv4NetworkConfiguration) {
+        stack.configureStatically(configuration)
+    }
+
     mutating func poll(nowTicks: UInt64) -> IPv4PollingStackEvent {
         guard let receive = scratch(at: receiveScratchAddress),
               let transmit = scratch(at: transmitScratchAddress)

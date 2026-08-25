@@ -260,7 +260,14 @@ enum RP1GEMNetworkRuntime {
 
         guard var service = activeService else { return }
         let nowTicks = AArch64.counterValue
-        let event = service.poll(nowTicks: nowTicks)
+        var event = service.poll(nowTicks: nowTicks)
+        if case .fault(let failure) = NetworkDatagramResponder.respond(
+            to: event,
+            using: &service,
+            nowTicks: nowTicks
+        ) {
+            event = .transmitFailed(failure)
+        }
         if let pollingFault = NetworkBootCoordinator.pollingFault(
             for: event,
             linkDownPolicy: .recoverable

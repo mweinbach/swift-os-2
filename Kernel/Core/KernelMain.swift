@@ -451,7 +451,15 @@ func swiftOSServiceQEMUVirtIONetwork() {
         return
     }
 
-    let event = service.poll(nowTicks: AArch64.counterValue)
+    let nowTicks = AArch64.counterValue
+    var event = service.poll(nowTicks: nowTicks)
+    if case .fault(let failure) = NetworkDatagramResponder.respond(
+        to: event,
+        using: &service,
+        nowTicks: nowTicks
+    ) {
+        event = .transmitFailed(failure)
+    }
     if let fault = NetworkBootCoordinator.pollingFault(
         for: event,
         linkDownPolicy: .recoverable
