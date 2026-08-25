@@ -122,6 +122,7 @@ private enum DWC2USBDebugScratchLayout {
 private enum EndpointZeroInQueueResult {
     case queued
     case complete
+    case fifoBusy
     case failed
 }
 
@@ -181,6 +182,7 @@ struct DWC2USBDebugGadget<Registers: DWC2RegisterAccess> {
     private var endpointZeroInQueuedByteCount: UInt16 = 0
     private var endpointZeroInNeedsZeroLengthPacket = false
     private var endpointZeroInQueuedZeroLengthPacket = false
+    private var endpointZeroInPacketPending = false
     private var endpointZeroReceiveStage: EndpointZeroReceiveStage = .idle
     private var endpointZeroStagedByteCount: UInt16 = 0
     private var endpointZeroExpectedOutByteCount: UInt16 = 0
@@ -655,6 +657,14 @@ struct DWC2USBDebugGadget<Registers: DWC2RegisterAccess> {
             controller.acknowledgeGlobalInterrupts(acknowledged)
         }
 
+        if endpointZeroInPacketPending {
+            serviceFaultReason = .endpointZero
+            serviceReceiveStatus = 0
+            guard resumePendingEndpointZeroInTransfer() else {
+                return fail()
+            }
+        }
+
         if displaySessionResetPending && endpointTwoInFlight != .display {
             displayTransmitter.resetSession(requestFullFrame: true)
             displaySessionResetPending = false
@@ -941,20 +951,12 @@ struct DWC2USBDebugGadget<Registers: DWC2RegisterAccess> {
                     % DWC2USBDebugScratchLayout
                         .endpointZeroMaximumPacketByteCount == 0
             endpointZeroInQueuedZeroLengthPacket = false
-            switch queueNextEndpointZeroInPacket() {
-            case .queued:
-                endpointZeroTransaction = .dataIn
-                return USBDebugGadgetEvent.none
-            case .complete:
-                resetEndpointZeroInState()
-                guard controller.armEndpoint0Out(byteCount: 0) else {
-                    return fail()
-                }
-                endpointZeroTransaction = .statusOut
-                return USBDebugGadgetEvent.none
-            case .failed:
+            endpointZeroTransaction = .dataIn
+            endpointZeroInPacketPending = true
+            guard resumePendingEndpointZeroInTransfer() else {
                 return fail()
             }
+            return USBDebugGadgetEvent.none
 
         case .dataOut(let expectedByteCount):
             guard expectedByteCount > 0,
@@ -970,12 +972,11 @@ struct DWC2USBDebugGadget<Registers: DWC2RegisterAccess> {
 
         case .statusIn:
             resetEndpointZeroInState()
-            let result = controller.queueInTransfer(
-                endpoint: 0,
-                bytes: UnsafeRawBufferPointer(start: nil, count: 0)
-            )
-            guard result == .queued else { return fail() }
             endpointZeroTransaction = .statusIn
+            endpointZeroInPacketPending = true
+            guard resumePendingEndpointZeroInTransfer() else {
+                return fail()
+            }
             return USBDebugGadgetEvent.none
 
         case .stall, .replyBufferTooSmall:
@@ -990,21 +991,19 @@ struct DWC2USBDebugGadget<Registers: DWC2RegisterAccess> {
     }
 
     private mutating func completeEndpointZeroIn() -> USBDebugGadgetEvent? {
+        // A completion retained from an older host request cannot complete a
+        // replacement packet that is still waiting for transmit FIFO space.
+        guard !endpointZeroInPacketPending else {
+            return USBDebugGadgetEvent.none
+        }
+
         switch endpointZeroTransaction {
         case .dataIn:
-            switch queueNextEndpointZeroInPacket() {
-            case .queued:
-                return USBDebugGadgetEvent.none
-            case .complete:
-                resetEndpointZeroInState()
-                guard controller.armEndpoint0Out(byteCount: 0) else {
-                    return fail()
-                }
-                endpointZeroTransaction = .statusOut
-                return USBDebugGadgetEvent.none
-            case .failed:
+            endpointZeroInPacketPending = true
+            guard resumePendingEndpointZeroInTransfer() else {
                 return fail()
             }
+            return USBDebugGadgetEvent.none
 
         case .statusIn:
             let pendingDisplayOpenState =
@@ -1024,6 +1023,51 @@ struct DWC2USBDebugGadget<Registers: DWC2RegisterAccess> {
 
         case .idle, .dataOut, .statusOut, .stalled:
             return USBDebugGadgetEvent.none
+        }
+    }
+
+    /// EP0 shares the global non-periodic FIFO with the controller. Running
+    /// out of its words or request slots is ordinary backpressure, not a USB
+    /// protocol fault; a later bounded service pass resumes the exact packet.
+    private mutating func resumePendingEndpointZeroInTransfer() -> Bool {
+        guard endpointZeroInPacketPending else { return true }
+
+        switch endpointZeroTransaction {
+        case .dataIn:
+            switch queueNextEndpointZeroInPacket() {
+            case .queued:
+                endpointZeroInPacketPending = false
+                return true
+            case .complete:
+                resetEndpointZeroInState()
+                guard controller.armEndpoint0Out(byteCount: 0) else {
+                    return false
+                }
+                endpointZeroTransaction = .statusOut
+                return true
+            case .fifoBusy:
+                return true
+            case .failed:
+                return false
+            }
+
+        case .statusIn:
+            switch controller.queueInTransfer(
+                endpoint: 0,
+                bytes: UnsafeRawBufferPointer(start: nil, count: 0)
+            ) {
+            case .queued:
+                endpointZeroInPacketPending = false
+                return true
+            case .fifoBusy:
+                return true
+            case .endpointHalted, .invalidState, .invalidEndpoint,
+                 .invalidBuffer, .invalidTransferSize:
+                return false
+            }
+
+        case .idle, .dataOut, .statusOut, .stalled:
+            return false
         }
     }
 
@@ -1065,6 +1109,9 @@ struct DWC2USBDebugGadget<Registers: DWC2RegisterAccess> {
                 count: Int(byteCount)
             )
         )
+        if result == .fifoBusy {
+            return .fifoBusy
+        }
         guard result == .queued else { return .failed }
         if queuesZeroLengthPacket {
             endpointZeroInQueuedZeroLengthPacket = true
@@ -1079,6 +1126,7 @@ struct DWC2USBDebugGadget<Registers: DWC2RegisterAccess> {
         endpointZeroInQueuedByteCount = 0
         endpointZeroInNeedsZeroLengthPacket = false
         endpointZeroInQueuedZeroLengthPacket = false
+        endpointZeroInPacketPending = false
     }
 
     private mutating func resetEndpointZeroTransaction() {

@@ -270,6 +270,10 @@ struct DWC2USBDebugGadgetTests {
                     bank: bank,
                     gadget: &gadget
                 )
+                retriesEndpointZeroTransfersAfterTemporaryFIFOPressure(
+                    bank: bank,
+                    gadget: &gadget
+                )
                 requestFullConfigurationDescriptor(
                     bank: bank,
                     gadget: &gadget
@@ -1279,6 +1283,180 @@ struct DWC2USBDebugGadgetTests {
             bank.words[inputTransferSize]
                 == DWC2TransferSize.endpoint0In(byteCount: 8),
             "completed status was applied to the newer descriptor transfer"
+        )
+        completeEndpointZero(bank: bank, gadget: &gadget)
+        completeEndpointZeroOutStatus(bank: bank, gadget: &gadget)
+    }
+
+    private static func retriesEndpointZeroTransfersAfterTemporaryFIFOPressure(
+        bank: USBDebugGadgetRegisterBank,
+        gadget: inout DWC2USBDebugGadget<USBDebugGadgetTestRegisters>
+    ) {
+        let fifoStatus = Int(
+            DWC2RegisterLayout.endpoint0TransmitFIFOStatus / 4
+        )
+        let inputTransferSize = Int(
+            DWC2RegisterLayout.inEndpointTransferSize(0)! / 4
+        )
+        let deviceConfiguration = Int(
+            DWC2RegisterLayout.deviceConfiguration / 4
+        )
+
+        let transferBeforeFIFOExhaustion = bank.words[inputTransferSize]
+        bank.words[fifoStatus] = 1 << 16
+        injectSetup(
+            [0x80, USBStandardRequest.getDescriptor, 0,
+             USBDescriptorType.device, 0, 0, 18, 0],
+            bank: bank,
+            gadget: &gadget
+        )
+        expect(
+            gadget.state == .enumerated,
+            "temporary EP0 data FIFO exhaustion disconnected the gadget"
+        )
+        expect(
+            bank.words[inputTransferSize] == transferBeforeFIFOExhaustion,
+            "EP0 descriptor was queued without transmit FIFO words"
+        )
+        bank.words[fifoStatus] = 1 << 16 | 64
+        expect(
+            gadget.service() == .none,
+            "recovering EP0 data FIFO capacity faulted the gadget"
+        )
+        expect(
+            bank.words[inputTransferSize]
+                == DWC2TransferSize.endpoint0In(byteCount: 18),
+            "deferred EP0 descriptor was not retried"
+        )
+        completeEndpointZero(bank: bank, gadget: &gadget)
+        completeEndpointZeroOutStatus(bank: bank, gadget: &gadget)
+
+        let originalAddress = bank.words[deviceConfiguration]
+            & DWC2CoreBits.deviceAddressMask
+        let deferredAddress: UInt8 = 11
+        bank.words[fifoStatus] = 64
+        injectSetup(
+            [0x00, USBStandardRequest.setAddress, deferredAddress,
+             0, 0, 0, 0, 0],
+            bank: bank,
+            gadget: &gadget
+        )
+        expect(
+            bank.words[deviceConfiguration]
+                & DWC2CoreBits.deviceAddressMask == originalAddress,
+            "deferred SET_ADDRESS committed before its STATUS packet"
+        )
+        bank.injectInCompletion(0)
+        expect(
+            gadget.service() == .none,
+            "stale completion faulted an unqueued EP0 STATUS packet"
+        )
+        expect(
+            bank.words[deviceConfiguration]
+                & DWC2CoreBits.deviceAddressMask == originalAddress,
+            "stale completion committed an unqueued SET_ADDRESS"
+        )
+        bank.words[fifoStatus] = 1 << 16 | 64
+        expect(
+            gadget.service() == .none,
+            "deferred EP0 STATUS packet was not retried"
+        )
+        expect(
+            bank.words[deviceConfiguration]
+                & DWC2CoreBits.deviceAddressMask == originalAddress,
+            "retried SET_ADDRESS committed before STATUS completion"
+        )
+        completeEndpointZero(bank: bank, gadget: &gadget)
+        expect(
+            bank.words[deviceConfiguration]
+                & DWC2CoreBits.deviceAddressMask
+                    == UInt32(deferredAddress) << 4,
+            "retried SET_ADDRESS did not commit after STATUS completion"
+        )
+
+        bank.words[fifoStatus] = 64
+        injectSetup(
+            [0x00, USBStandardRequest.setAddress, 13, 0, 0, 0, 0, 0],
+            bank: bank,
+            gadget: &gadget
+        )
+        injectSetup(
+            [0x80, USBStandardRequest.getDescriptor, 0,
+             USBDescriptorType.device, 0, 0, 8, 0],
+            bank: bank,
+            gadget: &gadget
+        )
+        bank.words[fifoStatus] = 1 << 16 | 64
+        expect(
+            gadget.service() == .none,
+            "newer SETUP did not supersede a deferred EP0 STATUS packet"
+        )
+        expect(
+            bank.words[inputTransferSize]
+                == DWC2TransferSize.endpoint0In(byteCount: 8),
+            "superseded EP0 STATUS was retried instead of the newer SETUP"
+        )
+        completeEndpointZero(bank: bank, gadget: &gadget)
+        completeEndpointZeroOutStatus(bank: bank, gadget: &gadget)
+        expect(
+            bank.words[deviceConfiguration]
+                & DWC2CoreBits.deviceAddressMask
+                    == UInt32(deferredAddress) << 4,
+            "superseded deferred SET_ADDRESS mutated the device address"
+        )
+
+        injectSetup(
+            [0x80, USBStandardRequest.getDescriptor, 0,
+             USBDescriptorType.configuration, 0, 0,
+             UInt8(USBDebugDeviceIdentity.configurationByteCount), 0],
+            bank: bank,
+            gadget: &gadget
+        )
+        expect(
+            bank.words[inputTransferSize]
+                == DWC2TransferSize.endpoint0In(byteCount: 64),
+            "multi-packet descriptor did not queue its first EP0 packet"
+        )
+        bank.words[fifoStatus] = 1 << 16
+        bank.injectInCompletion(0)
+        expect(
+            gadget.service() == .none,
+            "temporary FIFO exhaustion after an EP0 packet faulted"
+        )
+        bank.words[fifoStatus] = 1 << 16 | 64
+        expect(
+            gadget.service() == .none,
+            "deferred trailing descriptor packet was not retried"
+        )
+        expect(
+            bank.words[inputTransferSize]
+                == DWC2TransferSize.endpoint0In(byteCount: 34),
+            "trailing descriptor packet resumed at the wrong byte offset"
+        )
+        completeEndpointZero(bank: bank, gadget: &gadget)
+        completeEndpointZeroOutStatus(bank: bank, gadget: &gadget)
+
+        injectSetup(
+            [0x80, USBStandardRequest.getDescriptor, 5,
+             USBDescriptorType.string, 0x09, 0x04, 0xff, 0],
+            bank: bank,
+            gadget: &gadget
+        )
+        bank.words[fifoStatus] = 64
+        bank.injectInCompletion(0)
+        expect(
+            gadget.service() == .none,
+            "temporary FIFO request-slot exhaustion dropped the EP0 ZLP"
+        )
+        bank.words[fifoStatus] = 1 << 16 | 64
+        expect(
+            gadget.service() == .none,
+            "deferred terminating EP0 zero-length packet was not retried"
+        )
+        expect(
+            bank.words[inputTransferSize]
+                == DWC2TransferSize.endpoint0In(byteCount: 0),
+            "retried full-sized short reply omitted its terminating ZLP"
         )
         completeEndpointZero(bank: bank, gadget: &gadget)
         completeEndpointZeroOutStatus(bank: bank, gadget: &gadget)
