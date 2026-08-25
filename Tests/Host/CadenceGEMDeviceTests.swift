@@ -235,6 +235,8 @@ private final class TestDMA: CadenceGEMDMAAccess {
 private final class TestBoard: CadenceGEMBoardControl {
     var preparationResult = CadenceGEMBoardPreparationResult.ready
     var linkStatus = CadenceGEMBoardLinkStatus.up(.gigabitFullDuplex)
+    var requiresRGMIIUserIO = false
+    var hardware: TestHardware?
     var preparationCalls: [UInt64] = []
 
     func prepareHardware(
@@ -245,7 +247,14 @@ private final class TestBoard: CadenceGEMBoardControl {
     }
 
     func currentLinkStatus() -> CadenceGEMBoardLinkStatus {
-        linkStatus
+        if requiresRGMIIUserIO,
+           hardware?.registerValues[
+               CadenceGEMRegisterLayout.userIO,
+               default: 0
+           ] != 1 {
+            return .down
+        }
+        return linkStatus
     }
 }
 
@@ -326,6 +335,7 @@ private final class GEMFixture {
         self.storage = storage
         self.configuration = configuration
         hardware.transmitDescriptorCPUAddress = transmitDescriptors.address
+        board.hardware = hardware
     }
 
     func makeDevice() -> CadenceGEMNetworkDevice<
@@ -366,12 +376,13 @@ struct CadenceGEMDeviceTests {
     static func main() {
         validatesDMAStorageAndConfiguration()
         initializesMACDMAClause22AndLink()
+        selectsRGMIIBeforeStartingPHYAutonegotiation()
         reportsBoundedInitializationFailures()
         receivesAndRecyclesBuffersWithCacheOwnership()
         transmitsAndReportsBoundedCompletionFailures()
         acceptsUsedDescriptorReadAfterSuccessfulTransmit()
         mapsRP1WrapperStatusWithoutEmbeddingBringUpPolicy()
-        print("cadence GEM network device: 7 groups passed")
+        print("cadence GEM network device: 8 groups passed")
     }
 
     private static func validatesDMAStorageAndConfiguration() {
@@ -529,6 +540,35 @@ struct CadenceGEMDeviceTests {
         expect(
             fixture.dma.cleanCalls.count == 2,
             "RX buffers were not cleaned before first device ownership"
+        )
+    }
+
+    private static func selectsRGMIIBeforeStartingPHYAutonegotiation() {
+        let fixture = GEMFixture(maximumPollCount: 4)
+        fixture.board.requiresRGMIIUserIO = true
+        fixture.hardware.registerValues[CadenceGEMRegisterLayout.userIO]
+            = 0xffff_fffe
+        var device = fixture.makeDevice()
+
+        expect(
+            device.initialize() == .ready,
+            "RP1 PHY link remained unavailable because GEM never selected RGMII"
+        )
+        expect(
+            fixture.hardware.registerValues[CadenceGEMRegisterLayout.userIO] == 1,
+            "GEM USRIO did not select the RP1 RGMII interface exclusively"
+        )
+        guard let interfaceWrite = fixture.hardware.writes.firstIndex(where: {
+                  $0.0 == CadenceGEMRegisterLayout.userIO && $0.1 == 1
+              }), let firstMDIOCommand = fixture.hardware.writes.firstIndex(where: {
+                  $0.0 == CadenceGEMRegisterLayout.phyMaintenance
+              })
+        else {
+            fatalError("RGMII selection or first Clause 22 command was missing")
+        }
+        expect(
+            interfaceWrite < firstMDIOCommand,
+            "RGMII was selected after PHY autonegotiation had started"
         )
     }
 

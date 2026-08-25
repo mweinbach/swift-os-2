@@ -282,6 +282,7 @@ enum CadenceGEMRegisterLayout {
     static let networkControl: UInt = 0x000
     static let networkConfiguration: UInt = 0x004
     static let networkStatus: UInt = 0x008
+    static let userIO: UInt = 0x00c
     static let dmaConfiguration: UInt = 0x010
     static let transmitStatus: UInt = 0x014
     static let receiveQueuePointer: UInt = 0x018
@@ -307,6 +308,10 @@ struct CadenceGEMNetworkDevice<
         static var transmitEnable: UInt32 { 1 << 3 }
         static var managementPortEnable: UInt32 { 1 << 4 }
         static var startTransmit: UInt32 { 1 << 9 }
+    }
+
+    private enum UserIO {
+        static var rgmii: UInt32 { 1 << 0 }
     }
 
     private enum NetworkConfiguration {
@@ -475,6 +480,7 @@ struct CadenceGEMNetworkDevice<
         }
 
         disableController()
+        configureRGMIIInterface()
         configureMACAddress()
         configureNetworkForMDIO()
         guard prepareDMAStorage() else {
@@ -810,6 +816,13 @@ struct CadenceGEMNetworkDevice<
         let top = UInt32(mac.octet4) | UInt32(mac.octet5) << 8
         registers.write32(bottom, at: CadenceGEMRegisterLayout.specificAddress1Bottom)
         registers.write32(top, at: CadenceGEMRegisterLayout.specificAddress1Top)
+    }
+
+    private mutating func configureRGMIIInterface() {
+        // RP1 exposes Cadence GEM's selectable user-I/O block rather than a
+        // fixed RGMII datapath. Its reset/default mode cannot carry frames to
+        // the external PHY, even while Clause 22 accesses still succeed.
+        registers.write32(UserIO.rgmii, at: CadenceGEMRegisterLayout.userIO)
     }
 
     private mutating func configureNetworkForMDIO() {
