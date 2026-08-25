@@ -88,17 +88,21 @@ private enum ActiveInterruptController {
         case .none:
             return true
         case let .gicV2(driver):
-            let local = driver.shutdownCurrentProcessor()
-            let global = driver.shutdownDistributor()
-            let result = local && global
-            if result { self = .none }
-            return result
+            guard driver.shutdownCurrentProcessor(),
+                  driver.shutdownDistributor()
+            else {
+                return false
+            }
+            self = .none
+            return true
         case let .gicV3(driver):
-            let local = driver.shutdownCurrentProcessor()
-            let global = driver.shutdownDistributor()
-            let result = local && global
-            if result { self = .none }
-            return result
+            guard driver.shutdownCurrentProcessor(),
+                  driver.shutdownDistributor()
+            else {
+                return false
+            }
+            self = .none
+            return true
         }
     }
 }
@@ -230,7 +234,8 @@ enum InterruptSubsystem {
     ) -> Bool {
         guard AArch64.logicalProcessorID == 0,
               processorCount > 0,
-              processorCount <= maximumProcessorCount
+              processorCount <= maximumProcessorCount,
+              !configured
         else {
             return false
         }
@@ -477,7 +482,8 @@ enum InterruptSubsystem {
     ) -> Bool {
         guard AArch64.logicalProcessorID == 0,
               processorCount > 0,
-              processorCount <= maximumProcessorCount
+              processorCount <= maximumProcessorCount,
+              !configured
         else {
             return false
         }

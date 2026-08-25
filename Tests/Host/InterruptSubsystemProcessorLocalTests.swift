@@ -68,6 +68,7 @@ private enum TestHardware {
     nonisolated(unsafe) static var distributorInitializationCount = 0
     nonisolated(unsafe) static var localShutdownCount = 0
     nonisolated(unsafe) static var distributorShutdownCount = 0
+    nonisolated(unsafe) static var localShutdownShouldFail = false
     nonisolated(unsafe) static var hookCounts = [Int](
         repeating: 0,
         count: 4
@@ -91,6 +92,7 @@ private enum TestHardware {
         distributorInitializationCount = 0
         localShutdownCount = 0
         distributorShutdownCount = 0
+        localShutdownShouldFail = false
         hookCounts = [Int](repeating: 0, count: 4)
         replacementHookCount = 0
         replacementInstallationSucceeded = false
@@ -160,7 +162,7 @@ struct GICv2 {
 
     func shutdownCurrentProcessor() -> Bool {
         TestHardware.localShutdownCount += 1
-        return true
+        return !TestHardware.localShutdownShouldFail
     }
 
     func shutdownDistributor() -> Bool {
@@ -213,7 +215,7 @@ struct GICv3 {
 
     func shutdownCurrentProcessor() -> Bool {
         TestHardware.localShutdownCount += 1
-        return true
+        return !TestHardware.localShutdownShouldFail
     }
 
     func shutdownDistributor() -> Bool {
@@ -366,9 +368,10 @@ struct InterruptSubsystemProcessorLocalTests {
 
     static func main() {
         configuresFourProcessorLocalContextsAndRejectsMismatches()
+        preservesActiveControllerAcrossRejectedLifecycleTransitions()
         isolatesHooksTimersCountsAndSupportsHookReplacement()
         clearsProcessorLocalTimersAndHooksBeforeGlobalShutdown()
-        print("interrupt subsystem processor-local host tests: 3 passed")
+        print("interrupt subsystem processor-local host tests: 4 passed")
     }
 
     private static func configuresFourProcessorLocalContextsAndRejectsMismatches() {
@@ -540,6 +543,69 @@ struct InterruptSubsystemProcessorLocalTests {
             TestHardware.ends.count == 5,
             "acknowledged timer interrupts were not all EOIed"
         )
+    }
+
+    private static func
+    preservesActiveControllerAcrossRejectedLifecycleTransitions() {
+        TestHardware.currentCPU = 0
+        let initialLocalCounts = TestHardware.localInitializationCounts
+        let initialDistributorCount = TestHardware.distributorInitializationCount
+        let initialTimerDisables = TestHardware.timerDisableCounts[0]
+
+        expect(
+            !InterruptSubsystem.configureGICv2(
+                GICv2Configuration(
+                    distributor: DeviceResource(
+                        baseAddress: 0x3000,
+                        length: 0x1000
+                    ),
+                    cpuInterface: DeviceResource(
+                        baseAddress: 0x4000,
+                        length: 0x1000
+                    ),
+                    timerInterruptID: timerInterruptID
+                ),
+                processorCount: 1
+            ),
+            "live interrupt controller was silently replaced"
+        )
+        expect(
+            TestHardware.distributorInitializationCount
+                == initialDistributorCount,
+            "rejected reconfiguration reprogrammed the distributor"
+        )
+        expect(
+            TestHardware.localInitializationCounts == initialLocalCounts,
+            "rejected reconfiguration changed processor ownership"
+        )
+        expect(
+            TestHardware.timerDisableCounts[0] == initialTimerDisables,
+            "rejected reconfiguration stopped the active boot timer"
+        )
+        expect(
+            InterruptSubsystem.timerInterruptCount(logicalProcessorID: 3) == 0,
+            "rejected reconfiguration discarded a secondary CPU context"
+        )
+
+        TestHardware.localShutdownShouldFail = true
+        expect(
+            !InterruptSubsystem.quiesceForKernelRestart(),
+            "failed processor-local shutdown was accepted"
+        )
+        expect(
+            TestHardware.localShutdownCount == 1,
+            "processor-local shutdown was not attempted exactly once"
+        )
+        expect(
+            TestHardware.distributorShutdownCount == 0,
+            "global interrupts were disabled after local shutdown failed"
+        )
+        expect(
+            InterruptSubsystem.timerInterruptCount(logicalProcessorID: 3) == 0,
+            "failed shutdown discarded an active secondary CPU context"
+        )
+        TestHardware.localShutdownShouldFail = false
+        TestHardware.localShutdownCount = 0
     }
 
     private static func clearsProcessorLocalTimersAndHooksBeforeGlobalShutdown() {
