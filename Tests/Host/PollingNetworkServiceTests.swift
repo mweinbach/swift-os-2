@@ -3,8 +3,9 @@ struct PollingNetworkServiceTests {
     static func main() {
         ownsLinkAndDrivesBoundedDHCPWork()
         rejectsUnsafeScratchLayouts()
+        ownsBoundedTCPListenerOnlyAfterAddressConfiguration()
         echoesOnlyBoundedOnLinkUDPRequests()
-        print("Polling network service: 3 groups passed")
+        print("Polling network service: 4 groups passed")
     }
 
     private static func ownsLinkAndDrivesBoundedDHCPWork() {
@@ -93,6 +94,70 @@ struct PollingNetworkServiceTests {
                 ) != nil,
                 "disjoint scratch was rejected"
             )
+        }
+    }
+
+    private static func ownsBoundedTCPListenerOnlyAfterAddressConfiguration() {
+        let address = IPv4Address(192, 0, 2, 10)
+        var receive = [UInt8](repeating: 0, count: 2_048)
+        var transmit = [UInt8](repeating: 0, count: 2_048)
+        receive.withUnsafeMutableBytes { receiveBytes in
+            transmit.withUnsafeMutableBytes { transmitBytes in
+                guard let receiveBase = receiveBytes.baseAddress,
+                      let transmitBase = transmitBytes.baseAddress,
+                      var service = PollingNetworkService(
+                          link: TestLink(),
+                          receiveScratchAddress: UInt64(
+                              UInt(bitPattern: receiveBase)
+                          ),
+                          transmitScratchAddress: UInt64(
+                              UInt(bitPattern: transmitBase)
+                          ),
+                          scratchByteCount: 2_048,
+                          dhcpTransactionIdentifier: 1,
+                          timing: IPv4PollingStackTiming(
+                              arpEntryLifetimeTicks: 1_000,
+                              arpProbeIntervalTicks: 10,
+                              dhcpRetryPolicy: DHCPv4RetryPolicy(
+                                  initialRetryTicks: 10,
+                                  maximumRetryTicks: 40
+                              ),
+                              counterFrequency: 100
+                          ),
+                          startAtTicks: 0
+                      )
+                else { fail("TCP polling service was rejected") }
+
+                expect(
+                    service.tcpResponder.connection.phase == .closed,
+                    "TCP listener opened before the interface had an address"
+                )
+                service.configureStatically(
+                    IPv4NetworkConfiguration(
+                        address: address,
+                        subnetMask: IPv4Address(255, 255, 255, 0),
+                        defaultRouter: nil,
+                        domainNameServer: nil
+                    )
+                )
+                guard case .idle = service.poll(nowTicks: 1) else {
+                    fail("idle TCP listener performed unexpected network work")
+                }
+                expect(
+                    service.tcpResponder.connection.phase == .listen,
+                    "configured interface did not own its TCP listener"
+                )
+                expect(
+                    service.tcpResponder.connection.localAddress == address
+                        && service.tcpResponder.connection.localPort == 7,
+                    "TCP listener was not pinned to the configured endpoint"
+                )
+                expect(
+                    service.tcpResponder.retryPolicy.initialRetryTicks == 25
+                        && service.tcpResponder.retryPolicy.maximumRetries == 4,
+                    "TCP retry policy escaped its real-counter bounds"
+                )
+            }
         }
     }
 

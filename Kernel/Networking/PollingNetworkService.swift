@@ -6,6 +6,7 @@
 struct PollingNetworkService<Link: NetworkLink> {
     private(set) var link: Link
     private(set) var stack: IPv4PollingStack
+    private(set) var tcpResponder: NetworkTCPResponder
 
     let receiveScratchAddress: UInt64
     let transmitScratchAddress: UInt64
@@ -52,6 +53,18 @@ struct PollingNetworkService<Link: NetworkLink> {
             timing: timing,
             startAtTicks: startAtTicks
         )
+        let frequency = timing.counterFrequency
+        let timeWaitTicks = frequency > NetworkMonotonicTick.maximumInterval / 2
+            ? NetworkMonotonicTick.maximumInterval
+            : frequency * 2
+        tcpResponder = NetworkTCPResponder(
+            retryPolicy: TCPConnectionRetryPolicy(
+                initialRetryTicks: max(frequency / 4, 1),
+                maximumRetryTicks: frequency,
+                maximumRetries: 4,
+                timeWaitTicks: timeWaitTicks
+            )
+        )
         self.receiveScratchAddress = receiveScratchAddress
         self.transmitScratchAddress = transmitScratchAddress
         self.scratchByteCount = Int(scratchByteCount)
@@ -73,12 +86,44 @@ struct PollingNetworkService<Link: NetworkLink> {
         else {
             return .deviceFault
         }
-        return stack.poll(
+        let event = stack.poll(
             link: &link,
             nowTicks: nowTicks,
             receiveScratch: receive,
             transmitScratch: transmit
         )
+        tcpResponder.synchronize(
+            configuration: stack.networkConfiguration,
+            nowTicks: nowTicks
+        )
+        if case .tcpSegment(let segment) = event {
+            _ = tcpResponder.receive(
+                segment,
+                nowTicks: nowTicks,
+                applicationScratch: transmit
+            )
+        }
+        guard let action = tcpResponder.actionDue(nowTicks: nowTicks) else {
+            return event
+        }
+        switch stack.sendTCP(
+            link: &link,
+            action: action,
+            connection: &tcpResponder.connection,
+            nowTicks: nowTicks,
+            transmitScratch: transmit
+        ) {
+        case .sent, .arpRequestSent, .awaitingARP:
+            return event
+        case .transmitScratchTooSmall(let required):
+            return .transmitScratchTooSmall(required: required)
+        case .linkIdentityMismatch(let expected, let actual):
+            return .linkIdentityMismatch(expected: expected, actual: actual)
+        case .transmitFailed(let failure):
+            return .transmitFailed(failure)
+        case .noNetworkConfiguration, .noRoute, .payloadTooLarge:
+            return .packetIgnored
+        }
     }
 
     mutating func sendUDP(

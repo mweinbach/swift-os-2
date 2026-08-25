@@ -30,7 +30,10 @@ struct IPv4PollingStackTests {
         rejectsBroadcastICMPEchoAmplification()
         answersICMPEchoRequests()
         deliversInboundUDPAndRejectsInvalidBounds()
-        print("IPv4 polling stack: 17 groups passed")
+        deliversInboundTCPAndRejectsInvalidEnvelopes()
+        resolvesTCPARPAndCommitsOnlyAcceptedFrames()
+        drivesBoundedOnLinkTCPEchoAndGracefulClose()
+        print("IPv4 polling stack: 20 groups passed")
     }
 
     private static func drivesDHCPDiscoverOfferRequestAndAck() {
@@ -2119,6 +2122,414 @@ struct IPv4PollingStackTests {
         }
     }
 
+    private static func deliversInboundTCPAndRejectsInvalidEnvelopes() {
+        let localAddress = IPv4Address(192, 0, 2, 10)
+        let peerAddress = IPv4Address(192, 0, 2, 20)
+        var stack = staticallyConfiguredStack(address: localAddress)
+        var link = FakeNetworkLink(macAddress: localMAC)
+        var receive = [UInt8](repeating: 0, count: 1_514)
+        var transmit = [UInt8](repeating: 0, count: 1_514)
+        let header = TCPHeader(
+            sourcePort: 40_007,
+            destinationPort: 7,
+            sequenceNumber: UInt32.max,
+            acknowledgementNumber: 0,
+            flags: .syn,
+            windowSize: 512,
+            options: TCPOptions(maximumSegmentSize: 512)
+        )
+        link.inboundFrame = makeTCPFrame(
+            sourceHardwareAddress: peerMAC,
+            destinationHardwareAddress: localMAC,
+            sourceAddress: peerAddress,
+            destinationAddress: localAddress,
+            header: header,
+            payload: []
+        )
+        let event = poll(
+            &stack,
+            link: &link,
+            nowTicks: 1,
+            receive: &receive,
+            transmit: &transmit
+        )
+        guard case .tcpSegment(let inbound) = event else {
+            fail("valid inbound TCP SYN was not delivered")
+        }
+        expect(inbound.sourceAddress == peerAddress, "inbound TCP source")
+        expect(inbound.destinationAddress == localAddress,
+               "inbound TCP destination")
+        expect(inbound.segment.header == header, "inbound TCP header")
+        expect(inbound.segment.payload.count == 0, "inbound SYN payload")
+
+        var corrupted = makeTCPFrame(
+            sourceHardwareAddress: peerMAC,
+            destinationHardwareAddress: localMAC,
+            sourceAddress: peerAddress,
+            destinationAddress: localAddress,
+            header: header,
+            payload: []
+        )
+        corrupted[14 + 20 + 16] ^= 1
+        link.inboundFrame = corrupted
+        guard case .malformedProtocolPacket = poll(
+            &stack,
+            link: &link,
+            nowTicks: 2,
+            receive: &receive,
+            transmit: &transmit
+        ) else {
+            fail("inbound TCP packet bypassed mandatory pseudo-header checksum")
+        }
+
+        link.inboundFrame = makeTCPFrame(
+            sourceHardwareAddress: peerMAC,
+            destinationHardwareAddress: .broadcast,
+            sourceAddress: peerAddress,
+            destinationAddress: .limitedBroadcast,
+            header: header,
+            payload: []
+        )
+        guard case .packetIgnored = poll(
+            &stack,
+            link: &link,
+            nowTicks: 3,
+            receive: &receive,
+            transmit: &transmit
+        ) else {
+            fail("broadcast TCP segment was delivered to a unicast listener")
+        }
+
+        link.inboundFrame = makeTCPFrame(
+            sourceHardwareAddress: peerMAC,
+            destinationHardwareAddress: localMAC,
+            sourceAddress: peerAddress,
+            destinationAddress: IPv4Address(192, 0, 2, 99),
+            header: header,
+            payload: []
+        )
+        guard case .packetIgnored = poll(
+            &stack,
+            link: &link,
+            nowTicks: 4,
+            receive: &receive,
+            transmit: &transmit
+        ) else {
+            fail("TCP segment addressed to another IPv4 host was delivered")
+        }
+    }
+
+    private static func resolvesTCPARPAndCommitsOnlyAcceptedFrames() {
+        let localAddress = IPv4Address(10, 30, 0, 10)
+        let peerAddress = IPv4Address(10, 30, 0, 20)
+        var stack = staticallyConfiguredStack(address: localAddress)
+        var link = FakeNetworkLink(macAddress: localMAC)
+        var receive = [UInt8](repeating: 0, count: 1_514)
+        var transmit = [UInt8](repeating: 0, count: 1_514)
+        var connection = TCPConnection(
+            retryPolicy: TCPConnectionRetryPolicy(
+                initialRetryTicks: 10,
+                maximumRetryTicks: 40,
+                maximumRetries: 3,
+                timeWaitTicks: 20
+            )
+        )
+        expect(
+            connection.connect(
+                localAddress: localAddress,
+                localPort: 40_007,
+                remoteAddress: peerAddress,
+                remotePort: 7,
+                initialSequenceNumber: 90,
+                nowTicks: 50
+            ) == .started,
+            "stack TCP active open fixture rejected"
+        )
+        guard let action = connection.actionDue(nowTicks: 50) else {
+            fail("stack TCP active SYN was not due")
+        }
+        let initialResolution = sendTCP(
+            &stack,
+            link: &link,
+            action: action,
+            connection: &connection,
+            nowTicks: 50,
+            transmit: &transmit
+        )
+        expect(initialResolution == .arpRequestSent(target: peerAddress),
+               "unresolved TCP peer did not trigger ARP")
+        expect(connection.actionDue(nowTicks: 50) == action,
+               "TCP action was committed before the ARP-resolved frame existed")
+        expectARPFrame(
+            link.transmittedFrame,
+            operation: .request,
+            senderHardwareAddress: localMAC,
+            senderProtocolAddress: localAddress,
+            targetHardwareAddress: .zero,
+            targetProtocolAddress: peerAddress,
+            ethernetDestination: .broadcast
+        )
+        expect(
+            sendTCP(
+                &stack,
+                link: &link,
+                action: action,
+                connection: &connection,
+                nowTicks: 60,
+                transmit: &transmit
+            ) == .awaitingARP(target: peerAddress, retryAtTicks: 70),
+            "TCP ARP request was not throttled"
+        )
+
+        link.inboundFrame = makeARPFrame(
+            operation: .reply,
+            senderHardwareAddress: peerMAC,
+            senderProtocolAddress: peerAddress,
+            targetHardwareAddress: localMAC,
+            targetProtocolAddress: localAddress,
+            ethernetDestination: localMAC
+        )
+        guard case .arpNeighborLearned = poll(
+            &stack,
+            link: &link,
+            nowTicks: 61,
+            receive: &receive,
+            transmit: &transmit
+        ) else {
+            fail("TCP ARP reply did not resolve its peer")
+        }
+
+        var shortTransmit = [UInt8](repeating: 0, count: 59)
+        expect(
+            sendTCP(
+                &stack,
+                link: &link,
+                action: action,
+                connection: &connection,
+                nowTicks: 62,
+                transmit: &shortTransmit
+            ) == .transmitScratchTooSmall(required: 60),
+            "TCP SYN accepted undersized minimum Ethernet scratch"
+        )
+        expect(connection.actionDue(nowTicks: 62) == action,
+               "undersized TCP scratch consumed the pending SYN")
+
+        link.transmitResult = .timedOut
+        expect(
+            sendTCP(
+                &stack,
+                link: &link,
+                action: action,
+                connection: &connection,
+                nowTicks: 63,
+                transmit: &transmit
+            ) == .transmitFailed(.timedOut),
+            "failed TCP link submission was not surfaced"
+        )
+        expect(connection.actionDue(nowTicks: 63) == action,
+               "failed TCP link submission advanced retry state")
+
+        link.transmitResult = .sent
+        let sent = sendTCP(
+            &stack,
+            link: &link,
+            action: action,
+            connection: &connection,
+            nowTicks: 64,
+            transmit: &transmit
+        )
+        guard case .sent(let byteCount) = sent, byteCount == 60 else {
+            fail("resolved TCP SYN did not produce padded Ethernet frame")
+        }
+        expect(connection.actionDue(nowTicks: 64) == nil,
+               "successful TCP send did not commit its connection action")
+        expect(connection.actionDue(nowTicks: 74)?.isRetransmission == true,
+               "successful TCP send did not arm its retransmission deadline")
+        expectTCPFrame(
+            link.transmittedFrame,
+            sourceHardwareAddress: localMAC,
+            destinationHardwareAddress: peerMAC,
+            sourceAddress: localAddress,
+            destinationAddress: peerAddress,
+            expectedHeader: action.header,
+            payload: []
+        )
+    }
+
+    private static func drivesBoundedOnLinkTCPEchoAndGracefulClose() {
+        let localAddress = IPv4Address(10, 40, 0, 10)
+        let peerAddress = IPv4Address(10, 40, 0, 20)
+        let remotePort: UInt16 = 40_007
+        let policy = TCPConnectionRetryPolicy(
+            initialRetryTicks: 10,
+            maximumRetryTicks: 40,
+            maximumRetries: 3,
+            timeWaitTicks: 20
+        )
+        let configuration = IPv4NetworkConfiguration(
+            address: localAddress,
+            subnetMask: IPv4Address(255, 255, 255, 0),
+            defaultRouter: nil,
+            domainNameServer: nil
+        )
+        var responder = NetworkTCPResponder(retryPolicy: policy)
+        responder.synchronize(configuration: configuration, nowTicks: 100)
+        expect(responder.connection.phase == .listen,
+               "TCP responder did not arm a listener for its interface")
+
+        var application = [UInt8](repeating: 0, count: 512)
+        let synHeader = TCPHeader(
+            sourcePort: remotePort,
+            destinationPort: 7,
+            sequenceNumber: 700,
+            acknowledgementNumber: 0,
+            flags: .syn,
+            windowSize: 512,
+            options: TCPOptions(maximumSegmentSize: 512)
+        )
+        expect(
+            deliverResponderSegment(
+                &responder,
+                sourceAddress: peerAddress,
+                destinationAddress: localAddress,
+                header: synHeader,
+                payload: [],
+                application: &application,
+                nowTicks: 101
+            ) == .responseQueued,
+            "TCP responder did not queue SYN/ACK"
+        )
+        guard let synAcknowledgement = responder.actionDue(nowTicks: 101) else {
+            fail("TCP responder SYN/ACK disappeared")
+        }
+        expect(synAcknowledgement.header.flags == .syn | .acknowledgement,
+               "TCP responder SYN/ACK flags")
+        expect(synAcknowledgement.header.acknowledgementNumber == 701,
+               "TCP responder SYN/ACK cumulative sequence")
+        responder.connection.noteTransmitted(
+            action: synAcknowledgement,
+            nowTicks: 101
+        )
+        let acknowledgment = TCPHeader(
+            sourcePort: remotePort,
+            destinationPort: 7,
+            sequenceNumber: 701,
+            acknowledgementNumber: 101,
+            flags: .acknowledgement,
+            windowSize: 512
+        )
+        expect(
+            deliverResponderSegment(
+                &responder,
+                sourceAddress: peerAddress,
+                destinationAddress: localAddress,
+                header: acknowledgment,
+                payload: [],
+                application: &application,
+                nowTicks: 102
+            ) == .accepted,
+            "TCP responder did not complete its passive handshake"
+        )
+
+        let request: [UInt8] = [1, 2, 3, 4, 5]
+        let dataHeader = TCPHeader(
+            sourcePort: remotePort,
+            destinationPort: 7,
+            sequenceNumber: 701,
+            acknowledgementNumber: 101,
+            flags: .acknowledgement | .push,
+            windowSize: 512
+        )
+        expect(
+            deliverResponderSegment(
+                &responder,
+                sourceAddress: peerAddress,
+                destinationAddress: localAddress,
+                header: dataHeader,
+                payload: request,
+                application: &application,
+                nowTicks: 103
+            ) == .echoQueued(byteCount: request.count),
+            "TCP responder did not queue bounded application echo"
+        )
+        guard let echo = responder.actionDue(nowTicks: 103) else {
+            fail("TCP responder echo action disappeared")
+        }
+        expect(echo.header.flags == .acknowledgement | .push,
+               "TCP responder failed to piggyback its cumulative ACK")
+        expect(echo.header.acknowledgementNumber == 706,
+               "TCP responder echo ACK did not consume request")
+        responder.connection.noteTransmitted(action: echo, nowTicks: 103)
+
+        let finishHeader = TCPHeader(
+            sourcePort: remotePort,
+            destinationPort: 7,
+            sequenceNumber: 706,
+            acknowledgementNumber: 106,
+            flags: .fin | .acknowledgement,
+            windowSize: 512
+        )
+        expect(
+            deliverResponderSegment(
+                &responder,
+                sourceAddress: peerAddress,
+                destinationAddress: localAddress,
+                header: finishHeader,
+                payload: [],
+                application: &application,
+                nowTicks: 104
+            ) == .peerClosing,
+            "TCP responder did not coalesce a graceful FIN/ACK"
+        )
+        guard let finish = responder.actionDue(nowTicks: 104) else {
+            fail("TCP responder FIN/ACK disappeared")
+        }
+        expect(finish.header.flags == .fin | .acknowledgement,
+               "TCP responder graceful-close flags")
+        expect(finish.header.acknowledgementNumber == 707,
+               "TCP responder FIN acknowledgement")
+        responder.connection.noteTransmitted(action: finish, nowTicks: 104)
+        let finalAcknowledgement = TCPHeader(
+            sourcePort: remotePort,
+            destinationPort: 7,
+            sequenceNumber: 707,
+            acknowledgementNumber: 107,
+            flags: .acknowledgement,
+            windowSize: 512
+        )
+        expect(
+            deliverResponderSegment(
+                &responder,
+                sourceAddress: peerAddress,
+                destinationAddress: localAddress,
+                header: finalAcknowledgement,
+                payload: [],
+                application: &application,
+                nowTicks: 105
+            ) == .closed,
+            "TCP responder final ACK did not release its one connection"
+        )
+        responder.synchronize(configuration: configuration, nowTicks: 106)
+        expect(responder.connection.phase == .listen,
+               "TCP responder did not rearm after completed close")
+
+        expect(
+            deliverResponderSegment(
+                &responder,
+                sourceAddress: IPv4Address(10, 41, 0, 20),
+                destinationAddress: localAddress,
+                header: synHeader,
+                payload: [],
+                application: &application,
+                nowTicks: 107
+            ) == .ignored,
+            "TCP responder accepted an off-link remote identity"
+        )
+        responder.synchronize(configuration: nil, nowTicks: 108)
+        expect(responder.connection.phase == .closed,
+               "TCP responder retained listener after DHCP address revocation")
+    }
+
     private static func staticallyConfiguredStack(
         address: IPv4Address,
         router: IPv4Address? = nil,
@@ -2179,6 +2590,67 @@ struct IPv4PollingStackTests {
                     payload: payloadBytes,
                     nowTicks: nowTicks,
                     transmitScratch: transmitBytes
+                )
+            }
+        }
+    }
+
+    private static func sendTCP(
+        _ stack: inout IPv4PollingStack,
+        link: inout FakeNetworkLink,
+        action: TCPConnectionAction,
+        connection: inout TCPConnection,
+        nowTicks: UInt64,
+        transmit: inout [UInt8]
+    ) -> IPv4TCPSendResult {
+        transmit.withUnsafeMutableBytes { output in
+            stack.sendTCP(
+                link: &link,
+                action: action,
+                connection: &connection,
+                nowTicks: nowTicks,
+                transmitScratch: output
+            )
+        }
+    }
+
+    private static func deliverResponderSegment(
+        _ responder: inout NetworkTCPResponder,
+        sourceAddress: IPv4Address,
+        destinationAddress: IPv4Address,
+        header: TCPHeader,
+        payload: [UInt8],
+        application: inout [UInt8],
+        nowTicks: UInt64
+    ) -> NetworkTCPResponderEvent {
+        let frameBytes = makeTCPFrame(
+            sourceHardwareAddress: peerMAC,
+            destinationHardwareAddress: localMAC,
+            sourceAddress: sourceAddress,
+            destinationAddress: destinationAddress,
+            header: header,
+            payload: payload
+        )
+        return frameBytes.withUnsafeBytes { bytes in
+            guard case .decoded(let frame) = EthernetIIFrameDecoder.decode(bytes),
+                  case .decoded(let packet) = IPv4Decoder.decode(frame.payload),
+                  case .decoded(let segment) = TCPDecoder.decode(
+                      packet.payload,
+                      sourceAddress: packet.header.source,
+                      destinationAddress: packet.header.destination
+                  )
+            else {
+                fail("TCP responder fixture failed wire decoding")
+            }
+            return application.withUnsafeMutableBytes { scratch in
+                responder.receive(
+                    IPv4InboundTCPSegment(
+                        sourceAddress: sourceAddress,
+                        destinationAddress: destinationAddress,
+                        segment: segment
+                    ),
+                    nowTicks: nowTicks,
+                    applicationScratch: scratch
                 )
             }
         }
@@ -2326,6 +2798,69 @@ struct IPv4PollingStackTests {
                 into: bytes
             ) else {
                 fail("test Ethernet encode")
+            }
+            frameByteCount = count
+        }
+        return Array(output[0..<frameByteCount])
+    }
+
+    private static func makeTCPFrame(
+        sourceHardwareAddress: MACAddress,
+        destinationHardwareAddress: MACAddress,
+        sourceAddress: IPv4Address,
+        destinationAddress: IPv4Address,
+        header: TCPHeader,
+        payload: [UInt8]
+    ) -> [UInt8] {
+        var output = [UInt8](repeating: 0, count: 1_514)
+        let tcpHeaderByteCount = 20
+            + (header.options.maximumSegmentSize == nil ? 0 : 4)
+        let tcpByteCount = tcpHeaderByteCount + payload.count
+        let ipByteCount = 20 + tcpByteCount
+        var frameByteCount = 0
+        output.withUnsafeMutableBytes { bytes in
+            guard let tcpOutput = mutableView(bytes, offset: 34, count: tcpByteCount),
+                  let ipHeader = mutableView(bytes, offset: 14, count: 20)
+            else {
+                fail("TCP frame scratch slicing")
+            }
+            let encoded = payload.withUnsafeBytes {
+                TCPEncoder.encode(
+                    header,
+                    sourceAddress: sourceAddress,
+                    destinationAddress: destinationAddress,
+                    payload: $0,
+                    into: tcpOutput
+                )
+            }
+            guard case .encoded = encoded else {
+                fail("TCP frame fixture segment encoding failed")
+            }
+            guard case .encoded = IPv4HeaderEncoder.encode(
+                IPv4Header(
+                    differentiatedServicesAndECN: 0,
+                    identification: 1,
+                    dontFragment: true,
+                    timeToLive: 64,
+                    protocolNumber: IPv4Protocol.tcp,
+                    source: sourceAddress,
+                    destination: destinationAddress
+                ),
+                payloadByteCount: tcpByteCount,
+                into: ipHeader
+            ) else {
+                fail("TCP frame fixture IPv4 encoding failed")
+            }
+            guard let ipPacket = rawView(bytes, offset: 14, count: ipByteCount),
+                  case .encoded(let count) = EthernetIIFrameEncoder.encode(
+                      destination: destinationHardwareAddress,
+                      source: sourceHardwareAddress,
+                      etherType: .ipv4,
+                      payload: ipPacket,
+                      into: bytes
+                  )
+            else {
+                fail("TCP frame fixture Ethernet encoding failed")
             }
             frameByteCount = count
         }
@@ -2613,6 +3148,38 @@ struct IPv4PollingStackTests {
             expect(echo.identifier == identifier, "ICMP echo identifier")
             expect(echo.sequenceNumber == sequenceNumber, "ICMP echo sequence")
             expect(bytesEqual(echo.payload, payload), "ICMP echo payload")
+        }
+    }
+
+    private static func expectTCPFrame(
+        _ frameBytes: [UInt8],
+        sourceHardwareAddress: MACAddress,
+        destinationHardwareAddress: MACAddress,
+        sourceAddress: IPv4Address,
+        destinationAddress: IPv4Address,
+        expectedHeader: TCPHeader,
+        payload: [UInt8]
+    ) {
+        frameBytes.withUnsafeBytes { bytes in
+            guard case .decoded(let frame) = EthernetIIFrameDecoder.decode(bytes),
+                  frame.source == sourceHardwareAddress,
+                  frame.destination == destinationHardwareAddress,
+                  case .decoded(let packet) = IPv4Decoder.decode(frame.payload),
+                  packet.header.protocolNumber == IPv4Protocol.tcp,
+                  packet.header.source == sourceAddress,
+                  packet.header.destination == destinationAddress,
+                  case .decoded(let segment) = TCPDecoder.decode(
+                      packet.payload,
+                      sourceAddress: sourceAddress,
+                      destinationAddress: destinationAddress
+                  )
+            else {
+                fail("invalid TCP frame Ethernet/IPv4/pseudo-checksum envelope")
+            }
+            expect(segment.header == expectedHeader,
+                   "outbound TCP frame semantic header")
+            expect(bytesEqual(segment.payload, payload),
+                   "outbound TCP frame payload")
         }
     }
 

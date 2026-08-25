@@ -589,6 +589,7 @@ network-stack-host-test: | $(BUILD_DIR)
 		Kernel/Networking/NetworkLink.swift \
 		Kernel/Networking/DHCPv4Client.swift \
 		Kernel/Networking/IPv4PollingStack.swift \
+		Kernel/Networking/NetworkTCPResponder.swift \
 		Tests/Host/IPv4PollingStackTests.swift \
 		-o $(BUILD_DIR)/ipv4-polling-stack-host-tests
 	$(BUILD_DIR)/ipv4-polling-stack-host-tests
@@ -604,6 +605,7 @@ network-stack-host-test: | $(BUILD_DIR)
 		Kernel/Networking/NetworkLink.swift \
 		Kernel/Networking/DHCPv4Client.swift \
 		Kernel/Networking/IPv4PollingStack.swift \
+		Kernel/Networking/NetworkTCPResponder.swift \
 		Kernel/Networking/PollingNetworkService.swift \
 		Kernel/Networking/NetworkDatagramResponder.swift \
 		Tests/Host/PollingNetworkServiceTests.swift \
@@ -690,6 +692,7 @@ network-boot-coordinator-host-test: | $(BUILD_DIR)
 		Kernel/Networking/NetworkLink.swift \
 		Kernel/Networking/DHCPv4Client.swift \
 		Kernel/Networking/IPv4PollingStack.swift \
+		Kernel/Networking/NetworkTCPResponder.swift \
 		Kernel/Networking/PollingNetworkService.swift \
 		Kernel/Networking/NetworkBootCoordinator.swift \
 		Tests/Host/NetworkBootCoordinatorTests.swift \

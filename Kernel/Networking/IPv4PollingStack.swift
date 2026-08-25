@@ -229,6 +229,14 @@ struct IPv4InboundUDPDatagram {
     let payload: UnsafeRawBufferPointer
 }
 
+/// The decoded payload borrows RX scratch only for the current poll event.
+/// Consumers must copy application bytes before another receive operation.
+struct IPv4InboundTCPSegment {
+    let sourceAddress: IPv4Address
+    let destinationAddress: IPv4Address
+    let segment: TCPSegment
+}
+
 enum IPv4PollingStackEvent {
     case idle
     case linkDown
@@ -250,10 +258,23 @@ enum IPv4PollingStackEvent {
     case dhcpConfigured(DHCPv4Lease)
     case dhcpRejected(DHCPv4ReceiveRejection)
     case udpDatagram(IPv4InboundUDPDatagram)
+    case tcpSegment(IPv4InboundTCPSegment)
     case transmitFailed(NetworkLinkTransmitResult)
 }
 
 enum IPv4UDPSendResult: Equatable {
+    case sent(frameByteCount: Int)
+    case arpRequestSent(target: IPv4Address)
+    case awaitingARP(target: IPv4Address, retryAtTicks: UInt64)
+    case noNetworkConfiguration
+    case noRoute(destination: IPv4Address)
+    case payloadTooLarge(requested: Int, maximum: Int)
+    case transmitScratchTooSmall(required: Int)
+    case linkIdentityMismatch(expected: MACAddress, actual: MACAddress)
+    case transmitFailed(NetworkLinkTransmitResult)
+}
+
+enum IPv4TCPSendResult: Equatable {
     case sent(frameByteCount: Int)
     case arpRequestSent(target: IPv4Address)
     case awaitingARP(target: IPv4Address, retryAtTicks: UInt64)
@@ -520,6 +541,131 @@ struct IPv4PollingStack {
         }
     }
 
+    /// Emits one owned TCP connection action. A pending connection action is
+    /// acknowledged only after its complete Ethernet frame reaches the link;
+    /// ARP discovery, scratch failures, and device rejection leave it due.
+    mutating func sendTCP<Link: NetworkLink>(
+        link: inout Link,
+        action: TCPConnectionAction,
+        connection: inout TCPConnection,
+        nowTicks: UInt64,
+        transmitScratch: UnsafeMutableRawBufferPointer
+    ) -> IPv4TCPSendResult {
+        guard link.macAddress == hardwareAddress else {
+            return .linkIdentityMismatch(
+                expected: hardwareAddress,
+                actual: link.macAddress
+            )
+        }
+        _ = refreshDHCPState(nowTicks: nowTicks)
+        guard let configuration = networkConfiguration else {
+            return .noNetworkConfiguration
+        }
+        let destinationAddress = action.destinationAddress
+        guard action.sourceAddress == configuration.address,
+              Self.isUsableUnicast(destinationAddress),
+              destinationAddress != configuration.address,
+              !configuration.isDirectedBroadcastAddress(destinationAddress)
+        else {
+            return .noRoute(destination: destinationAddress)
+        }
+        guard action.payloadByteCount >= 0 else {
+            return .transmitFailed(.invalidFrame)
+        }
+        let tcpHeaderByteCount = TCPProtocol.minimumHeaderByteCount
+            + (action.header.options.maximumSegmentSize == nil ? 0 : 4)
+        let linkIPv4MTU = min(
+            Int(link.mtu),
+            EthernetIIProtocol.maximumPayloadByteCount
+        )
+        let minimumIPv4ByteCount = IPv4Protocol.headerByteCount
+            + tcpHeaderByteCount
+        let maximumPayloadByteCount = linkIPv4MTU >= minimumIPv4ByteCount
+            ? linkIPv4MTU - minimumIPv4ByteCount
+            : 0
+        guard action.payloadByteCount <= maximumPayloadByteCount else {
+            return .payloadTooLarge(
+                requested: action.payloadByteCount,
+                maximum: maximumPayloadByteCount
+            )
+        }
+
+        let nextHop: IPv4Address
+        if configuration.isOnLocalSubnet(destinationAddress) {
+            guard configuration.isUsableNeighbor(destinationAddress) else {
+                return .noRoute(destination: destinationAddress)
+            }
+            nextHop = destinationAddress
+        } else if let router = configuration.defaultRouter,
+                  Self.isUsableUnicast(router),
+                  configuration.isUsableNeighbor(router)
+        {
+            nextHop = router
+        } else {
+            return .noRoute(destination: destinationAddress)
+        }
+
+        let destinationHardwareAddress: MACAddress
+        if let resolved = neighbors.hardwareAddress(
+            for: nextHop,
+            nowTicks: nowTicks,
+            lifetimeTicks: timing.arpEntryLifetimeTicks
+        ) {
+            destinationHardwareAddress = resolved
+        } else if pendingARPAddress == nextHop,
+                  !NetworkMonotonicTick.hasReached(
+                      nextARPProbeDeadlineTicks,
+                      nowTicks: nowTicks
+                  )
+        {
+            return .awaitingARP(
+                target: nextHop,
+                retryAtTicks: nextARPProbeDeadlineTicks
+            )
+        } else {
+            let outcome = transmitARPRequest(
+                target: nextHop,
+                sourceAddress: configuration.address,
+                link: &link,
+                transmitScratch: transmitScratch
+            )
+            switch outcome {
+            case .sent:
+                pendingARPAddress = nextHop
+                nextARPProbeDeadlineTicks = NetworkMonotonicTick.deadline(
+                    after: timing.arpProbeIntervalTicks,
+                    startingAt: nowTicks
+                )
+                return .arpRequestSent(target: nextHop)
+            case .scratchTooSmall(let required):
+                return .transmitScratchTooSmall(required: required)
+            case .invalidPacket:
+                return .transmitFailed(.invalidFrame)
+            case .linkFailure(let failure):
+                return .transmitFailed(failure)
+            }
+        }
+
+        let outcome = transmitTCPFrame(
+            action: action,
+            connection: &connection,
+            destinationHardwareAddress: destinationHardwareAddress,
+            link: &link,
+            transmitScratch: transmitScratch
+        )
+        switch outcome {
+        case .sent(let frameByteCount):
+            connection.noteTransmitted(action: action, nowTicks: nowTicks)
+            return .sent(frameByteCount: frameByteCount)
+        case .scratchTooSmall(let required):
+            return .transmitScratchTooSmall(required: required)
+        case .invalidPacket:
+            return .transmitFailed(.invalidFrame)
+        case .linkFailure(let failure):
+            return .transmitFailed(failure)
+        }
+    }
+
     private mutating func processReceivedFrame<Link: NetworkLink>(
         _ bytes: UnsafeRawBufferPointer,
         link: inout Link,
@@ -594,6 +740,34 @@ struct IPv4PollingStack {
                     sourcePort: datagram.sourcePort,
                     destinationPort: datagram.destinationPort,
                     payload: datagram.payload
+                )
+            )
+        }
+
+        if packet.header.protocolNumber == IPv4Protocol.tcp {
+            guard let configuration = networkConfiguration,
+                  frame.destination == hardwareAddress,
+                  packet.header.destination == configuration.address,
+                  Self.isUsableUnicast(packet.header.source)
+            else {
+                return .packetIgnored
+            }
+            let segment: TCPSegment
+            switch TCPDecoder.decode(
+                packet.payload,
+                sourceAddress: packet.header.source,
+                destinationAddress: packet.header.destination
+            ) {
+            case .decoded(let decoded):
+                segment = decoded
+            case .rejected:
+                return .malformedProtocolPacket
+            }
+            return .tcpSegment(
+                IPv4InboundTCPSegment(
+                    sourceAddress: packet.header.source,
+                    destinationAddress: packet.header.destination,
+                    segment: segment
                 )
             )
         }
@@ -1072,6 +1246,75 @@ struct IPv4PollingStack {
                       destination: destinationAddress
                   ),
                   payloadByteCount: udpByteCount,
+                  into: ipv4HeaderOutput
+              ),
+              let ipv4Packet = Self.rawView(
+                  transmitScratch,
+                  offset: Self.ethernetHeaderByteCount,
+                  count: ipv4ByteCount
+              )
+        else {
+            return .invalidPacket
+        }
+        return encodeAndTransmitEthernet(
+            destinationHardwareAddress: destinationHardwareAddress,
+            etherType: .ipv4,
+            payload: ipv4Packet,
+            link: &link,
+            transmitScratch: transmitScratch
+        )
+    }
+
+    private mutating func transmitTCPFrame<Link: NetworkLink>(
+        action: TCPConnectionAction,
+        connection: inout TCPConnection,
+        destinationHardwareAddress: MACAddress,
+        link: inout Link,
+        transmitScratch: UnsafeMutableRawBufferPointer
+    ) -> IPv4StackTransmitOutcome {
+        let tcpHeaderByteCount = TCPProtocol.minimumHeaderByteCount
+            + (action.header.options.maximumSegmentSize == nil ? 0 : 4)
+        let tcpByteCount = tcpHeaderByteCount + action.payloadByteCount
+        let ipv4ByteCount = IPv4Protocol.headerByteCount + tcpByteCount
+        let frameByteCount = Self.paddedEthernetFrameByteCount(
+            payloadByteCount: ipv4ByteCount
+        )
+        guard ipv4ByteCount <= Int(link.mtu),
+              ipv4ByteCount <= EthernetIIProtocol.maximumPayloadByteCount
+        else {
+            return .invalidPacket
+        }
+        guard transmitScratch.count >= frameByteCount,
+              let tcpOutput = Self.mutableView(
+                  transmitScratch,
+                  offset: Self.ethernetHeaderByteCount
+                      + Self.ipv4HeaderByteCount,
+                  count: tcpByteCount
+              ),
+              let ipv4HeaderOutput = Self.mutableView(
+                  transmitScratch,
+                  offset: Self.ethernetHeaderByteCount,
+                  count: Self.ipv4HeaderByteCount
+              )
+        else {
+            return .scratchTooSmall(required: frameByteCount)
+        }
+        guard case .encoded(let encodedTCPByteCount, _) = connection.encode(
+                  action: action,
+                  into: tcpOutput
+              ),
+              encodedTCPByteCount == tcpByteCount,
+              case .encoded = IPv4HeaderEncoder.encode(
+                  IPv4Header(
+                      differentiatedServicesAndECN: 0,
+                      identification: takeIPv4Identification(),
+                      dontFragment: true,
+                      timeToLive: 64,
+                      protocolNumber: IPv4Protocol.tcp,
+                      source: action.sourceAddress,
+                      destination: action.destinationAddress
+                  ),
+                  payloadByteCount: tcpByteCount,
                   into: ipv4HeaderOutput
               ),
               let ipv4Packet = Self.rawView(
