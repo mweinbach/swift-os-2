@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import os
 from pathlib import Path
 import re
@@ -42,6 +43,24 @@ EXPECTED_AFTER_SMP = [
     "SWIFTOS:EL0_PREEMPTION_PROVEN",
     "SWIFTOS:EL0_MIGRATION_PROVEN",
 ]
+
+
+def complete_lines(transcript: bytes | str) -> list[bytes] | list[str]:
+    return [
+        line.rstrip(b"\r\n" if isinstance(line, bytes) else "\r\n")
+        for line in transcript.splitlines(keepends=True)
+        if line.endswith(b"\n" if isinstance(line, bytes) else "\n")
+    ]
+
+
+def has_complete_marker(transcript: bytes | bytearray, marker: bytes) -> bool:
+    return marker in complete_lines(bytes(transcript))
+
+
+def matches_ordered_marker(line: str, marker: str) -> bool:
+    if marker.endswith("=0x"):
+        return re.fullmatch(re.escape(marker) + r"[0-9a-fA-F]{1,16}", line) is not None
+    return line == marker
 
 
 def run_kernel(
@@ -90,7 +109,10 @@ def run_kernel(
             if not chunk:
                 break
             transcript.extend(chunk)
-            if (b"SWIFTOS:EL0_MIGRATION_PROVEN" in transcript
+            if (has_complete_marker(
+                    transcript,
+                    b"SWIFTOS:EL0_MIGRATION_PROVEN",
+                )
                     or b"SWIFTOS:PANIC" in transcript):
                 break
     finally:
@@ -108,7 +130,8 @@ def run_kernel(
 def validate(transcript: str, processor_count: int) -> None:
     if "SWIFTOS:PANIC" in transcript:
         raise AssertionError(f"kernel panic:\n{transcript}")
-    position = -1
+    lines = complete_lines(transcript)
+    position = 0
     expected = (
         EXPECTED_BEFORE_SMP
         + [
@@ -132,9 +155,13 @@ def validate(transcript: str, processor_count: int) -> None:
         + EXPECTED_AFTER_SMP
     )
     for marker in expected:
-        position = transcript.find(marker, position + 1)
-        if position < 0:
+        while position < len(lines) and not matches_ordered_marker(
+            lines[position], marker
+        ):
+            position += 1
+        if position == len(lines):
             raise AssertionError(f"missing ordered marker {marker}:\n{transcript}")
+        position += 1
 
     # EL0 processors enter the shared scheduler concurrently. Require every
     # processor's local launch, userspace-report, and timer evidence without
@@ -142,7 +169,7 @@ def validate(transcript: str, processor_count: int) -> None:
     for processor_id in range(processor_count):
         for suffix in ("ONLINE", "REPORT", "TIMER_IRQ"):
             marker = f"SWIFTOS:EL0_CPU{processor_id}_{suffix}"
-            if marker not in transcript:
+            if marker not in lines:
                 raise AssertionError(f"missing processor marker {marker}")
 
     stack_addresses: set[int] = set()
@@ -192,10 +219,15 @@ def validate(transcript: str, processor_count: int) -> None:
 
 
 def marker_hex(transcript: str, marker: str) -> int:
-    match = re.search(re.escape(marker) + r"0x([0-9a-fA-F]+)", transcript)
-    if match is None:
+    pattern = re.compile(re.escape(marker) + r"0x([0-9a-fA-F]{1,16})")
+    matches = [
+        match
+        for line in complete_lines(transcript)
+        if (match := pattern.fullmatch(line)) is not None
+    ]
+    if len(matches) != 1:
         raise AssertionError(f"missing hexadecimal evidence {marker}")
-    return int(match.group(1), 16)
+    return int(matches[0].group(1), 16)
 
 
 def self_test() -> None:
@@ -242,17 +274,97 @@ def self_test() -> None:
     valid_transcript = "\n".join(transcript) + "\n"
     validate(valid_transcript, processor_count)
 
-    missing_cpu_evidence = valid_transcript.replace(
-        "SWIFTOS:EL0_CPU2_REPORT\n",
-        "",
+    def expect_failure(candidate: str, expected_error: str) -> None:
+        try:
+            validate(candidate, processor_count)
+        except AssertionError as error:
+            if expected_error not in str(error):
+                raise AssertionError(
+                    f"expected {expected_error!r}, got {error!s}"
+                ) from error
+            return
+        raise AssertionError(
+            f"invalid SMP/EL0 transcript unexpectedly passed: {expected_error}"
+        )
+
+    expect_failure(
+        valid_transcript.replace("SWIFTOS:EL0_CPU2_REPORT\n", ""),
+        "missing processor marker SWIFTOS:EL0_CPU2_REPORT",
     )
-    try:
-        validate(missing_cpu_evidence, processor_count)
-    except AssertionError as error:
-        if "missing processor marker SWIFTOS:EL0_CPU2_REPORT" not in str(error):
-            raise
-    else:
-        raise AssertionError("missing per-CPU evidence unexpectedly passed")
+    expect_failure(
+        valid_transcript.replace(
+            "SWIFTOS:EL0_CPU2_REPORT\n",
+            "SWIFTOS:EL0_CPU2_REPORT_BROKEN\n",
+        ),
+        "missing processor marker SWIFTOS:EL0_CPU2_REPORT",
+    )
+    expect_failure(
+        valid_transcript.replace("SWIFTOS:MEMORY_READY\n", ""),
+        "missing ordered marker SWIFTOS:MEMORY_READY",
+    )
+    expect_failure(
+        valid_transcript.replace(
+            "SWIFTOS:SMP_CPU1_TASK1_OK\n",
+            "SWIFTOS:SMP_CPU1_TASK1_OK_BROKEN\n",
+        ),
+        "missing ordered marker SWIFTOS:SMP_CPU1_TASK1_OK",
+    )
+    expect_failure(
+        valid_transcript.replace(
+            "SWIFTOS:SMP_CPU1_TASK1_CHECKSUM=0x3\n",
+            "SWIFTOS:SMP_CPU1_TASK1_CHECKSUM=0x3INVALID\n",
+        ),
+        "missing ordered marker SWIFTOS:SMP_CPU1_TASK1_CHECKSUM=0x",
+    )
+    expect_failure(
+        valid_transcript.replace(
+            "SWIFTOS:SMP_CPU1_TASK1_CHECKSUM=0x3\n",
+            "SWIFTOS:SMP_CPU1_TASK1_CHECKSUM=0x10000000000000000\n",
+        ),
+        "missing ordered marker SWIFTOS:SMP_CPU1_TASK1_CHECKSUM=0x",
+    )
+    expect_failure(
+        valid_transcript.replace(
+            "SWIFTOS:SMP_CPU1_TASK1_CHECKSUM=0x3\n",
+            "SWIFTOS:SMP_CPU1_TASK1_CHECKSUM=0x3\n"
+            "SWIFTOS:SMP_CPU1_TASK1_CHECKSUM=0x4\n",
+        ),
+        "missing hexadecimal evidence SWIFTOS:SMP_CPU1_TASK1_CHECKSUM=",
+    )
+    expect_failure(
+        valid_transcript.removesuffix("\n"),
+        "missing ordered marker SWIFTOS:EL0_MIGRATION_PROVEN",
+    )
+    expect_failure(
+        valid_transcript.replace(
+            "SWIFTOS:SMP_CPU1_TIMER_IRQS=0x5\n",
+            "SWIFTOS:SMP_CPU1_TIMER_IRQS=0x4\n",
+        ),
+        "CPU1 timer IRQs do not cover its work quanta",
+    )
+    expect_failure(
+        valid_transcript.replace(
+            "SWIFTOS:SMP_CPU2_STACK=0x2000\n",
+            "SWIFTOS:SMP_CPU2_STACK=0x1000\n",
+        ),
+        "CPU2 did not publish a unique nonzero stack",
+    )
+
+    if has_complete_marker(
+        b"SWIFTOS:EL0_MIGRATION_PROVEN",
+        b"SWIFTOS:EL0_MIGRATION_PROVEN",
+    ):
+        raise AssertionError("partial migration marker unexpectedly completed")
+    if has_complete_marker(
+        b"SWIFTOS:EL0_MIGRATION_PROVEN_BROKEN\n",
+        b"SWIFTOS:EL0_MIGRATION_PROVEN",
+    ):
+        raise AssertionError("suffixed migration marker unexpectedly completed")
+    if not has_complete_marker(
+        b"SWIFTOS:EL0_MIGRATION_PROVEN\r\n",
+        b"SWIFTOS:EL0_MIGRATION_PROVEN",
+    ):
+        raise AssertionError("complete CRLF migration marker was not recognized")
 
 
 def main() -> int:
@@ -267,6 +379,8 @@ def main() -> int:
     arguments = parser.parse_args()
     if arguments.cpus < 2 or arguments.cpus > 64:
         parser.error("--cpus must be between 2 and 64")
+    if not math.isfinite(arguments.timeout) or arguments.timeout <= 0:
+        parser.error("--timeout must be finite and greater than 0")
     if arguments.self_test:
         if arguments.kernel is not None:
             parser.error("kernel cannot be supplied with --self-test")

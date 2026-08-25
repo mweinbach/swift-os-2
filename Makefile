@@ -1720,6 +1720,7 @@ virtio-block-swiftfs-smoke: build
 		$(KERNEL_BIN)
 
 smp-el0-smoke: build
+	$(PYTHON) Tests/Smoke/smp_el0_smoke.py --self-test
 	QEMU=$(QEMU) $(PYTHON) Tests/Smoke/smp_el0_smoke.py $(KERNEL_BIN)
 	QEMU=$(QEMU) $(PYTHON) Tests/Smoke/smp_el0_smoke.py \
 		$(KERNEL_BIN) --virtualization
