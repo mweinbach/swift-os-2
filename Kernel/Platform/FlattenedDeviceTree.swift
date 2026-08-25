@@ -3,6 +3,15 @@ struct DeviceResource: Equatable {
     let length: UInt64
 }
 
+/// Distinguishes a genuinely absent firmware console selection from a
+/// malformed or unusable one. Board fallback is safe only in the absent case:
+/// a present selection must never silently redirect output to another UART.
+enum DeviceTreeConsoleSelection: Equatable {
+    case absent
+    case invalid
+    case available(DeviceResource)
+}
+
 enum SimpleFramebufferFormat: UInt8, Equatable {
     case r5g6b5
     case a8r8g8b8
@@ -75,6 +84,13 @@ private struct DeviceTreeInterruptParentContext {
 
 private struct DeviceTreeInterruptParentSearchResult {
     let context: DeviceTreeInterruptParentContext
+}
+
+private struct DeviceTreePhandleProperties {
+    var standardCount: UInt8 = 0
+    var standardValue: UInt32?
+    var legacyCount: UInt8 = 0
+    var legacyValue: UInt32?
 }
 
 /// A deliberately small, allocation-free view of one Device Tree property
@@ -540,6 +556,68 @@ struct FlattenedDeviceTree {
             remainingMatches: &remainingMatches,
             registerIndex: 0
         ) != nil
+    }
+
+    /// Board identity belongs to the root node's own compatible list. A
+    /// compatible descendant does not identify the enclosing machine.
+    func rootIsCompatible(with compatibility: StaticString) -> Bool {
+        guard let location = propertyLocation(
+                  atNode: structureStart,
+                  property: "compatible"
+              )
+        else { return false }
+        return containsCString(
+            compatibility,
+            at: location.offset,
+            length: location.length
+        )
+    }
+
+    /// Resolves the firmware-selected console from exactly `/chosen` and
+    /// `/aliases`. DT stdout strings may be an absolute node path or one alias
+    /// followed by optional device-specific settings such as `:115200n8`.
+    /// Only an enabled compatible node and its normal translated `reg`
+    /// resource are accepted; malformed or dangling selections fail closed.
+    func chosenConsole(
+        compatibleWith compatibility: StaticString
+    ) -> DeviceTreeConsoleSelection {
+        guard let chosenOffset = uniqueDirectChildNodeOffset(
+                  atNode: structureStart,
+                  named: "chosen"
+              )
+        else { return .absent }
+
+        guard let propertyCount = directPropertyOccurrenceCount(
+                  atNode: chosenOffset,
+                  property: "stdout-path"
+              )
+        else { return .invalid }
+        guard propertyCount != 0 else { return .absent }
+        guard propertyCount == 1,
+              let stdout = propertyLocation(
+                  atNode: chosenOffset,
+                  property: "stdout-path"
+              ), let targetOffset = chosenConsoleNodeOffset(stdout)
+        else { return .invalid }
+
+        var nodeIndex = 0
+        while nodeIndex < 4_096 {
+            var remainingMatches = nodeIndex
+            guard let result = search(
+                      compatibleWith: compatibility,
+                      deviceType: nil,
+                      reservedMemory: false,
+                      remainingMatches: &remainingMatches,
+                      registerIndex: 0
+                  )
+            else { return .invalid }
+            if result.nodeOffset == targetOffset {
+                guard let resource = result.resource else { return .invalid }
+                return .available(resource)
+            }
+            nodeIndex += 1
+        }
+        return .invalid
     }
 
     /// Whether the selected enabled compatible node exists, independent of
@@ -1714,6 +1792,117 @@ struct FlattenedDeviceTree {
         )
     }
 
+    private func chosenConsoleNodeOffset(
+        _ stdout: DeviceTreePropertyLocation
+    ) -> UInt? {
+        guard stdout.length >= 2,
+              stdout.length <= 512,
+              readByte(at: stdout.offset + stdout.length - 1) == 0
+        else { return nil }
+
+        var pathLength: UInt?
+        var index: UInt = 0
+        while index < stdout.length - 1 {
+            guard let byte = readByte(at: stdout.offset + index),
+                  byte != 0
+            else { return nil }
+            if byte == UInt8(ascii: ":"), pathLength == nil {
+                guard index != 0, index + 1 < stdout.length - 1 else {
+                    return nil
+                }
+                pathLength = index
+            }
+            index += 1
+        }
+
+        let selectedLength = pathLength ?? stdout.length - 1
+        guard selectedLength != 0,
+              let firstByte = readByte(at: stdout.offset)
+        else { return nil }
+
+        if firstByte == UInt8(ascii: "/") {
+            return absoluteNodeOffset(
+                pathOffset: stdout.offset,
+                pathLength: selectedLength
+            )
+        }
+
+        var aliasIndex: UInt = 0
+        while aliasIndex < selectedLength {
+            guard let byte = readByte(at: stdout.offset + aliasIndex),
+                  (byte >= UInt8(ascii: "a")
+                    && byte <= UInt8(ascii: "z"))
+                    || (byte >= UInt8(ascii: "0")
+                        && byte <= UInt8(ascii: "9"))
+                    || byte == UInt8(ascii: "-")
+            else { return nil }
+            aliasIndex += 1
+        }
+
+        guard let aliasesOffset = uniqueDirectChildNodeOffset(
+                  atNode: structureStart,
+                  named: "aliases"
+              ), let alias = propertyLocation(
+                  atNode: aliasesOffset,
+                  matchingNameAt: stdout.offset,
+                  nameLength: selectedLength
+              ), alias.length >= 2,
+              alias.length <= 512,
+              readByte(at: alias.offset + alias.length - 1) == 0
+        else { return nil }
+
+        var valueIndex: UInt = 0
+        while valueIndex < alias.length - 1 {
+            guard let byte = readByte(at: alias.offset + valueIndex),
+                  byte != 0, byte != UInt8(ascii: ":")
+            else { return nil }
+            valueIndex += 1
+        }
+
+        return absoluteNodeOffset(
+            pathOffset: alias.offset,
+            pathLength: alias.length - 1
+        )
+    }
+
+    private func absoluteNodeOffset(
+        pathOffset: UInt,
+        pathLength: UInt
+    ) -> UInt? {
+        guard pathLength > 1,
+              readByte(at: pathOffset) == UInt8(ascii: "/"),
+              pathOffset <= UInt.max - pathLength
+        else { return nil }
+
+        let endOffset = pathOffset + pathLength
+        var segmentStart = pathOffset + 1
+        var parentOffset = structureStart
+        var depth = 0
+
+        while segmentStart < endOffset {
+            guard depth < 64 else { return nil }
+            var segmentEnd = segmentStart
+            while segmentEnd < endOffset,
+                  readByte(at: segmentEnd) != UInt8(ascii: "/") {
+                segmentEnd += 1
+            }
+            guard segmentEnd > segmentStart,
+                  let childOffset = uniqueDirectChildNodeOffset(
+                      atNode: parentOffset,
+                      namedAt: segmentStart,
+                      length: segmentEnd - segmentStart
+                  )
+            else { return nil }
+
+            parentOffset = childOffset
+            depth += 1
+            if segmentEnd == endOffset { return parentOffset }
+            segmentStart = segmentEnd + 1
+            guard segmentStart < endOffset else { return nil }
+        }
+        return nil
+    }
+
     /// Finds exactly one immediate child without allocating or broadening a
     /// hierarchical lookup into a tree-wide name search.
     private func uniqueDirectChildNodeOffset(
@@ -1754,6 +1943,62 @@ struct FlattenedDeviceTree {
                 let matches = nodeNameExactly(
                     at: nameOffset,
                     equals: expected
+                )
+                guard skipNode(cursor: &cursor) else { return nil }
+                if matches {
+                    guard match == nil else { return nil }
+                    match = childOffset
+                }
+            case Self.endNode:
+                return match
+            default:
+                return nil
+            }
+        }
+        return nil
+    }
+
+    /// Dynamic path segments remain in the immutable FDT, so resolving an
+    /// absolute firmware path never allocates or accepts prefix-name matches.
+    private func uniqueDirectChildNodeOffset(
+        atNode parentOffset: UInt,
+        namedAt expectedOffset: UInt,
+        length expectedLength: UInt
+    ) -> UInt? {
+        guard expectedLength != 0,
+              readStructureWord(at: parentOffset) == Self.beginNode
+        else { return nil }
+        var cursor = parentOffset + 4
+        guard skipNodeName(cursor: &cursor) else { return nil }
+        var match: UInt?
+        var sawChild = false
+
+        while cursor < structureEnd {
+            guard let token = readStructureWord(at: cursor) else { return nil }
+            switch token {
+            case Self.property:
+                guard !sawChild,
+                      let rawLength = readStructureWord(at: cursor + 4),
+                      readStructureWord(at: cursor + 8) != nil
+                else { return nil }
+                let valueOffset = cursor + 12
+                guard Self.range(
+                          offset: valueOffset,
+                          length: UInt(rawLength),
+                          fits: structureEnd
+                      ), let next = Self.align4(valueOffset + UInt(rawLength)),
+                      next <= structureEnd
+                else { return nil }
+                cursor = next
+            case Self.noOperation:
+                cursor += 4
+            case Self.beginNode:
+                sawChild = true
+                let childOffset = cursor
+                let matches = nodeNameExactly(
+                    at: cursor + 4,
+                    equalsBytesAt: expectedOffset,
+                    length: expectedLength
                 )
                 guard skipNode(cursor: &cursor) else { return nil }
                 if matches {
@@ -1863,69 +2108,242 @@ struct FlattenedDeviceTree {
         return nil
     }
 
+    /// Looks up an alias whose property name was supplied by the firmware
+    /// stdout string. Duplicate alias properties are malformed and rejected.
+    private func propertyLocation(
+        atNode nodeOffset: UInt,
+        matchingNameAt expectedOffset: UInt,
+        nameLength expectedLength: UInt
+    ) -> DeviceTreePropertyLocation? {
+        guard expectedLength != 0,
+              readStructureWord(at: nodeOffset) == Self.beginNode
+        else { return nil }
+        var cursor = nodeOffset + 4
+        guard skipNodeName(cursor: &cursor) else { return nil }
+        var match: DeviceTreePropertyLocation?
+
+        while cursor < structureEnd {
+            guard let token = readStructureWord(at: cursor) else { return nil }
+            cursor += 4
+            switch token {
+            case Self.property:
+                guard let rawLength = readStructureWord(at: cursor),
+                      let rawNameOffset = readStructureWord(at: cursor + 4)
+                else { return nil }
+                cursor += 8
+                let valueLength = UInt(rawLength)
+                let valueOffset = cursor
+                guard Self.range(
+                          offset: valueOffset,
+                          length: valueLength,
+                          fits: structureEnd
+                      ), let next = Self.align4(valueOffset + valueLength),
+                      next <= structureEnd
+                else { return nil }
+                cursor = next
+                if propertyName(
+                    at: UInt(rawNameOffset),
+                    equalsBytesAt: expectedOffset,
+                    length: expectedLength
+                ) {
+                    guard match == nil else { return nil }
+                    match = DeviceTreePropertyLocation(
+                        offset: valueOffset,
+                        length: valueLength
+                    )
+                }
+            case Self.noOperation:
+                continue
+            case Self.beginNode, Self.endNode:
+                return match
+            default:
+                return nil
+            }
+        }
+        return nil
+    }
+
     private func uniqueNodeOffset(forPhandle phandle: UInt32) -> UInt? {
         guard phandle != 0 else { return nil }
+        var cursor = structureStart
         var match: UInt?
-        guard collectNodeOffset(
-                  forPhandle: phandle,
-                  property: "phandle",
+        var ownerCount = 0
+        guard scanPhandleOwners(
+                  cursor: &cursor,
+                  target: phandle,
+                  ancestorsAvailable: true,
+                  depth: 0,
+                  ownerCount: &ownerCount,
                   match: &match
-              ), collectNodeOffset(
-                  forPhandle: phandle,
-                  property: "linux,phandle",
-                  match: &match
-              ), let match
+              )
         else { return nil }
 
-        let standardPresent = propertyLocation(
-            atNode: match,
-            property: "phandle"
-        ) != nil
-        let legacyPresent = propertyLocation(
-            atNode: match,
-            property: "linux,phandle"
-        ) != nil
-        let standard = propertyCells(atNode: match, property: "phandle")
-        let legacy = propertyCells(atNode: match, property: "linux,phandle")
-        if standardPresent {
-            guard standard?.count == 1,
-                  standard?.cell(at: 0) == phandle
-            else { return nil }
+        while cursor < structureEnd,
+              readStructureWord(at: cursor) == Self.noOperation {
+            cursor += 4
         }
-        if legacyPresent {
-            guard legacy?.count == 1,
-                  legacy?.cell(at: 0) == phandle
-            else { return nil }
-        }
+        guard readStructureWord(at: cursor) == Self.end else { return nil }
         return match
     }
 
-    private func collectNodeOffset(
-        forPhandle phandle: UInt32,
-        property: StaticString,
+    /// Validates every enabled phandle owner in one bounded structural walk.
+    /// Repeated indexed tree searches were quadratic on the Pi firmware blob's
+    /// hundreds of owners and could consume the candidate watchdog probation.
+    private func scanPhandleOwners(
+        cursor: inout UInt,
+        target: UInt32,
+        ancestorsAvailable: Bool,
+        depth: Int,
+        ownerCount: inout Int,
         match: inout UInt?
     ) -> Bool {
-        var propertyIndex = 0
-        while propertyIndex < 4_096 {
-            var remainingMatches = propertyIndex
-            guard let result = search(
-                      compatibleWith: nil,
-                      deviceType: nil,
-                      reservedMemory: false,
-                      remainingMatches: &remainingMatches,
-                      registerIndex: 0,
-                      matchingPropertyName: property
-                  )
-            else { return true }
-            if result.matchedPropertyCells?.count == 1,
-               result.matchedPropertyCells?.cell(at: 0) == phandle {
-                if let match, match != result.nodeOffset { return false }
-                match = result.nodeOffset
+        guard depth < 64,
+              readStructureWord(at: cursor) == Self.beginNode
+        else { return false }
+        let nodeOffset = cursor
+        cursor += 4
+        guard skipNodeName(cursor: &cursor) else { return false }
+
+        var available = ancestorsAvailable
+        var properties = DeviceTreePhandleProperties()
+        var sawChild = false
+        var ownerRecorded = false
+
+        while cursor < structureEnd {
+            guard let token = readStructureWord(at: cursor) else {
+                return false
             }
-            propertyIndex += 1
+            switch token {
+            case Self.property:
+                guard !sawChild,
+                      let rawLength = readStructureWord(at: cursor + 4),
+                      let rawNameOffset = readStructureWord(at: cursor + 8)
+                else { return false }
+                let valueOffset = cursor + 12
+                let valueLength = UInt(rawLength)
+                guard Self.range(
+                          offset: valueOffset,
+                          length: valueLength,
+                          fits: structureEnd
+                      ), let next = Self.align4(valueOffset + valueLength),
+                      next <= structureEnd
+                else { return false }
+                cursor = next
+
+                if propertyName(at: UInt(rawNameOffset), equals: "status") {
+                    available = ancestorsAvailable
+                        && (cStringEquals(
+                            "okay",
+                            at: valueOffset,
+                            length: valueLength
+                        ) || cStringEquals(
+                            "ok",
+                            at: valueOffset,
+                            length: valueLength
+                        ))
+                } else if propertyName(
+                    at: UInt(rawNameOffset),
+                    equals: "phandle"
+                ) {
+                    if properties.standardCount < 2 {
+                        properties.standardCount += 1
+                    }
+                    properties.standardValue = rawLength == 4
+                        ? readStructureWord(at: valueOffset) : nil
+                } else if propertyName(
+                    at: UInt(rawNameOffset),
+                    equals: "linux,phandle"
+                ) {
+                    if properties.legacyCount < 2 {
+                        properties.legacyCount += 1
+                    }
+                    properties.legacyValue = rawLength == 4
+                        ? readStructureWord(at: valueOffset) : nil
+                }
+
+            case Self.beginNode:
+                sawChild = true
+                if !ownerRecorded {
+                    guard recordPhandleOwner(
+                              at: nodeOffset,
+                              properties: properties,
+                              available: available,
+                              target: target,
+                              ownerCount: &ownerCount,
+                              match: &match
+                          )
+                    else { return false }
+                    ownerRecorded = true
+                }
+                guard scanPhandleOwners(
+                          cursor: &cursor,
+                          target: target,
+                          ancestorsAvailable: available,
+                          depth: depth + 1,
+                          ownerCount: &ownerCount,
+                          match: &match
+                      )
+                else { return false }
+
+            case Self.endNode:
+                cursor += 4
+                if !ownerRecorded {
+                    return recordPhandleOwner(
+                        at: nodeOffset,
+                        properties: properties,
+                        available: available,
+                        target: target,
+                        ownerCount: &ownerCount,
+                        match: &match
+                    )
+                }
+                return true
+
+            case Self.noOperation:
+                cursor += 4
+
+            default:
+                return false
+            }
         }
-        // Refuse a blob whose property-bearing node count exceeds the bound.
         return false
+    }
+
+    private func recordPhandleOwner(
+        at nodeOffset: UInt,
+        properties: DeviceTreePhandleProperties,
+        available: Bool,
+        target: UInt32,
+        ownerCount: inout Int,
+        match: inout UInt?
+    ) -> Bool {
+        guard available else { return true }
+        guard properties.standardCount != 0
+                || properties.legacyCount != 0
+        else { return true }
+        guard properties.standardCount <= 1,
+              properties.legacyCount <= 1,
+              ownerCount < 4_096
+        else { return false }
+
+        let standard = properties.standardValue
+        let legacy = properties.legacyValue
+        if properties.standardCount != 0 {
+            guard let standard, standard != 0 else { return false }
+        }
+        if properties.legacyCount != 0 {
+            guard let legacy, legacy != 0 else { return false }
+        }
+        if let standard, let legacy {
+            guard standard == legacy else { return false }
+        }
+
+        ownerCount += 1
+        if standard == target || legacy == target {
+            guard match == nil else { return false }
+            match = nodeOffset
+        }
+        return true
     }
 
     private func search(
@@ -2520,6 +2938,21 @@ struct FlattenedDeviceTree {
         }
     }
 
+    private func nodeNameExactly(
+        at offset: UInt,
+        equalsBytesAt expectedOffset: UInt,
+        length expectedLength: UInt
+    ) -> Bool {
+        var index: UInt = 0
+        while index < expectedLength {
+            guard readByte(at: offset + index)
+                    == readByte(at: expectedOffset + index)
+            else { return false }
+            index += 1
+        }
+        return readByte(at: offset + expectedLength) == 0
+    }
+
     private func propertyName(at offset: UInt, equals expected: StaticString) -> Bool {
         guard offset < stringsEnd - stringsStart else {
             return false
@@ -2542,6 +2975,25 @@ struct FlattenedDeviceTree {
             }
             return false
         }
+    }
+
+    private func propertyName(
+        at offset: UInt,
+        equalsBytesAt expectedOffset: UInt,
+        length expectedLength: UInt
+    ) -> Bool {
+        guard offset < stringsEnd - stringsStart,
+              expectedLength <= stringsEnd - stringsStart - offset - 1
+        else { return false }
+        let actualOffset = stringsStart + offset
+        var index: UInt = 0
+        while index < expectedLength {
+            guard readByte(at: actualOffset + index)
+                    == readByte(at: expectedOffset + index)
+            else { return false }
+            index += 1
+        }
+        return readByte(at: actualOffset + expectedLength) == 0
     }
 
     private func containsCString(

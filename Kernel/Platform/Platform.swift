@@ -236,8 +236,8 @@ struct Platform {
         let firmwareConfiguration = tree.resource(
             compatibleWith: "qemu,fw-cfg-mmio"
         )
-        if tree.contains(compatibleWith: "raspberrypi,5-model-b")
-            && tree.contains(compatibleWith: "brcm,bcm2712") {
+        if tree.rootIsCompatible(with: "raspberrypi,5-model-b")
+            && tree.rootIsCompatible(with: "brcm,bcm2712") {
             kind = .raspberryPi5
         } else if firmwareConfiguration != nil {
             kind = .qemuVirt
@@ -541,9 +541,19 @@ struct Platform {
     private static func raspberryPi5DebugSerial(
         in tree: FlattenedDeviceTree
     ) -> DeviceResource? {
-        // The board DT enables UART10 for the dedicated debug connector. Until
-        // alias/stdout-path resolution lands, require that exact translated DT
-        // resource instead of silently binding Bluetooth or an RP1 PL011.
+        switch tree.chosenConsole(compatibleWith: "arm,pl011") {
+        case .available(let resource):
+            return resource.length >= 0x200 ? resource : nil
+        case .invalid:
+            // A present firmware selection is authoritative. Never redirect a
+            // malformed, disabled, or incompatible console to another UART.
+            return nil
+        case .absent:
+            break
+        }
+
+        // Older synthetic and firmware trees omit /chosen/stdout-path. Only
+        // that genuinely absent contract permits the legacy UART10 fallback.
         var nodeIndex = 0
         while nodeIndex < 64,
               let candidate = tree.resource(
