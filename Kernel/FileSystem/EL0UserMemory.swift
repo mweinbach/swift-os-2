@@ -38,7 +38,9 @@ struct EL0UserMemoryRegion {
               byteCount <= UInt64.max - virtualBaseAddress,
               byteCount <= UInt64(Int.max),
               permissions != .none,
-              let kernelMappedBaseAddress
+              let kernelMappedBaseAddress,
+              UInt(byteCount)
+                <= UInt.max - UInt(bitPattern: kernelMappedBaseAddress)
         else { return nil }
         self.virtualBaseAddress = virtualBaseAddress
         self.byteCount = byteCount
@@ -224,6 +226,30 @@ struct EL0UserMemoryMap {
         count: Int
     ) {
         var index = 0
+        let wordByteCount = MemoryLayout<UInt>.size
+        let alignmentMask = UInt(wordByteCount - 1)
+        let sourceAddress = UInt(bitPattern: source)
+        let destinationAddress = UInt(bitPattern: destination)
+
+        if sourceAddress & alignmentMask == destinationAddress & alignmentMask {
+            while index < count,
+                  (destinationAddress + UInt(index)) & alignmentMask != 0 {
+                destination.storeBytes(
+                    of: source.load(fromByteOffset: index, as: UInt8.self),
+                    toByteOffset: index,
+                    as: UInt8.self
+                )
+                index += 1
+            }
+            while count - index >= wordByteCount {
+                destination.storeBytes(
+                    of: source.load(fromByteOffset: index, as: UInt.self),
+                    toByteOffset: index,
+                    as: UInt.self
+                )
+                index += wordByteCount
+            }
+        }
         while index < count {
             destination.storeBytes(
                 of: source.load(fromByteOffset: index, as: UInt8.self),

@@ -7,9 +7,11 @@ struct FileSystemSyscallTests {
         enforcesHandleRightsAndDeviceCapabilities()
         rejectsInvalidPointersBeforeProviderMutation()
         boundsPerProcessHandlesAndRejectsStaleTokens()
+        revokesProcessHandlesBeforeNodeOrMountTeardown()
+        distinguishesStaleAndMalformedDirectoryCursors()
         rejectsMalformedRequestsAndBackendResults()
         classifiesAArch64SVCFramesWithoutHijackingOtherCalls()
-        print("filesystem syscall host tests: 8 groups passed")
+        print("filesystem syscall host tests: 10 groups passed")
     }
 
     private static func preservesTheVersionedLittleEndianABI() {
@@ -132,6 +134,28 @@ struct FileSystemSyscallTests {
             expect(map.copyIn(from: 0x1_0008, into: output), "cross-region copy")
         }
         expect(copied[0] == 0x11 && copied[8] == 0x22, "cross-region bytes")
+        let unalignedSource = Array(UInt8(0)...UInt8(19))
+        unalignedSource.withUnsafeBytes { bytes in
+            let source = UnsafeRawBufferPointer(
+                start: bytes.baseAddress!.advanced(by: 1),
+                count: 17
+            )
+            expect(
+                map.copyOut(source, to: 0x1_0005),
+                "unaligned cross-region copy-out failed"
+            )
+        }
+        var unalignedRoundTrip = [UInt8](repeating: 0, count: 17)
+        unalignedRoundTrip.withUnsafeMutableBytes { output in
+            expect(
+                map.copyIn(from: 0x1_0005, into: output),
+                "unaligned cross-region copy-in failed"
+            )
+        }
+        expect(
+            unalignedRoundTrip == Array(UInt8(1)...UInt8(17)),
+            "unaligned cross-region bytes changed"
+        )
         expect(
             !map.validate(
                 virtualAddress: UInt64.max - 3,
@@ -183,6 +207,19 @@ struct FileSystemSyscallTests {
         expect(
             EL0UserMemoryMap(regions: UnsafeBufferPointer(overlapping)) == nil,
             "overlapping user regions accepted"
+        )
+
+        let overflowingMappedBase = UnsafeMutableRawPointer(
+            bitPattern: UInt.max - 7
+        )!
+        expect(
+            EL0UserMemoryRegion(
+                virtualBaseAddress: 0x3_0000,
+                byteCount: 16,
+                permissions: .readWrite,
+                kernelMappedBaseAddress: overflowingMappedBase
+            ) == nil,
+            "overflowing kernel backing range accepted"
         )
     }
 
@@ -527,6 +564,24 @@ struct FileSystemSyscallTests {
 
     private static func rejectsMalformedRequestsAndBackendResults() {
         withHarness(malformedRead: true) { service, memory, userBacking in
+            expect(
+                perform(
+                    makeRequest(
+                        .open,
+                        access: VFSAccessRights.readData.rawValue,
+                        arguments: (pathAddress, 0, 0, 0, 0, 0)
+                    ),
+                    service: &service,
+                    memory: memory,
+                    userBacking: userBacking
+                ) == .invalidPath,
+                "empty path accepted"
+            )
+            expect(
+                resultDetail(userBacking)
+                    == FileSystemStatusDetail.pathEmpty.rawValue,
+                "empty path reported as an oversized path"
+            )
             copyASCII("/Users/../System", to: userBacking, offset: pathOffset)
             expect(
                 perform(
@@ -610,6 +665,183 @@ struct FileSystemSyscallTests {
         }
     }
 
+    private static func revokesProcessHandlesBeforeNodeOrMountTeardown() {
+        withHarness(
+            capability: VFSCapabilityIdentifier(rawValue: 99)
+        ) { service, memory, userBacking in
+            let fileReader = open(
+                path: "/Users/alice/file.txt",
+                access: .readData,
+                service: &service,
+                memory: memory,
+                userBacking: userBacking
+            )
+            let fileMetadata = open(
+                path: "/Users/alice/file.txt",
+                access: .readMetadata,
+                service: &service,
+                memory: memory,
+                userBacking: userBacking
+            )
+            let directory = open(
+                path: "/Users/alice",
+                access: .enumerate,
+                service: &service,
+                memory: memory,
+                userBacking: userBacking
+            )
+            let device = open(
+                path: "/Devices/Keyboard",
+                access: .readMetadata,
+                service: &service,
+                memory: memory,
+                userBacking: userBacking
+            )
+            let removedNode = VFSNodeIdentifier(
+                volume: VFSVolumeIdentifier(rawValue: 1)!,
+                localValue: 10
+            )!
+            let userMount = VFSMountIdentifier(rawValue: 1)!
+            expect(
+                service.revokeAllHandles(for: removedNode, on: userMount) == 2,
+                "process node revocation did not retire every file capability"
+            )
+            expect(service.openHandleCount == 2, "node revocation handle count")
+            let readsBefore = service.backend.readCallCount
+            expect(
+                perform(
+                    makeRequest(
+                        .read,
+                        arguments: (fileReader, 0, dataAddress, 1, 0, 0)
+                    ),
+                    service: &service,
+                    memory: memory,
+                    userBacking: userBacking
+                ) == .staleHandle,
+                "removed file reader remained usable"
+            )
+            expect(
+                perform(
+                    makeRequest(.stat, arguments: (fileMetadata, 0, 0, 0, 0, 0)),
+                    service: &service,
+                    memory: memory,
+                    userBacking: userBacking
+                ) == .staleHandle,
+                "removed file metadata handle remained usable"
+            )
+            expect(
+                service.backend.readCallCount == readsBefore,
+                "revoked file reached its former provider"
+            )
+
+            expect(
+                service.revokeAllHandles(for: userMount) == 1,
+                "mount teardown did not retire its remaining directory"
+            )
+            expect(service.openHandleCount == 1, "mount revocation handle count")
+            expect(
+                perform(
+                    makeRequest(
+                        .readDirectory,
+                        arguments: (directory, 0, nameAddress, 32, 0, 0)
+                    ),
+                    service: &service,
+                    memory: memory,
+                    userBacking: userBacking
+                ) == .staleHandle,
+                "detached mount directory remained usable"
+            )
+            expect(
+                perform(
+                    makeRequest(.stat, arguments: (device, 0, 0, 0, 0, 0)),
+                    service: &service,
+                    memory: memory,
+                    userBacking: userBacking
+                ) == .success,
+                "unrelated mounted device was revoked"
+            )
+        }
+    }
+
+    private static func distinguishesStaleAndMalformedDirectoryCursors() {
+        withHarness { service, memory, userBacking in
+            let directory = open(
+                path: "/Users/alice",
+                access: .enumerate,
+                service: &service,
+                memory: memory,
+                userBacking: userBacking
+            )
+            expect(
+                perform(
+                    makeRequest(
+                        .readDirectory,
+                        arguments: (directory, 91, nameAddress, 32, 0, 0)
+                    ),
+                    service: &service,
+                    memory: memory,
+                    userBacking: userBacking
+                ) == .invalidOffset,
+                "stale directory cursor status changed"
+            )
+            expect(
+                resultDetail(userBacking)
+                    == FileSystemStatusDetail.directoryStaleCookie.rawValue,
+                "stale directory cursor cannot be distinguished from a bad offset"
+            )
+        }
+
+        withHarness(
+            malformedDirectoryRequirement:
+                VFSPathLimits.maximumComponentByteCount + 1
+        ) { service, memory, userBacking in
+            let directory = open(
+                path: "/Users/alice",
+                access: .enumerate,
+                service: &service,
+                memory: memory,
+                userBacking: userBacking
+            )
+            expect(
+                perform(
+                    makeRequest(
+                        .readDirectory,
+                        arguments: (directory, 0, nameAddress, 32, 0, 0)
+                    ),
+                    service: &service,
+                    memory: memory,
+                    userBacking: userBacking
+                ) == .malformedBackendResult,
+                "provider reported an impossible directory-name requirement"
+            )
+        }
+
+        withHarness(returnsRestartDirectoryCookie: true) {
+            service,
+            memory,
+            userBacking in
+            let directory = open(
+                path: "/Users/alice",
+                access: .enumerate,
+                service: &service,
+                memory: memory,
+                userBacking: userBacking
+            )
+            expect(
+                perform(
+                    makeRequest(
+                        .readDirectory,
+                        arguments: (directory, 0, nameAddress, 32, 0, 0)
+                    ),
+                    service: &service,
+                    memory: memory,
+                    userBacking: userBacking
+                ) == .malformedBackendResult,
+                "provider returned the restart sentinel as an entry cursor"
+            )
+        }
+    }
+
     private static func classifiesAArch64SVCFramesWithoutHijackingOtherCalls() {
         withHarness { service, memory, _ in
             withZeroedFrame { frame in
@@ -658,14 +890,22 @@ private struct FakeFileServiceBackend: VFSFileServiceBackend {
     private let userVolume = VFSVolumeIdentifier(rawValue: 1)!
     private let deviceVolume = VFSVolumeIdentifier(rawValue: 2)!
     let malformedRead: Bool
+    let malformedDirectoryRequirement: Int?
+    let returnsRestartDirectoryCookie: Bool
     private(set) var resolveCallCount = 0
     private(set) var readCallCount = 0
     private(set) var writeCallCount = 0
     private(set) var writtenBytes: [UInt8] = []
     private(set) var lastWriteOffset: UInt64 = 0
 
-    init(malformedRead: Bool = false) {
+    init(
+        malformedRead: Bool = false,
+        malformedDirectoryRequirement: Int? = nil,
+        returnsRestartDirectoryCookie: Bool = false
+    ) {
         self.malformedRead = malformedRead
+        self.malformedDirectoryRequirement = malformedDirectoryRequirement
+        self.returnsRestartDirectoryCookie = returnsRestartDirectoryCookie
     }
 
     mutating func resolve(
@@ -737,6 +977,11 @@ private struct FakeFileServiceBackend: VFSFileServiceBackend {
         guard handle.node == directoryMetadata.identifier else {
             return .failure(.notDirectory)
         }
+        if let malformedDirectoryRequirement {
+            return .nameBufferTooSmall(
+                requiredByteCount: malformedDirectoryRequirement
+            )
+        }
         if cookie.rawValue == 1 { return .end }
         if cookie.rawValue != 0 { return .staleCookie }
         let name = Array("file.txt".utf8)
@@ -758,7 +1003,9 @@ private struct FakeFileServiceBackend: VFSFileServiceBackend {
                 kind: .regularFile,
                 name: view
             ),
-            nextCookie: VFSDirectoryCookie(rawValue: 1)
+            nextCookie: VFSDirectoryCookie(
+                rawValue: returnsRestartDirectoryCookie ? 0 : 1
+            )
         )
     }
 
@@ -837,6 +1084,8 @@ private func withHarness(
     capability: VFSCapabilityIdentifier? = nil,
     handleSlotCount: Int = 8,
     malformedRead: Bool = false,
+    malformedDirectoryRequirement: Int? = nil,
+    returnsRestartDirectoryCookie: Bool = false,
     _ body: (
         inout EL0ProcessFileService<FakeFileServiceBackend>,
         EL0UserMemoryMap,
@@ -905,7 +1154,11 @@ private func withHarness(
     var service = EL0ProcessFileService(
         taskIdentifier: taskIdentifier,
         deviceCapability: capability,
-        backend: FakeFileServiceBackend(malformedRead: malformedRead),
+        backend: FakeFileServiceBackend(
+            malformedRead: malformedRead,
+            malformedDirectoryRequirement: malformedDirectoryRequirement,
+            returnsRestartDirectoryCookie: returnsRestartDirectoryCookie
+        ),
         uninitializedHandleSlots: handles,
         handleSlotCount: handleSlotCount,
         workspace: workspace

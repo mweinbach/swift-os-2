@@ -173,6 +173,21 @@ struct EL0ProcessFileService<Backend: VFSFileServiceBackend> {
 
     var openHandleCount: Int { handles.openCount }
 
+    /// Called by the serialized namespace owner before detaching a mount.
+    @discardableResult
+    mutating func revokeAllHandles(for mount: VFSMountIdentifier) -> Int {
+        handles.revokeAll(for: mount)
+    }
+
+    /// Called before removing a node or replacing its provider identity.
+    @discardableResult
+    mutating func revokeAllHandles(
+        for node: VFSNodeIdentifier,
+        on mount: VFSMountIdentifier
+    ) -> Int {
+        handles.revokeAll(for: node, on: mount)
+    }
+
     mutating func dispatch(
         requestAddress: UInt64,
         requestByteCount: UInt64,
@@ -297,8 +312,12 @@ struct EL0ProcessFileService<Backend: VFSFileServiceBackend> {
             result.detail = FileSystemStatusDetail.emptyRights.rawValue
             return result
         }
-        guard request.argument1 > 0,
-              request.argument1 <= UInt64(VFSPathLimits.maximumPathByteCount),
+        guard request.argument1 > 0 else {
+            result.status = .invalidPath
+            result.detail = FileSystemStatusDetail.pathEmpty.rawValue
+            return result
+        }
+        guard request.argument1 <= UInt64(VFSPathLimits.maximumPathByteCount),
               request.argument1 <= UInt64(Int.max)
         else {
             result.status = .invalidPath
@@ -563,6 +582,7 @@ struct EL0ProcessFileService<Backend: VFSFileServiceBackend> {
             guard entry.identifier.volume == handle.node.volume,
                   nameByteCount > 0,
                   nameByteCount <= nameCapacity,
+                  nextCookie != .start,
                   nextCookie != cookie
             else {
                 result.status = .malformedBackendResult
@@ -591,14 +611,17 @@ struct EL0ProcessFileService<Backend: VFSFileServiceBackend> {
             result.payload = .directoryEnd
         case .staleCookie:
             result.status = .invalidOffset
+            result.detail = FileSystemStatusDetail.directoryStaleCookie.rawValue
         case .nameBufferTooSmall(let requiredByteCount):
-            guard requiredByteCount > nameCapacity else {
+            guard requiredByteCount > nameCapacity,
+                  requiredByteCount
+                    <= FileServiceLimits.maximumDirectoryNameByteCount
+            else {
                 result.status = .malformedBackendResult
                 return result
             }
             result.status = .bufferTooSmall
-            result.detail = requiredByteCount > Int(UInt32.max)
-                ? UInt32.max : UInt32(requiredByteCount)
+            result.detail = UInt32(requiredByteCount)
         case .failure(let failure):
             apply(failure, to: &result)
         }

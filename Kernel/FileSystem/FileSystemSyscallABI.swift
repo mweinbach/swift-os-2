@@ -138,6 +138,7 @@ enum FileSystemStatusDetail: UInt32, Equatable {
     case providerCorrupt = 103
     case providerUnavailable = 104
     case providerIOFailure = 105
+    case directoryStaleCookie = 106
 }
 
 struct FileSystemRequest: Equatable {
