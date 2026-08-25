@@ -270,6 +270,21 @@ struct DWC2USBDebugGadget<Registers: DWC2RegisterAccess> {
                 )
             )
         }
+        if let updateStagingRegion {
+            let scratchEnd = scratchBaseAddress + scratchByteCount
+            let stagingEnd = updateStagingRegion.baseAddress
+                + updateStagingRegion.byteCount
+            guard scratchEnd <= updateStagingRegion.baseAddress
+                    || stagingEnd <= scratchBaseAddress
+            else {
+                return .failed(
+                    DWC2USBDebugGadgetInitializationFailure(
+                        reason: .updateReceiverInvalid,
+                        hardwareSnapshot: nil
+                    )
+                )
+            }
+        }
         let displaySessionIDCandidate =
             kernelDescription.bootIdentity.sessionID.high
                 ^ kernelDescription.bootIdentity.sessionID.low

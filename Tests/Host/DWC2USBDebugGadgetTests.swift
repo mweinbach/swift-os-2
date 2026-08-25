@@ -188,7 +188,8 @@ struct DWC2USBDebugGadgetTests {
     static func main() {
         enumeratesConfiguresAndStreamsAFrame()
         reportsTypedBringUpFailureAndHardwareSnapshot()
-        print("DWC2 USB debug gadget: 2 groups passed")
+        rejectsUpdateStagingAliasedWithGadgetScratch()
+        print("DWC2 USB debug gadget: 3 groups passed")
     }
 
     private static func enumeratesConfiguresAndStreamsAFrame() {
@@ -533,6 +534,61 @@ struct DWC2USBDebugGadgetTests {
                     bank.registerReadOffsets.isEmpty,
                     "software rejection touched DWC2 MMIO"
                 )
+            }
+        }
+    }
+
+    private static func rejectsUpdateStagingAliasedWithGadgetScratch() {
+        let bank = USBDebugGadgetRegisterBank()
+        var pixels = Array(UInt8(0)..<UInt8(32))
+        var scratch = [UInt8](repeating: 0, count: 4_096)
+        pixels.withUnsafeMutableBytes { source in
+            scratch.withUnsafeMutableBytes { scratchBytes in
+                guard let sourceBase = source.baseAddress,
+                      let scratchBase = scratchBytes.baseAddress,
+                      let scanout = makeScanout(
+                          sourceBase: sourceBase,
+                          sourceByteCount: source.count
+                      )
+                else { fail("aliased gadget scratch fixture was invalid") }
+                let scratchAddress = UInt64(UInt(bitPattern: scratchBase))
+                let fixtures: [(address: UInt64, byteCount: UInt64)] = [
+                    (scratchAddress + 64, 128),
+                    (scratchAddress + UInt64(scratchBytes.count) - 64, 128),
+                    (scratchAddress - 64, 128),
+                ]
+                for fixture in fixtures {
+                    guard let staging = USBKernelUpdateRAMStagingRegion(
+                              baseAddress: fixture.address,
+                              byteCount: fixture.byteCount
+                          )
+                    else { fail("aliased update staging fixture was invalid") }
+                    bank.clearRegisterReadTrace()
+                    let outcome = DWC2USBDebugGadget<
+                        USBDebugGadgetTestRegisters
+                    >.bringUp(
+                        registers: USBDebugGadgetTestRegisters(bank: bank),
+                        scratchBaseAddress: scratchAddress,
+                        scratchByteCount: UInt64(scratchBytes.count),
+                        scanout: scanout,
+                        viewportScale: 1,
+                        kernelDescription: makeKernelDescription(),
+                        updateStagingRegion: staging,
+                        maximumInitializationPollCount: 4
+                    )
+                    guard case .failed(let failure) = outcome else {
+                        fail("kernel-update staging overlapped live USB scratch")
+                    }
+                    expect(
+                        failure.reason == .updateReceiverInvalid,
+                        "aliased kernel-update scratch failure was misclassified"
+                    )
+                    expect(
+                        failure.hardwareSnapshot == nil
+                            && bank.registerReadOffsets.isEmpty,
+                        "aliased kernel-update scratch touched DWC2 MMIO"
+                    )
+                }
             }
         }
     }
