@@ -1208,7 +1208,8 @@ private func makeRuntimeMemoryDeviceTree(
             + fdtBE32(1) + fdtBE32(10) + fdtBE32(4),
         to: &structure
     )
-    fdtWord(2, to: &structure)
+    fdtWord(2, to: &structure) // timer
+    fdtWord(2, to: &structure) // root
     fdtWord(9, to: &structure)
 
     let headerSize = 40
