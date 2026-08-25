@@ -1,4 +1,6 @@
+#if !RUNTIME_MEMORY_INTRINSICS_HOST_TEST
 @_cdecl("memcpy")
+#endif
 @_optimize(none)
 func swiftOSMemcpy(
     _ destination: UnsafeMutableRawPointer?,
@@ -17,7 +19,9 @@ func swiftOSMemcpy(
     return destination
 }
 
+#if !RUNTIME_MEMORY_INTRINSICS_HOST_TEST
 @_cdecl("memmove")
+#endif
 @_optimize(none)
 func swiftOSMemmove(
     _ destination: UnsafeMutableRawPointer?,
@@ -40,7 +44,34 @@ func swiftOSMemmove(
     return destination
 }
 
+#if !RUNTIME_MEMORY_INTRINSICS_HOST_TEST
+@_cdecl("memcmp")
+#endif
+@_optimize(none)
+func swiftOSMemcmp(
+    _ first: UnsafeRawPointer?,
+    _ second: UnsafeRawPointer?,
+    _ count: UInt
+) -> Int32 {
+    guard let first, let second else {
+        return 0
+    }
+
+    var index: UInt = 0
+    while index < count {
+        let firstByte = first.advanced(by: Int(index)).load(as: UInt8.self)
+        let secondByte = second.advanced(by: Int(index)).load(as: UInt8.self)
+        if firstByte != secondByte {
+            return Int32(firstByte) - Int32(secondByte)
+        }
+        index += 1
+    }
+    return 0
+}
+
+#if !RUNTIME_MEMORY_INTRINSICS_HOST_TEST
 @_cdecl("memset")
+#endif
 @_optimize(none)
 func swiftOSMemset(
     _ destination: UnsafeMutableRawPointer?,
@@ -58,4 +89,3 @@ func swiftOSMemset(
     }
     return destination
 }
-
