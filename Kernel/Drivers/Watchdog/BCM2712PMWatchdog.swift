@@ -17,6 +17,7 @@ struct BCM2712PMWatchdog<Registers: BCM2712PMWatchdogRegisterAccess> {
     static var watchdogOffset: UInt { 0x24 }
 
     static var password: UInt32 { 0x5a00_0000 }
+    static var writableValueMask: UInt32 { 0x00ff_ffff }
     static var timeMask: UInt32 { 0x000f_ffff }
     static var configClearMask: UInt32 { 0xffff_ffcf }
     static var fullReset: UInt32 { 0x20 }
@@ -47,7 +48,8 @@ struct BCM2712PMWatchdog<Registers: BCM2712PMWatchdogRegisterAccess> {
         let currentControl = registers.read32(at: Self.resetControlOffset)
         registers.write32(
             Self.password
-                | (currentControl & Self.configClearMask)
+                | (currentControl & Self.writableValueMask
+                    & Self.configClearMask)
                 | Self.fullReset,
             at: Self.resetControlOffset
         )
@@ -71,7 +73,8 @@ struct BCM2712PMWatchdog<Registers: BCM2712PMWatchdogRegisterAccess> {
     mutating func programResetToDefault() {
         let currentStatus = registers.read32(at: Self.resetStatusOffset)
         registers.write32(
-            Self.password | (currentStatus & Self.partitionClearMask),
+            Self.password | (currentStatus & Self.writableValueMask
+                & Self.partitionClearMask),
             at: Self.resetStatusOffset
         )
         registers.write32(
@@ -81,7 +84,8 @@ struct BCM2712PMWatchdog<Registers: BCM2712PMWatchdogRegisterAccess> {
         let currentControl = registers.read32(at: Self.resetControlOffset)
         registers.write32(
             Self.password
-                | (currentControl & Self.configClearMask)
+                | (currentControl & Self.writableValueMask
+                    & Self.configClearMask)
                 | Self.fullReset,
             at: Self.resetControlOffset
         )

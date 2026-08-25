@@ -34,7 +34,8 @@ struct BCM2712PMWatchdogTests {
         adoptsAndServicesBoundedTimeout()
         rejectsUnencodableTimeoutsWithoutTouchingHardware()
         resetsThroughTheDefaultSelectorPartition()
-        print("BCM2712 PM watchdog: 3 groups passed")
+        replacesReadbackPasswordBitsBeforeProtectedWrites()
+        print("BCM2712 PM watchdog: 4 groups passed")
     }
 
     private static func adoptsAndServicesBoundedTimeout() {
@@ -98,6 +99,41 @@ struct BCM2712PMWatchdogTests {
                 .write(offset: 0x1c, value: 0x5a00_00ef),
             ],
             "reset did not clear partition bits before arming full reset"
+        )
+    }
+
+    private static func replacesReadbackPasswordBitsBeforeProtectedWrites() {
+        let adoptionBank = WatchdogRegisterBank()
+        adoptionBank.resetControl = 0xff00_00c3
+        var adoptionWatchdog = BCM2712PMWatchdog(
+            registers: TestWatchdogRegisters(bank: adoptionBank)
+        )
+        expect(
+            adoptionWatchdog.adoptAndService(timeoutSeconds: 15) == .adopted,
+            "watchdog rejected valid adoption with dirty readback password bits"
+        )
+        expect(
+            adoptionBank.events.last
+                == .write(offset: 0x1c, value: 0x5a00_00e3),
+            "watchdog adoption reused the password byte returned by hardware"
+        )
+
+        let resetBank = WatchdogRegisterBank()
+        resetBank.resetStatus = 0xa500_5555
+        resetBank.resetControl = 0xff00_00df
+        var resetWatchdog = BCM2712PMWatchdog(
+            registers: TestWatchdogRegisters(bank: resetBank)
+        )
+        resetWatchdog.programResetToDefault()
+        expect(
+            resetBank.events == [
+                .read(offset: 0x20),
+                .write(offset: 0x20, value: 0x5a00_5000),
+                .write(offset: 0x24, value: 0x5a00_000a),
+                .read(offset: 0x1c),
+                .write(offset: 0x1c, value: 0x5a00_00ef),
+            ],
+            "watchdog reset reused readback password bits and lost reset authority"
         )
     }
 
