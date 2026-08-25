@@ -1,9 +1,45 @@
+private final class CorruptingBootControlBlockDevice: BlockDevice {
+    private let storage: MemoryBlockDevice
+    var corruptNextWrittenOuterPrefix = false
+
+    init(storage: MemoryBlockDevice) {
+        self.storage = storage
+    }
+
+    var geometry: BlockDeviceGeometry { storage.geometry }
+
+    func readBlock(
+        at logicalBlock: UInt64,
+        into output: UnsafeMutableRawBufferPointer
+    ) -> BlockDeviceIOResult {
+        storage.readBlock(at: logicalBlock, into: output)
+    }
+
+    func writeBlock(
+        at logicalBlock: UInt64,
+        from input: UnsafeRawBufferPointer
+    ) -> BlockDeviceIOResult {
+        let result = storage.writeBlock(at: logicalBlock, from: input)
+        if result == .success && corruptNextWrittenOuterPrefix {
+            corruptNextWrittenOuterPrefix = false
+            let offset = Int(logicalBlock) * geometry.logicalBlockByteCount
+            storage.bytes[offset] ^= 0xff
+        }
+        return result
+    }
+
+    func synchronize() -> BlockDeviceIOResult {
+        storage.synchronize()
+    }
+}
+
 @main
 struct BootUpdateControlTests {
     static func main() {
         drivesReleaseTrialRollbackAndReplication()
         journalsAcrossRedundantDataSuperblocks()
         reestablishesUncertainJournalDurability()
+        rejectsInvalidOuterSuperblockAuthority()
         repairsOneTornJournalReplica()
         rejectsNonzeroJournalGarbage()
         rejectsAmbiguousJournalMediaIdentity()
@@ -12,7 +48,7 @@ struct BootUpdateControlTests {
         rejectsUnsafeFAT32MetadataActivationPolicies()
         preflightsFAT32ActivationMetadataBeforeInvalidation()
         relocatesFAT32SlotMetadataDuringConvergence()
-        print("boot update control host tests: 11 groups passed")
+        print("boot update control host tests: 12 groups passed")
     }
 
     private static let oldDigest = BootImageDigest(
@@ -223,6 +259,74 @@ struct BootUpdateControlTests {
             case .failure:
                 fail("outer superblock repair failed")
             }
+        }
+    }
+
+    private static func rejectsInvalidOuterSuperblockAuthority() {
+        let initial = BootControlRecord.initial(
+            confirmedSlot: .a,
+            generation: 1,
+            digest: oldDigest,
+            slotBlockCount: 8,
+            mediaLayoutFingerprint: 0x4422
+        )!
+
+        var invalidLayout = formattedDataDevice()
+        withScratch(byteCount: 512) { scratch in
+            expect(
+                BootControlJournal.commit(
+                    initial,
+                    to: &invalidLayout,
+                    scratch: scratch
+                ) == .committed(block: 0, sequence: 1),
+                "invalid outer-layout journal fixture"
+            )
+            writeLE64(3, into: &invalidLayout.bytes, at: 24)
+            refreshDataSuperblockCRC(in: &invalidLayout.bytes, block: 0)
+            guard case .volume = SwiftOSDataVolume.open(
+                      &invalidLayout,
+                      scratch: scratch
+                  )
+            else { fail("healthy data-superblock replica was lost") }
+            expect(
+                BootControlJournal.open(&invalidLayout, scratch: scratch)
+                    == .failure(.invalidDataVolume),
+                "journal accepted a CRC-valid but malformed outer layout"
+            )
+        }
+
+        let storage = formattedDataDevice()
+        var interrupted = CorruptingBootControlBlockDevice(storage: storage)
+        withScratch(byteCount: 512) { scratch in
+            expect(
+                BootControlJournal.commit(
+                    initial,
+                    to: &interrupted,
+                    scratch: scratch
+                ) == .committed(block: 0, sequence: 1),
+                "outer readback journal fixture"
+            )
+            let writing = take(initial.beginCandidateWrite(
+                to: .b,
+                generation: 2,
+                digest: newDigest,
+                blockCount: 8,
+                trialToken: 11
+            ))
+            interrupted.corruptNextWrittenOuterPrefix = true
+            expect(
+                BootControlJournal.commit(
+                    writing,
+                    to: &interrupted,
+                    scratch: scratch
+                ) == .failure(.readbackMismatch),
+                "journal commit ignored a corrupted outer-superblock readback"
+            )
+            expect(
+                BootControlJournal.open(&interrupted, scratch: scratch)
+                    == .record(initial, .oneValidReplica),
+                "failed journal readback displaced the surviving durable state"
+            )
         }
     }
 
@@ -882,6 +986,20 @@ struct BootUpdateControlTests {
             ))
         }
         writeLE32(checksum, into: &bytes, at: base + 156)
+    }
+
+    private static func refreshDataSuperblockCRC(
+        in bytes: inout [UInt8],
+        block: Int
+    ) {
+        let base = block * 512
+        let checksum = bytes.withUnsafeBytes { rawBytes in
+            StorageCRC32.checksum(UnsafeRawBufferPointer(
+                start: rawBytes.baseAddress!.advanced(by: base),
+                count: 60
+            ))
+        }
+        writeLE32(checksum, into: &bytes, at: base + 60)
     }
 
     private static func withMediaIdentity(

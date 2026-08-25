@@ -923,7 +923,9 @@ enum BootControlJournal {
         guard readback == .success else {
             return .failure(.readFailed(block: target, result: readback))
         }
-        guard BootControlRecord.decode(scratch, at: recordOffset) == record else {
+        guard validDataVolumePrefix(scratch, geometry: device.geometry),
+              BootControlRecord.decode(scratch, at: recordOffset) == record
+        else {
             return .failure(.readbackMismatch)
         }
         return .committed(block: target, sequence: record.sequence)
@@ -989,6 +991,18 @@ enum BootControlJournal {
                 == UInt32(geometry.logicalBlockByteCount),
               BootControlRecord.readLE64(bytes, at: 16)
                 == geometry.logicalBlockCount,
+              BootControlRecord.readLE32(bytes, at: 56) == 0,
+              let layout = SwiftOSDataVolumeLayout(
+                  geometry: geometry,
+                  kernelLogBlockCount:
+                    BootControlRecord.readLE64(bytes, at: 32)
+              ),
+              BootControlRecord.readLE64(bytes, at: 24)
+                == layout.kernelLogStartBlock,
+              BootControlRecord.readLE64(bytes, at: 40)
+                == layout.userDataStartBlock,
+              BootControlRecord.readLE64(bytes, at: 48)
+                == layout.userDataBlockCount,
               let base = bytes.baseAddress
         else { return false }
         let checksum = StorageCRC32.checksum(UnsafeRawBufferPointer(
