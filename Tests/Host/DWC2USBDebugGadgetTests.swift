@@ -7,6 +7,7 @@ private final class USBDebugGadgetRegisterBank {
     var nextReceiveStatus = 0
     var endpointTwoTransmitWords = [UInt32]()
     var transmitFIFOFlushCount = 0
+    var transmitFIFOFlushRequests = [UInt32]()
 
     init() {
         words[Int(DWC2RegisterLayout.coreIdentifier / 4)] = 0x4f54_280a
@@ -148,6 +149,7 @@ private struct USBDebugGadgetTestRegisters: DWC2RegisterAccess {
            ) != 0 {
             if value & DWC2CoreBits.transmitFIFOFlush != 0 {
                 bank.transmitFIFOFlushCount += 1
+                bank.transmitFIFOFlushRequests.append(value)
             }
             bank.words[index] = DWC2CoreBits.ahbIdle
             if value & DWC2CoreBits.receiveFIFOFlush != 0 {
@@ -324,6 +326,10 @@ struct DWC2USBDebugGadgetTests {
                     bank: bank,
                     gadget: &gadget
                 )
+                resetsOnlyTheSelectedUSBInterface(
+                    bank: bank,
+                    gadget: &gadget
+                )
                 exerciseCommittedKernelUpdate(
                     bank: bank,
                     gadget: &gadget
@@ -346,6 +352,10 @@ struct DWC2USBDebugGadgetTests {
                 )
 
                 preservesHostEndpointHaltWhileDisplayPolling(
+                    bank: bank,
+                    gadget: &gadget
+                )
+                resetsCDCInterfaceWithPendingDisplayTraffic(
                     bank: bank,
                     gadget: &gadget
                 )
@@ -688,6 +698,172 @@ struct DWC2USBDebugGadgetTests {
             "configuration reset did not rearm both bulk OUT endpoints"
         )
         expect(gadget.state == .configured, "configuration reset lost state")
+    }
+
+    private static func resetsOnlyTheSelectedUSBInterface(
+        bank: USBDebugGadgetRegisterBank,
+        gadget: inout DWC2USBDebugGadget<USBDebugGadgetTestRegisters>
+    ) {
+        let notificationInput = Int(
+            DWC2RegisterLayout.inEndpointControl(1)! / 4
+        )
+        let cdcInput = Int(DWC2RegisterLayout.inEndpointControl(2)! / 4)
+        let cdcOutput = Int(DWC2RegisterLayout.outEndpointControl(2)! / 4)
+        let displayInput = Int(DWC2RegisterLayout.inEndpointControl(3)! / 4)
+        let displayOutput = Int(
+            DWC2RegisterLayout.outEndpointControl(3)! / 4
+        )
+
+        injectSetup(
+            [0x02, USBStandardRequest.setFeature,
+             UInt8(USBFeatureSelector.endpointHalt), 0,
+             USBDebugDeviceIdentity.debugDisplayInEndpoint, 0, 0, 0],
+            bank: bank,
+            gadget: &gadget
+        )
+        completeEndpointZero(bank: bank, gadget: &gadget)
+        expect(
+            bank.words[displayInput] & DWC2CoreBits.endpointStall != 0,
+            "interface-reset fixture did not halt the unrelated vendor endpoint"
+        )
+
+        for index in [
+            notificationInput,
+            cdcInput,
+            cdcOutput,
+            displayInput,
+            displayOutput,
+        ] {
+            bank.words[index] &= ~DWC2CoreBits.setData0PID
+        }
+        bank.words[cdcInput] |= DWC2CoreBits.endpointEnable
+
+        let flushesBeforeCDCReset = bank.transmitFIFOFlushCount
+        injectSetup(
+            [0x01, USBStandardRequest.setInterface, 0, 0,
+             USBDebugDeviceIdentity.cdcDataInterface, 0, 0, 0],
+            bank: bank,
+            gadget: &gadget
+        )
+        expect(
+            bank.transmitFIFOFlushCount == flushesBeforeCDCReset
+                && bank.words[cdcInput] & DWC2CoreBits.setData0PID == 0
+                && bank.words[cdcOutput] & DWC2CoreBits.setData0PID == 0,
+            "SET_INTERFACE reset CDC endpoints before STATUS completion"
+        )
+        bank.injectInCompletion(0)
+        bank.injectInCompletion(2)
+        expect(
+            gadget.service() == .none,
+            "CDC SET_INTERFACE did not tolerate a stale data IN completion"
+        )
+        expect(
+            bank.words[cdcInput] & DWC2CoreBits.setData0PID != 0
+                && bank.words[cdcOutput] & DWC2CoreBits.setData0PID != 0,
+            "SET_INTERFACE did not reset both CDC endpoint data toggles"
+        )
+        expect(
+            bank.words[notificationInput] & DWC2CoreBits.setData0PID == 0
+                && bank.words[displayInput] & DWC2CoreBits.setData0PID == 0
+                && bank.words[displayOutput] & DWC2CoreBits.setData0PID == 0,
+            "CDC SET_INTERFACE reset endpoints owned by a different interface"
+        )
+        expect(
+            bank.words[displayInput] & DWC2CoreBits.endpointStall != 0,
+            "CDC SET_INTERFACE cleared an unrelated vendor endpoint halt"
+        )
+        expect(
+            bank.words[cdcOutput] & DWC2CoreBits.endpointEnable != 0
+                && bank.words[displayOutput]
+                    & DWC2CoreBits.endpointEnable != 0,
+            "CDC SET_INTERFACE disrupted OUT reception ownership"
+        )
+        expect(
+            bank.transmitFIFOFlushCount == flushesBeforeCDCReset + 1
+                && bank.transmitFIFOFlushRequests.last
+                    == DWC2CoreBits.transmitFIFOFlush | 2 << 6,
+            "CDC SET_INTERFACE flushed an unrelated transmit FIFO"
+        )
+
+        bank.words[cdcInput] &= ~DWC2CoreBits.setData0PID
+        bank.words[cdcOutput] &= ~DWC2CoreBits.setData0PID
+        injectSetup(
+            [0x01, USBStandardRequest.setInterface, 0, 0,
+             USBDebugDeviceIdentity.cdcControlInterface, 0, 0, 0],
+            bank: bank,
+            gadget: &gadget
+        )
+        completeEndpointZero(bank: bank, gadget: &gadget)
+        expect(
+            bank.words[notificationInput] & DWC2CoreBits.setData0PID != 0
+                && bank.words[cdcInput] & DWC2CoreBits.setData0PID == 0
+                && bank.words[cdcOutput] & DWC2CoreBits.setData0PID == 0,
+            "control-interface reset was not scoped to its notification endpoint"
+        )
+        expect(
+            bank.transmitFIFOFlushRequests.last
+                == DWC2CoreBits.transmitFIFOFlush | 1 << 6,
+            "control-interface reset flushed the wrong dedicated FIFO"
+        )
+
+        injectSetup(
+            [0x01, USBStandardRequest.setInterface, 0, 0,
+             USBDebugDeviceIdentity.debugDisplayInterface, 0, 0, 0],
+            bank: bank,
+            gadget: &gadget
+        )
+        completeEndpointZero(bank: bank, gadget: &gadget)
+        expect(
+            bank.words[displayInput] & DWC2CoreBits.setData0PID != 0
+                && bank.words[displayOutput] & DWC2CoreBits.setData0PID != 0
+                && bank.words[displayInput] & DWC2CoreBits.endpointStall == 0,
+            "vendor-interface reset did not clear its halt and restore DATA0"
+        )
+        expect(
+            bank.words[cdcInput] & DWC2CoreBits.setData0PID == 0
+                && bank.words[cdcOutput] & DWC2CoreBits.setData0PID == 0,
+            "vendor-interface reset altered the active CDC interface"
+        )
+        expect(
+            bank.transmitFIFOFlushRequests.last
+                == DWC2CoreBits.transmitFIFOFlush | 3 << 6,
+            "vendor-interface reset flushed the wrong dedicated FIFO"
+        )
+    }
+
+    private static func resetsCDCInterfaceWithPendingDisplayTraffic(
+        bank: USBDebugGadgetRegisterBank,
+        gadget: inout DWC2USBDebugGadget<USBDebugGadgetTestRegisters>
+    ) {
+        let cdcInput = Int(DWC2RegisterLayout.inEndpointControl(2)! / 4)
+        let cdcOutput = Int(DWC2RegisterLayout.outEndpointControl(2)! / 4)
+        let transmittedWordsBeforeReset = bank.endpointTwoTransmitWords.count
+
+        injectSetup(
+            [0x01, USBStandardRequest.setInterface, 0, 0,
+             USBDebugDeviceIdentity.cdcDataInterface, 0, 0, 0],
+            bank: bank,
+            gadget: &gadget
+        )
+        bank.injectInCompletion(0)
+        bank.injectInCompletion(2)
+        expect(
+            gadget.service() == .none,
+            "CDC interface reset faulted on in-flight display traffic"
+        )
+        expect(
+            gadget.state == .configured && gadget.isDisplaySessionOpen,
+            "CDC interface reset disconnected its open display session"
+        )
+        expect(
+            bank.words[cdcInput] & DWC2CoreBits.setData0PID != 0
+                && bank.words[cdcOutput] & DWC2CoreBits.setData0PID != 0,
+            "in-flight CDC interface reset lost DATA0 synchronization"
+        )
+        expect(
+            bank.endpointTwoTransmitWords.count > transmittedWordsBeforeReset,
+            "CDC interface reset did not restart its interrupted display stream"
+        )
     }
 
     private static func exerciseSDBGStatus(

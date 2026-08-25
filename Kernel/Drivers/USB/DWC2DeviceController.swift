@@ -664,6 +664,77 @@ struct DWC2Controller<Registers: DWC2RegisterAccess> {
         return true
     }
 
+    /// SET_INTERFACE resets only the endpoints belonging to the selected
+    /// function. Its dedicated IN FIFO can be flushed after those endpoints
+    /// stop; the shared receive FIFO and every other interface remain owned.
+    mutating func resetCompositeInterface(
+        _ interface: UInt8,
+        maximumPollCount: Int = 100_000
+    ) -> Bool {
+        guard state == .configured, maximumPollCount > 0 else { return false }
+
+        let endpoint: UInt8
+        let includesOutput: Bool
+        switch interface {
+        case 0:
+            endpoint = 1
+            includesOutput = false
+        case 1:
+            endpoint = 2
+            includesOutput = true
+        case 2:
+            endpoint = 3
+            includesOutput = true
+        default:
+            return false
+        }
+
+        guard let inputMask = requestInterfaceEndpointDisable(
+                  endpoint: endpoint,
+                  directionIn: true
+              )
+        else { return false }
+        var activeEndpoints = inputMask
+        if includesOutput {
+            guard let outputMask = requestInterfaceEndpointDisable(
+                      endpoint: endpoint,
+                      directionIn: false
+                  )
+            else { return false }
+            activeEndpoints |= outputMask
+        }
+        guard waitForEndpointDisables(
+                  activeEndpoints,
+                  maximumPollCount: maximumPollCount
+              )
+        else { return false }
+
+        write(
+            DWC2CoreBits.transmitFIFOFlush | UInt32(endpoint) << 6,
+            DWC2RegisterLayout.resetControl
+        )
+        guard waitForClear(
+                  offset: DWC2RegisterLayout.resetControl,
+                  mask: DWC2CoreBits.transmitFIFOFlush,
+                  maximumPollCount: maximumPollCount
+              ), resetInterfaceEndpoint(
+                  endpoint: endpoint,
+                  directionIn: true
+              )
+        else { return false }
+        guard !includesOutput || resetInterfaceEndpoint(
+                  endpoint: endpoint,
+                  directionIn: false
+              )
+        else { return false }
+        guard !includesOutput || armOutTransfer(
+                  endpoint: endpoint,
+                  byteCount: UInt32(busSpeed.bulkMaximumPacketSize)
+              ) == .queued
+        else { return false }
+        return true
+    }
+
     mutating func setDeviceAddress(_ address: UInt8) {
         guard address <= 127 else { return }
         var configuration = read(DWC2RegisterLayout.deviceConfiguration)
@@ -939,6 +1010,59 @@ struct DWC2Controller<Registers: DWC2RegisterAccess> {
         }
         write(UInt32.max, input)
         write(UInt32.max, output)
+    }
+
+    private mutating func requestInterfaceEndpointDisable(
+        endpoint: UInt8,
+        directionIn: Bool
+    ) -> UInt32? {
+        let controlOffset = directionIn
+            ? DWC2RegisterLayout.inEndpointControl(endpoint)
+            : DWC2RegisterLayout.outEndpointControl(endpoint)
+        let interruptOffset = directionIn
+            ? DWC2RegisterLayout.inEndpointInterrupt(endpoint)
+            : DWC2RegisterLayout.outEndpointInterrupt(endpoint)
+        guard let controlOffset, let interruptOffset else { return nil }
+
+        var control = read(controlOffset)
+        var activeEndpoint: UInt32 = 0
+        if control & DWC2CoreBits.endpointEnable != 0 {
+            write(DWC2CoreBits.endpointDisabled, interruptOffset)
+            let bit = directionIn ? endpoint : endpoint + 16
+            activeEndpoint = 1 << UInt32(bit)
+            control |= DWC2CoreBits.endpointDisable
+        }
+        control &= ~DWC2CoreBits.clearNAK
+        control |= DWC2CoreBits.setNAK
+        write(control, controlOffset)
+        return activeEndpoint
+    }
+
+    private mutating func resetInterfaceEndpoint(
+        endpoint: UInt8,
+        directionIn: Bool
+    ) -> Bool {
+        let controlOffset = directionIn
+            ? DWC2RegisterLayout.inEndpointControl(endpoint)
+            : DWC2RegisterLayout.outEndpointControl(endpoint)
+        let interruptOffset = directionIn
+            ? DWC2RegisterLayout.inEndpointInterrupt(endpoint)
+            : DWC2RegisterLayout.outEndpointInterrupt(endpoint)
+        guard let controlOffset, let interruptOffset else { return false }
+
+        write(UInt32.max, interruptOffset)
+        var control = read(controlOffset)
+        control &= ~(
+            DWC2CoreBits.endpointEnable
+                | DWC2CoreBits.endpointDisable
+                | DWC2CoreBits.endpointStall
+                | DWC2CoreBits.clearNAK
+        )
+        control |= DWC2CoreBits.endpointActive
+            | DWC2CoreBits.setNAK
+            | DWC2CoreBits.setData0PID
+        write(control, controlOffset)
+        return true
     }
 
     /// Requests active endpoints to stop before the FIFO state is touched.

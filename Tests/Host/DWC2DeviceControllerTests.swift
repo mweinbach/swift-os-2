@@ -136,11 +136,12 @@ struct DWC2DeviceControllerTests {
         queuesEndpointZeroOnlyWithGlobalCapacity()
         queuesBoundedInAndOutTransfers()
         preservesHaltedEndpointsAndDataToggleState()
+        resetsOnlySelectedCompositeInterfaceEndpoints()
         waitsForDataEndpointDisablesBeforeResetAndDeconfiguration()
         quiescesControllerForRestartWithBoundedAHBWait()
         drainsReceivePacketsAndMalformedEntries()
         reportsInterruptSnapshots()
-        print("DWC2 device controller: 12 groups passed")
+        print("DWC2 device controller: 13 groups passed")
     }
 
     private static func initializesADeviceCapableCore() {
@@ -486,6 +487,115 @@ struct DWC2DeviceControllerTests {
                 controller.armOutTransfer(endpoint: 1, byteCount: 64)
                     == .invalidEndpoint,
                 "notification endpoint accepted OUT data"
+            )
+        }
+    }
+
+    private static func resetsOnlySelectedCompositeInterfaceEndpoints() {
+        let trace = DWC2TestTrace()
+        withConfiguredController(trace: trace) { controller, words in
+            guard let cdcInput = DWC2RegisterLayout.inEndpointControl(2),
+                  let cdcOutput = DWC2RegisterLayout.outEndpointControl(2),
+                  let cdcFIFO = DWC2RegisterLayout.inEndpointFIFOStatus(2),
+                  let vendorInput = DWC2RegisterLayout.inEndpointControl(3),
+                  let vendorOutput = DWC2RegisterLayout.outEndpointControl(3),
+                  let notification = DWC2RegisterLayout.inEndpointControl(1)
+            else { fail("interface-reset endpoint fixture was invalid") }
+
+            words[Int(cdcFIFO / 4)] = 128
+            var payload: UInt32 = 0x4433_2211
+            withUnsafeBytes(of: &payload) { bytes in
+                expect(
+                    controller.queueInTransfer(endpoint: 2, bytes: bytes)
+                        == .queued,
+                    "interface-reset fixture did not start CDC IN traffic"
+                )
+            }
+            expect(
+                controller.armOutTransfer(endpoint: 2, byteCount: 512)
+                    == .queued,
+                "interface-reset fixture did not arm CDC OUT traffic"
+            )
+            expect(
+                controller.armOutTransfer(endpoint: 3, byteCount: 512)
+                    == .queued,
+                "interface-reset fixture did not preserve vendor OUT traffic"
+            )
+            expect(
+                controller.setEndpointHalt(endpointAddress: 0x83, halted: true),
+                "interface-reset fixture did not halt the vendor IN endpoint"
+            )
+            for offset in [
+                cdcInput,
+                cdcOutput,
+                vendorInput,
+                vendorOutput,
+                notification,
+            ] {
+                words[Int(offset / 4)] &= ~DWC2CoreBits.setData0PID
+            }
+            trace.resetRestartObservations()
+
+            expect(
+                controller.resetCompositeInterface(1, maximumPollCount: 4),
+                "CDC interface endpoints did not reset"
+            )
+            expect(
+                trace.endpointDisableRequestCount == 2
+                    && trace.endpointDisableCompletionCount == 2
+                    && trace.firstFIFOFlushRequestCount == 2
+                    && trace.firstFIFOFlushCompletionCount == 2
+                    && trace.fifoFlushWriteCount == 1,
+                "CDC FIFO was flushed before both selected endpoints stopped"
+            )
+            expect(
+                words[Int(cdcInput / 4)] & DWC2CoreBits.setData0PID != 0
+                    && words[Int(cdcOutput / 4)]
+                        & DWC2CoreBits.setData0PID != 0
+                    && words[Int(cdcOutput / 4)]
+                        & DWC2CoreBits.endpointEnable != 0,
+                "CDC interface reset lost DATA0 or OUT reception"
+            )
+            expect(
+                words[Int(vendorInput / 4)] & DWC2CoreBits.endpointStall != 0
+                    && words[Int(vendorInput / 4)]
+                        & DWC2CoreBits.setData0PID == 0
+                    && words[Int(vendorOutput / 4)]
+                        & DWC2CoreBits.setData0PID == 0
+                    && words[Int(vendorOutput / 4)]
+                        & DWC2CoreBits.endpointEnable != 0
+                    && words[Int(notification / 4)]
+                        & DWC2CoreBits.setData0PID == 0,
+                "CDC interface reset modified another function's endpoints"
+            )
+            expect(
+                !controller.resetCompositeInterface(3, maximumPollCount: 4)
+                    && !controller.resetCompositeInterface(
+                        1,
+                        maximumPollCount: 0
+                    ),
+                "invalid interface or poll budget was accepted"
+            )
+        }
+
+        let stalledTrace = DWC2TestTrace()
+        withConfiguredController(trace: stalledTrace) { controller, _ in
+            expect(
+                controller.armOutTransfer(endpoint: 2, byteCount: 512)
+                    == .queued,
+                "stalled interface-reset fixture did not arm CDC OUT"
+            )
+            stalledTrace.endpointDisableCompletion = .stalled
+            stalledTrace.resetRestartObservations()
+            expect(
+                !controller.resetCompositeInterface(1, maximumPollCount: 2),
+                "interface reset ignored bounded endpoint-disable failure"
+            )
+            expect(
+                stalledTrace.endpointDisableRequestCount == 1
+                    && stalledTrace.endpointDisableCompletionCount == 0
+                    && stalledTrace.fifoFlushWriteCount == 0,
+                "interface reset flushed a FIFO still owned by an active endpoint"
             )
         }
     }

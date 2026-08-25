@@ -188,6 +188,7 @@ struct DWC2USBDebugGadget<Registers: DWC2RegisterAccess> {
     private var endpointZeroExpectedOutByteCount: UInt16 = 0
     private var endpointZeroPendingDisplayOpenState: Bool?
     private var endpointZeroPendingConfigurationReset = false
+    private var endpointZeroPendingInterfaceReset: UInt8?
     private var displayEndpointOpen = false
     private var displaySessionResetPending = false
     private var endpointTwoInFlight: EndpointTwoInFlight = .none
@@ -835,6 +836,7 @@ struct DWC2USBDebugGadget<Registers: DWC2RegisterAccess> {
             let action = controlEndpoint.handle(setup, reply: reply)
             stageDisplayOpenState(setup: setup, action: action)
             stageConfigurationReset(setup: setup, action: action)
+            stageInterfaceReset(setup: setup, action: action)
             return performControlAction(action)
 
         case .outDataReceived:
@@ -1024,6 +1026,7 @@ struct DWC2USBDebugGadget<Registers: DWC2RegisterAccess> {
             let pendingDisplayOpenState =
                 endpointZeroPendingDisplayOpenState
             let resetsConfiguration = endpointZeroPendingConfigurationReset
+            let resetInterface = endpointZeroPendingInterfaceReset
             let commit = controlEndpoint.completeStatusStage(succeeded: true)
             if case .deviceAddress(let address) = commit {
                 controller.setDeviceAddress(address)
@@ -1036,6 +1039,11 @@ struct DWC2USBDebugGadget<Registers: DWC2RegisterAccess> {
                   )
             else {
                 return nil
+            }
+            if let resetInterface {
+                guard synchronizeInterfaceReset(resetInterface) else {
+                    return fail()
+                }
             }
             guard synchronizeEndpointHalts() else { return fail() }
             return configurationEvent
@@ -1154,6 +1162,7 @@ struct DWC2USBDebugGadget<Registers: DWC2RegisterAccess> {
         endpointZeroExpectedOutByteCount = 0
         endpointZeroPendingDisplayOpenState = nil
         endpointZeroPendingConfigurationReset = false
+        endpointZeroPendingInterfaceReset = nil
         resetEndpointZeroInState()
         resetEndpointZeroReceiveState()
     }
@@ -1209,6 +1218,17 @@ struct DWC2USBDebugGadget<Registers: DWC2RegisterAccess> {
               setup.valueLow == controlEndpoint.configurationValue
         else { return }
         endpointZeroPendingConfigurationReset = true
+    }
+
+    private mutating func stageInterfaceReset(
+        setup: USBSetupPacket,
+        action: USBControlAction
+    ) {
+        guard setup.requestType.kind == .standard,
+              setup.request == USBStandardRequest.setInterface,
+              case .statusIn = action
+        else { return }
+        endpointZeroPendingInterfaceReset = setup.indexLow
     }
 
     private mutating func commitDisplayOpenState(_ isOpen: Bool?) {
@@ -1281,6 +1301,25 @@ struct DWC2USBDebugGadget<Registers: DWC2RegisterAccess> {
             return .deconfigured
         }
         return USBDebugGadgetEvent.none
+    }
+
+    private mutating func synchronizeInterfaceReset(_ interface: UInt8) -> Bool {
+        guard controller.resetCompositeInterface(interface) else { return false }
+        guard interface == USBDebugDeviceIdentity.cdcDataInterface else {
+            return true
+        }
+
+        // CDC endpoint two owns the display, SUPD, and SDBG byte streams.
+        // Its stale completion was cleared while the endpoint was stopped;
+        // restart only those streams and preserve the other interfaces.
+        endpointTwoInFlight = .none
+        endpointTwoOutNeedsRearm = false
+        displaySessionResetPending = false
+        displayTransmitter.resetSession(
+            requestFullFrame: displayEndpointOpen
+        )
+        resetEndpointTwoProtocolState()
+        return true
     }
 
     private mutating func synchronizeEndpointHalts() -> Bool {
