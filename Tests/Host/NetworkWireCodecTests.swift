@@ -406,6 +406,25 @@ struct NetworkWireCodecTests {
             "UDP encode result"
         )
         expect(encoded == expected, "UDP IPv4 checksum reference vector")
+        var zeroDestinationOutput = [UInt8](repeating: 0, count: expected.count)
+        let zeroDestinationEncode = zeroDestinationOutput.withUnsafeMutableBytes {
+            output in
+            payload.withUnsafeBytes {
+                UDPEncoder.encode(
+                    sourceAddress: source,
+                    destinationAddress: destination,
+                    sourcePort: 12_345,
+                    destinationPort: 0,
+                    payload: $0,
+                    includeChecksum: true,
+                    into: output
+                )
+            }
+        }
+        guard case .rejected(.invalidDestinationPort(0)) = zeroDestinationEncode
+        else {
+            fail("UDP encoded a datagram for reserved destination port zero")
+        }
         encoded.withUnsafeBytes {
             guard case .decoded(let datagram) = UDPDecoder.decode(
                       $0,
@@ -458,6 +477,19 @@ struct NetworkWireCodecTests {
             else { fail("IPv4 UDP zero checksum rejected") }
             expect(datagram.checksumDisposition == .omitted,
                    "zero checksum semantics lost")
+        }
+        var zeroDestinationDatagram = omitted
+        zeroDestinationDatagram[2] = 0
+        zeroDestinationDatagram[3] = 0
+        zeroDestinationDatagram.withUnsafeBytes {
+            guard case .rejected(.invalidDestinationPort(0)) = UDPDecoder.decode(
+                      $0,
+                      sourceAddress: source,
+                      destinationAddress: destination
+                  )
+            else {
+                fail("UDP delivered a datagram for reserved destination port zero")
+            }
         }
 
         let zeroChecksumPayload: [UInt8] = [0x4d, 0x53]

@@ -21,6 +21,7 @@ struct UDPDatagram {
 
 enum UDPEncodeRejection: Equatable {
     case invalidPayloadBuffer
+    case invalidDestinationPort(UInt16)
     case payloadTooLarge(requested: Int, maximum: Int)
     case outputBufferTooSmall(required: Int, available: Int)
     case invalidOutputBuffer
@@ -44,6 +45,9 @@ enum UDPEncoder {
         guard NetworkWire.contains(payload, offset: 0, count: payload.count)
         else {
             return .rejected(.invalidPayloadBuffer)
+        }
+        guard destinationPort != 0 else {
+            return .rejected(.invalidDestinationPort(destinationPort))
         }
         guard payload.count <= UDPProtocol.maximumPayloadByteCount else {
             return .rejected(
@@ -122,6 +126,7 @@ enum UDPDecodeRejection: Equatable {
     case invalidLength(UInt16)
     case truncatedDatagram(declared: Int, available: Int)
     case trailingBytes(declared: Int, available: Int)
+    case invalidDestinationPort(UInt16)
     case invalidChecksum
 }
 
@@ -172,6 +177,9 @@ enum UDPDecoder {
                     available: input.count
                 )
             )
+        }
+        guard destinationPort != 0 else {
+            return .rejected(.invalidDestinationPort(destinationPort))
         }
 
         let checksumDisposition: UDPChecksumDisposition
