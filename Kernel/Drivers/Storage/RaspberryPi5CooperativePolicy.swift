@@ -2,6 +2,7 @@ enum RaspberryPi5CooperativeAction: UInt8, Equatable {
     case idle
     case storageBootstrap
     case storageCritical
+    case storageBootEvidence
     case networkBootstrap
     case steadyState
 }
@@ -11,6 +12,7 @@ enum RaspberryPi5CooperativePolicy {
         storageBootstrapResolved: Bool,
         storageHasWork: Bool,
         bootUpdatePending: Bool,
+        bootEvidenceDurable: Bool,
         trialWatchdogProbationActive: Bool,
         networkBootstrapDeferred: Bool,
         networkHasWork: Bool
@@ -26,6 +28,12 @@ enum RaspberryPi5CooperativePolicy {
             // budget. Neither may consume a candidate's unreplenishable
             // fifteen-second watchdog window before its health is durable.
             return storageHasWork ? .storageCritical : .idle
+        }
+        if storageHasWork, !bootEvidenceDurable {
+            // A synchronous RP1 register access may hang before Ethernet can
+            // emit a terminal marker. Persist this boot's epoch first so a
+            // returned card distinguishes that failure from firmware rejection.
+            return .storageBootEvidence
         }
         if networkBootstrapDeferred { return .networkBootstrap }
         if storageHasWork || networkHasWork { return .steadyState }
@@ -93,6 +101,8 @@ struct RaspberryPi5WatchdogProbationPolicy {
 struct RaspberryPi5StorageReportingPolicy {
     private var didReportFirstFlush = false
     private var didReportVolatileLoss = false
+
+    var hasDurableBootEvidence: Bool { didReportFirstFlush }
 
     mutating func shouldReportFirstFlush() -> Bool {
         guard !didReportFirstFlush else { return false }

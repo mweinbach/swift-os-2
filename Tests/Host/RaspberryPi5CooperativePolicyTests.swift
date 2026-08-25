@@ -3,12 +3,13 @@ struct RaspberryPi5CooperativePolicyTests {
     static func main() {
         selectsExactlyOneBlockingBootstrapPerPass()
         prioritizesBootUpdateRecoveryBeforeNetwork()
+        persistsBootEvidenceBeforeBlockingNetworkBootstrap()
         blocksNetworkUntilTrialProbationIsReleased()
         permitsSteadyNetworkAndOneStorageStepTogether()
         adoptsWatchdogOnlyForObservedTryBootPayload()
         suppressesWatchdogServiceUntilDurableTrialHealth()
         reportsFlushAndLossMarkersExactlyOnce()
-        print("Raspberry Pi 5 cooperative policy: 7 groups passed")
+        print("Raspberry Pi 5 cooperative policy: 8 groups passed")
     }
 
     private static func adoptsWatchdogOnlyForObservedTryBootPayload() {
@@ -62,6 +63,7 @@ struct RaspberryPi5CooperativePolicyTests {
                 storageBootstrapResolved: false,
                 storageHasWork: true,
                 bootUpdatePending: false,
+                bootEvidenceDurable: false,
                 trialWatchdogProbationActive: false,
                 networkBootstrapDeferred: true,
                 networkHasWork: true
@@ -73,6 +75,7 @@ struct RaspberryPi5CooperativePolicyTests {
                 storageBootstrapResolved: true,
                 storageHasWork: true,
                 bootUpdatePending: false,
+                bootEvidenceDurable: true,
                 trialWatchdogProbationActive: false,
                 networkBootstrapDeferred: true,
                 networkHasWork: true
@@ -87,6 +90,7 @@ struct RaspberryPi5CooperativePolicyTests {
                 storageBootstrapResolved: true,
                 storageHasWork: true,
                 bootUpdatePending: true,
+                bootEvidenceDurable: false,
                 trialWatchdogProbationActive: false,
                 networkBootstrapDeferred: true,
                 networkHasWork: true
@@ -98,11 +102,63 @@ struct RaspberryPi5CooperativePolicyTests {
                 storageBootstrapResolved: true,
                 storageHasWork: true,
                 bootUpdatePending: true,
+                bootEvidenceDurable: false,
                 trialWatchdogProbationActive: true,
                 networkBootstrapDeferred: true,
                 networkHasWork: true
             ) == .storageCritical,
             "deferred RP1 bootstrap preempted tryboot candidate health"
+        )
+    }
+
+    private static func persistsBootEvidenceBeforeBlockingNetworkBootstrap() {
+        expect(
+            RaspberryPi5CooperativePolicy.action(
+                storageBootstrapResolved: true,
+                storageHasWork: true,
+                bootUpdatePending: false,
+                bootEvidenceDurable: false,
+                trialWatchdogProbationActive: false,
+                networkBootstrapDeferred: true,
+                networkHasWork: true
+            ) == .storageBootEvidence,
+            "blocking network bootstrap ran before any boot evidence was durable"
+        )
+        expect(
+            RaspberryPi5CooperativePolicy.action(
+                storageBootstrapResolved: true,
+                storageHasWork: true,
+                bootUpdatePending: false,
+                bootEvidenceDurable: true,
+                trialWatchdogProbationActive: false,
+                networkBootstrapDeferred: true,
+                networkHasWork: true
+            ) == .networkBootstrap,
+            "durable current-boot evidence did not release network bootstrap"
+        )
+        expect(
+            RaspberryPi5CooperativePolicy.action(
+                storageBootstrapResolved: true,
+                storageHasWork: false,
+                bootUpdatePending: false,
+                bootEvidenceDurable: false,
+                trialWatchdogProbationActive: false,
+                networkBootstrapDeferred: true,
+                networkHasWork: true
+            ) == .networkBootstrap,
+            "faulted storage without write authority permanently blocked network"
+        )
+        expect(
+            RaspberryPi5CooperativePolicy.action(
+                storageBootstrapResolved: true,
+                storageHasWork: true,
+                bootUpdatePending: false,
+                bootEvidenceDurable: false,
+                trialWatchdogProbationActive: false,
+                networkBootstrapDeferred: false,
+                networkHasWork: false
+            ) == .storageBootEvidence,
+            "pending SwiftFS work preempted the first durable boot record"
         )
     }
 
@@ -115,6 +171,7 @@ struct RaspberryPi5CooperativePolicyTests {
                 storageBootstrapResolved: true,
                 storageHasWork: true,
                 bootUpdatePending: false,
+                bootEvidenceDurable: false,
                 trialWatchdogProbationActive: probation.isTrialProbationActive,
                 networkBootstrapDeferred: true,
                 networkHasWork: true
@@ -126,6 +183,7 @@ struct RaspberryPi5CooperativePolicyTests {
                 storageBootstrapResolved: true,
                 storageHasWork: false,
                 bootUpdatePending: false,
+                bootEvidenceDurable: false,
                 trialWatchdogProbationActive: probation.isTrialProbationActive,
                 networkBootstrapDeferred: true,
                 networkHasWork: true
@@ -141,6 +199,7 @@ struct RaspberryPi5CooperativePolicyTests {
                 storageBootstrapResolved: true,
                 storageHasWork: true,
                 bootUpdatePending: false,
+                bootEvidenceDurable: true,
                 trialWatchdogProbationActive: probation.isTrialProbationActive,
                 networkBootstrapDeferred: true,
                 networkHasWork: true
@@ -155,6 +214,7 @@ struct RaspberryPi5CooperativePolicyTests {
                 storageBootstrapResolved: true,
                 storageHasWork: true,
                 bootUpdatePending: false,
+                bootEvidenceDurable: true,
                 trialWatchdogProbationActive: false,
                 networkBootstrapDeferred: false,
                 networkHasWork: true
@@ -166,6 +226,7 @@ struct RaspberryPi5CooperativePolicyTests {
                 storageBootstrapResolved: true,
                 storageHasWork: false,
                 bootUpdatePending: false,
+                bootEvidenceDurable: false,
                 trialWatchdogProbationActive: false,
                 networkBootstrapDeferred: false,
                 networkHasWork: false
@@ -176,11 +237,19 @@ struct RaspberryPi5CooperativePolicyTests {
 
     private static func reportsFlushAndLossMarkersExactlyOnce() {
         var policy = RaspberryPi5StorageReportingPolicy()
+        expect(!policy.hasDurableBootEvidence,
+               "signed-volume recovery alone manufactured current-boot evidence")
+        expect(policy.shouldReportFirstVolatileLoss(), "first loss was hidden")
+        expect(!policy.hasDurableBootEvidence,
+               "volatile log loss was mistaken for durable boot evidence")
         expect(policy.shouldReportFirstFlush(), "first flush marker was suppressed")
+        expect(policy.hasDurableBootEvidence,
+               "first synchronized append did not publish durable boot evidence")
         expect(!policy.shouldReportFirstFlush(), "flush marker fed itself")
         expect(!policy.shouldReportFirstFlush(), "later append emitted another marker")
-        expect(policy.shouldReportFirstVolatileLoss(), "first loss was hidden")
         expect(!policy.shouldReportFirstVolatileLoss(), "loss marker repeated")
+        expect(policy.hasDurableBootEvidence,
+               "one-shot marker suppression revoked durable boot evidence")
     }
 
     private static func expect(_ condition: @autoclosure () -> Bool, _ message: String) {

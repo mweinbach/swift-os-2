@@ -94,6 +94,10 @@ enum RaspberryPi5StorageRuntime {
         bootUpdateState == .pending
     }
 
+    static var bootEvidenceDurable: Bool {
+        reportingPolicy.hasDurableBootEvidence
+    }
+
     static var hasCooperativeWork: Bool {
         !faulted && (
             activeService != nil
@@ -136,8 +140,8 @@ enum RaspberryPi5StorageRuntime {
 
     /// Runs only SD initialization, MBR selection, or signed-superblock open.
     /// A/B reconciliation runs after the signed volume is available and before
-    /// potentially blocking network bootstrap; ordinary log recovery follows
-    /// once the critical media state and network observation are resolved.
+    /// the first current-boot persistent append. Potentially blocking network
+    /// bootstrap cannot begin until that append has synchronized successfully.
     static func serviceBootstrapOnce() {
         if var gate = deferredActivation {
             guard gate.poll(nowTicks: AArch64.counterValue) else {
@@ -184,6 +188,25 @@ enum RaspberryPi5StorageRuntime {
               service.signedVolumeBootstrapResolved
         else { return }
         persistentLogTurn = false
+        let event = service.serviceOnce(
+            allowRecovery: true,
+            maximumRecoveryBlockCount: 1,
+            maximumAppendCount: 1
+        )
+        activeService = service
+        report(event)
+    }
+
+    /// Recovers one signed log block or flushes one synchronized current-boot
+    /// entry. A/B recovery must already have resolved, and pending SwiftFS
+    /// bootstrap must not receive an alias before the boot epoch is durable.
+    static func serviceBootEvidenceOnce() {
+        guard !faulted,
+              bootUpdateState == .resolved,
+              !reportingPolicy.hasDurableBootEvidence,
+              var service = activeService,
+              service.signedVolumeBootstrapResolved
+        else { return }
         let event = service.serviceOnce(
             allowRecovery: true,
             maximumRecoveryBlockCount: 1,
@@ -910,10 +933,10 @@ enum RaspberryPi5StorageRuntime {
 
 /// One physical-board cooperative hook. USB remains first in KernelMonitor;
 /// storage validates signed media and resolves critical A/B reconciliation
-/// before RP1 receives its single potentially blocking bootstrap pass. During
-/// one-shot watchdog probation, network bootstrap remains deferred until exact
-/// candidate health is durable; light network polling can later coexist with
-/// one storage recovery/append operation.
+/// before persisting the current boot epoch and allowing RP1 its potentially
+/// blocking bootstrap pass. During one-shot watchdog probation, network and
+/// persistent-log work remain deferred until exact candidate health is durable;
+/// light network polling can later coexist with one storage recovery/append.
 enum RaspberryPi5CooperativeRuntime {
     static func scheduleActivation(
         console: EarlyConsole,
@@ -955,6 +978,7 @@ enum RaspberryPi5CooperativeRuntime {
                 RaspberryPi5StorageRuntime.signedVolumeBootstrapResolved,
             storageHasWork: RaspberryPi5StorageRuntime.hasCooperativeWork,
             bootUpdatePending: RaspberryPi5StorageRuntime.bootUpdatePending,
+            bootEvidenceDurable: RaspberryPi5StorageRuntime.bootEvidenceDurable,
             trialWatchdogProbationActive:
                 RaspberryPi5WatchdogRuntime.isTrialProbationActive,
             networkBootstrapDeferred:
@@ -968,6 +992,9 @@ enum RaspberryPi5CooperativeRuntime {
         case .storageCritical:
             RP1GEMNetworkRuntime.advanceDeferredGateWithoutStarting()
             RaspberryPi5StorageRuntime.serviceRecoveryOrFlushOnce()
+        case .storageBootEvidence:
+            RP1GEMNetworkRuntime.advanceDeferredGateWithoutStarting()
+            RaspberryPi5StorageRuntime.serviceBootEvidenceOnce()
         case .networkBootstrap:
             RP1GEMNetworkRuntime.serviceOnce()
         case .steadyState:
