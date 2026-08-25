@@ -219,6 +219,15 @@ struct VirtIOInputEventTranslator {
         }
         if let button = Self.pointerButton(for: code), rawValue != 2 {
             summary.recognized()
+            // A pointer button must observe every relative movement that
+            // preceded it in the same evdev frame, even when a bounded poll
+            // split that frame before SYN_REPORT. Otherwise hit testing and
+            // pointer capture use the cursor's previous position.
+            flushPendingPointerState(
+                timestampTicks: timestampTicks,
+                into: &sink,
+                summary: &summary
+            )
             summary.record(
                 sink.submit(
                     .pointerButton(

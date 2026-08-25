@@ -365,11 +365,12 @@ struct VirtIOInputDeviceTests {
     static func main() {
         initializesModernEventQueue()
         translatesKeyboardAndPointerFrames()
+        preservesPointerMotionBeforeButtonsAcrossBoundedPolls()
         boundsPollingAndRecyclesDescriptors()
         failsClosedOnMalformedCompletion()
         handlesConfigurationChanges()
         rejectsInvalidDevicesAndNegotiation()
-        print("VirtIO input device: 6 groups passed")
+        print("VirtIO input device: 7 groups passed")
     }
 
     private static func initializesModernEventQueue() {
@@ -495,23 +496,77 @@ struct VirtIOInputDeviceTests {
             "keyboard SYN_REPORT framing changed"
         )
         expect(
-            sink.events[4].kind == .pointerButton
-                && sink.events[4].code == 1
-                && sink.events[4].isPressed,
-            "primary pointer button did not translate"
+            sink.events[4].kind == .pointerMotion
+                && sink.events[4].value0 == -19
+                && sink.events[4].value1 == 37,
+            "signed relative motion was not emitted before the pointer button"
         )
         expect(
-            sink.events[5].kind == .pointerMotion
-                && sink.events[5].value0 == -19
-                && sink.events[5].value1 == 37,
-            "signed relative motion was not coalesced"
-        )
-        expect(
-            sink.events[6].kind == .pointerScroll
-                && sink.events[6].value0 == -2
-                && sink.events[6].value1 == 3
+            sink.events[5].kind == .pointerScroll
+                && sink.events[5].value0 == -2
+                && sink.events[5].value1 == 3
+                && sink.events[6].kind == .pointerButton
+                && sink.events[6].code == 1
+                && sink.events[6].isPressed
                 && sink.events[7].kind == .synchronization,
-            "signed scrolling or pointer frame boundary changed"
+            "pointer button overtook scrolling or its frame boundary changed"
+        )
+        withExtendedLifetime(dma) {}
+    }
+
+    private static func preservesPointerMotionBeforeButtonsAcrossBoundedPolls() {
+        let hardware = VirtIOInputTestHardware()
+        let dma = VirtIOInputTestDMA()
+        var device = initializedDevice(hardware: hardware, dma: dma)
+        complete(hardware, 2, 0, 27)
+        complete(hardware, 2, 1, UInt32(bitPattern: -9))
+        complete(hardware, 1, 0x110, 1)
+        complete(hardware, 0, 0, 0)
+
+        var sink = VirtIOInputRecordingSink()
+        guard case .processed(let first) = device.poll(
+                  timestampTicks: 10,
+                  maximumEvents: 2,
+                  into: &sink
+              )
+        else { fail("bounded pointer motion poll was not processed") }
+        expect(
+            first.consumedWireEventCount == 2 && sink.events.isEmpty,
+            "relative axes were emitted before a frame boundary or button"
+        )
+
+        guard case .processed(let second) = device.poll(
+                  timestampTicks: 11,
+                  maximumEvents: 1,
+                  into: &sink
+              )
+        else { fail("bounded pointer button poll was not processed") }
+        expect(
+            second.consumedWireEventCount == 1
+                && second.translation.attemptedEmissionCount == 2
+                && sink.events.count == 2,
+            "pointer button did not flush its preceding coalesced motion"
+        )
+        expect(
+            sink.events[0].kind == .pointerMotion
+                && sink.events[0].value0 == 27
+                && sink.events[0].value1 == -9
+                && sink.events[1].kind == .pointerButton
+                && sink.events[1].isPressed,
+            "pointer button was delivered to the pre-motion cursor position"
+        )
+
+        guard case .processed(let third) = device.poll(
+                  timestampTicks: 12,
+                  maximumEvents: 1,
+                  into: &sink
+              )
+        else { fail("bounded pointer synchronization poll was not processed") }
+        expect(
+            third.translation.synchronizationCount == 1
+                && sink.events.count == 3
+                && sink.events[2].kind == .synchronization,
+            "pointer motion was emitted twice or its frame boundary disappeared"
         )
         withExtendedLifetime(dma) {}
     }
