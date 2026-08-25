@@ -519,6 +519,10 @@ struct FlattenedDeviceTree {
               let rawStringsStart = Self.readBE32(base: base, offset: 12),
               let rawReservationStart = Self.readBE32(base: base, offset: 16),
               let rawVersion = Self.readBE32(base: base, offset: 20),
+              let rawLastCompatibleVersion = Self.readBE32(
+                  base: base,
+                  offset: 24
+              ),
               let rawStringsSize = Self.readBE32(base: base, offset: 32),
               let rawStructureSize = Self.readBE32(base: base, offset: 36)
         else {
@@ -532,14 +536,25 @@ struct FlattenedDeviceTree {
         let structureSize = UInt(rawStructureSize)
         let stringsSize = UInt(rawStringsSize)
 
-        guard rawVersion >= 16,
+        guard rawVersion >= 17,
+              rawLastCompatibleVersion <= 17,
+              rawLastCompatibleVersion <= rawVersion,
               size >= Self.headerSize,
               size <= Self.maximumSize,
+              size <= UInt.max - base,
               structureOffset & 0x3 == 0,
               reservationOffset & 0x7 == 0,
+              reservationOffset >= Self.headerSize,
               Self.range(offset: reservationOffset, length: 16, fits: size),
               Self.range(offset: structureOffset, length: structureSize, fits: size),
-              Self.range(offset: stringsOffset, length: stringsSize, fits: size)
+              Self.range(offset: stringsOffset, length: stringsSize, fits: size),
+              reservationOffset + 16 <= structureOffset,
+              structureOffset + structureSize <= stringsOffset,
+              Self.validFirmwareReservations(
+                  base: base,
+                  start: reservationOffset,
+                  endingBefore: structureOffset
+              )
         else {
             return nil
         }
@@ -3120,7 +3135,8 @@ struct FlattenedDeviceTree {
     }
 
     private static func readBE32(base: UInt, offset: UInt) -> UInt32? {
-        guard base <= UInt.max - offset,
+        guard offset <= UInt.max - 3,
+              base <= UInt.max - offset - 3,
               let pointer = UnsafeRawPointer(bitPattern: base + offset)
         else {
             return nil
@@ -3130,6 +3146,38 @@ struct FlattenedDeviceTree {
         let byte2 = UInt32(pointer.advanced(by: 2).load(as: UInt8.self))
         let byte3 = UInt32(pointer.advanced(by: 3).load(as: UInt8.self))
         return byte0 << 24 | byte1 << 16 | byte2 << 8 | byte3
+    }
+
+    /// Firmware reservations must terminate inside their own header-declared
+    /// block. Otherwise tree tokens can become invented physical reservations
+    /// when the allocator protects firmware-owned memory during early boot.
+    private static func validFirmwareReservations(
+        base: UInt,
+        start: UInt,
+        endingBefore limit: UInt
+    ) -> Bool {
+        var cursor = start
+        var count = 0
+        while count < 4_096,
+              range(offset: cursor, length: 16, fits: limit) {
+            guard let addressHigh = readBE32(base: base, offset: cursor),
+                  let addressLow = readBE32(base: base, offset: cursor + 4),
+                  let lengthHigh = readBE32(base: base, offset: cursor + 8),
+                  let lengthLow = readBE32(base: base, offset: cursor + 12)
+            else { return false }
+            let reservationAddress = UInt64(addressHigh) << 32
+                | UInt64(addressLow)
+            let length = UInt64(lengthHigh) << 32 | UInt64(lengthLow)
+            if length == 0 {
+                return reservationAddress == 0
+            }
+            guard reservationAddress <= UInt64.max - length else {
+                return false
+            }
+            cursor += 16
+            count += 1
+        }
+        return false
     }
 
     private static func range(offset: UInt, length: UInt, fits limit: UInt) -> Bool {

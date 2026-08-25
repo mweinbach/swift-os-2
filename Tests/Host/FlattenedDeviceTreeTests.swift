@@ -14,7 +14,8 @@ struct FlattenedDeviceTreeTests {
         rejectsNonoperationalStatusesAndUnavailableAncestors()
         resolvesInterruptParentsAndControllerCellWidths()
         rejectsBadMagicAndTruncatedStructure()
-        print("FDT host tests: 13 passed")
+        rejectsUnsafeHeaderAndReservationLayouts()
+        print("FDT host tests: 14 passed")
     }
 
     private static func readsExactFirmwareBootSelectionProperties() {
@@ -672,6 +673,52 @@ struct FlattenedDeviceTreeTests {
                 address: UInt64(UInt(bitPattern: storage.baseAddress!))
             )
             expect(tree == nil, "truncated FDT structure was accepted")
+        }
+    }
+
+    private static func rejectsUnsafeHeaderAndReservationLayouts() {
+        var fixtures: [([UInt8], String)] = []
+
+        var obsoleteVersion = makeDeviceTree()
+        overwriteBE32(&obsoleteVersion, at: 20, with: 16)
+        fixtures.append((obsoleteVersion, "version without a structure size"))
+
+        var incompatibleVersion = makeDeviceTree()
+        overwriteBE32(&incompatibleVersion, at: 24, with: 18)
+        fixtures.append((incompatibleVersion, "unsupported compatible version"))
+
+        var reservationInHeader = makeDeviceTree()
+        overwriteBE32(&reservationInHeader, at: 16, with: 32)
+        fixtures.append((reservationInHeader, "reservation inside the header"))
+
+        var structureInReservations = makeDeviceTree()
+        overwriteBE32(&structureInReservations, at: 8, with: 56)
+        fixtures.append((structureInReservations, "structure inside reservations"))
+
+        var stringsInStructure = makeDeviceTree()
+        overwriteBE32(&stringsInStructure, at: 12, with: 72)
+        fixtures.append((stringsInStructure, "strings inside the structure"))
+
+        var unterminatedReservations = makeDeviceTree()
+        overwriteBE32(&unterminatedReservations, at: 56, with: 1)
+        fixtures.append((unterminatedReservations, "unterminated reservations"))
+
+        var zeroLengthReservation = makeDeviceTree()
+        overwriteBE32(&zeroLengthReservation, at: 52, with: 0)
+        fixtures.append((zeroLengthReservation, "zero-length reservation"))
+
+        var wrappingReservation = makeDeviceTree()
+        overwriteBE32(&wrappingReservation, at: 40, with: UInt32.max)
+        overwriteBE32(&wrappingReservation, at: 44, with: UInt32.max)
+        fixtures.append((wrappingReservation, "wrapping reservation"))
+
+        for (bytes, reason) in fixtures {
+            bytes.withUnsafeBytes { storage in
+                let tree = FlattenedDeviceTree(
+                    address: UInt64(UInt(bitPattern: storage.baseAddress!))
+                )
+                expect(tree == nil, "unsafe FDT layout was accepted: \(reason)")
+            }
         }
     }
 }
