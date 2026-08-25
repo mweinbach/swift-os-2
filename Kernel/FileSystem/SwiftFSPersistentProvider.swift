@@ -780,11 +780,25 @@ struct SwiftFSPersistentProvider<Device: BlockDevice>: VFSNodeProvider {
             )
         )
     }
+
+    private static func blocksAreEqual(
+        _ first: UnsafeMutableRawBufferPointer,
+        _ second: UnsafeMutableRawBufferPointer
+    ) -> Bool {
+        guard first.count == second.count else { return false }
+        var index = 0
+        while index < first.count {
+            guard first[index] == second[index] else { return false }
+            index += 1
+        }
+        return true
+    }
 }
 
 private extension SwiftFSPersistentProvider {
     mutating func validateActiveSnapshot() -> Bool {
         var packedDataBlock: UInt64 = 0
+        var highestOccupiedSlot: UInt32 = 0
         var slot: UInt32 = 1
         while slot <= layout.nodeCapacity {
             switch loadNode(slot: slot, into: auxiliaryScratch) {
@@ -793,6 +807,7 @@ private extension SwiftFSPersistentProvider {
             case .empty:
                 if slot == SwiftFSOnDisk.rootSlot { return false }
             case .node(let record):
+                highestOccupiedSlot = slot
                 if slot == SwiftFSOnDisk.rootSlot {
                     guard record.kind == .directory,
                           record.parentSlot == SwiftFSOnDisk.rootSlot
@@ -822,11 +837,11 @@ private extension SwiftFSPersistentProvider {
             slot += 1
         }
 
-        // Validate hierarchy, cycles, and bytewise sibling uniqueness. This is
-        // O(nodeCapacity^2), but nodeCapacity is format-bounded and no heap or
-        // attacker-controlled traversal can make it unbounded.
+        // The complete first pass already proved every slot after the highest
+        // occupied one is empty. Avoid rereading that entire tail for each
+        // occupied node while retaining bounded, allocation-free validation.
         slot = 2
-        while slot <= layout.nodeCapacity {
+        while slot <= highestOccupiedSlot {
             let record: SwiftFSNodeRecord
             switch loadNode(slot: slot, into: ioScratch) {
             case .empty:
@@ -861,7 +876,7 @@ private extension SwiftFSPersistentProvider {
             }
 
             var otherSlot = slot + 1
-            while otherSlot <= layout.nodeCapacity {
+            while otherSlot <= highestOccupiedSlot {
                 switch loadNode(slot: otherSlot, into: auxiliaryScratch) {
                 case .node(let other):
                     if other.parentSlot == record.parentSlot,
@@ -1219,13 +1234,25 @@ private extension SwiftFSPersistentProvider {
                 SwiftFSOnDisk.zero(ioScratch)
             }
             let metadataBlock = layout.metadataBlock(for: slot, bank: targetBank)!
-            let written = Self.writeBlock(
-                metadataBlock,
-                from: ioScratch,
-                to: &device
+            // Both snapshots already own complete metadata banks. Reusing an
+            // exactly matching target block preserves the copy-on-write commit
+            // boundary while avoiding an erase/write cycle for unchanged nodes.
+            let existing = device.readBlock(
+                at: metadataBlock,
+                into: auxiliaryScratch
             )
-            guard written == .success else {
+            guard existing == .success else {
                 return .failure(.provider(.ioFailure))
+            }
+            if !Self.blocksAreEqual(ioScratch, auxiliaryScratch) {
+                let written = Self.writeBlock(
+                    metadataBlock,
+                    from: ioScratch,
+                    to: &device
+                )
+                guard written == .success else {
+                    return .failure(.provider(.ioFailure))
+                }
             }
             slot += 1
         }

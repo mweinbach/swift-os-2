@@ -7,6 +7,7 @@ private final class SwiftFSTestBlockDevice: BlockDevice {
     let geometry: BlockDeviceGeometry
     var bytes: [UInt8]
     var events: [SwiftFSTestDeviceEvent] = []
+    var readCount = 0
     var failReadBlock: UInt64?
     var failWriteBlock: UInt64?
     var failNextSynchronization = false
@@ -23,6 +24,7 @@ private final class SwiftFSTestBlockDevice: BlockDevice {
         at logicalBlock: UInt64,
         into output: UnsafeMutableRawBufferPointer
     ) -> BlockDeviceIOResult {
+        readCount += 1
         if failReadBlock == logicalBlock { return .transportFailure }
         guard logicalBlock < geometry.logicalBlockCount else { return .invalidBlock }
         guard output.count >= geometry.logicalBlockByteCount,
@@ -87,10 +89,12 @@ struct SwiftFSPersistentProviderTests {
         persistsSparseAndOverwrittenFileData()
         renamesAndRemovesWithHierarchySafety()
         rejectsCapacityAndOffsetOverflow()
+        boundsSparseSnapshotValidationReads()
+        reusesIdenticalInactiveMetadataBlocks()
         publishesOnlyAfterSnapshotSynchronization()
         recoversTheOlderCommittedSnapshot()
         rejectsCorruptMediaWithoutAValidSnapshot()
-        print("SwiftFS persistent provider host tests: 9 groups passed")
+        print("SwiftFS persistent provider host tests: 11 groups passed")
     }
 
     private static func validatesLayoutAndFormattingBounds() {
@@ -455,6 +459,116 @@ struct SwiftFSPersistentProviderTests {
                     "overflowing write offset accepted"
                 )
             }
+        }
+    }
+
+    private static func boundsSparseSnapshotValidationReads() {
+        let nodeCapacity: UInt32 = 64
+        let device = formattedDevice(
+            volumeID: 29,
+            nodeCapacity: nodeCapacity,
+            blockCount: 192
+        )
+        withScratch { scratch in
+            var provider = requireMounted(device, volumeID: 29, scratch: scratch)
+            _ = create(
+                &provider,
+                parent: provider.rootNodeIdentifier,
+                name: "sparse",
+                kind: .regularFile,
+                second: 44
+            )
+        }
+
+        device.readCount = 0
+        withScratch { scratch in
+            _ = requireMounted(device, volumeID: 29, scratch: scratch)
+        }
+        expect(
+            device.readCount == Int(nodeCapacity) + 4,
+            "sparse mount reread the provably empty metadata tail"
+        )
+        print(
+            "SwiftFS sparse mount: \(device.readCount) block reads for "
+                + "\(nodeCapacity) node slots"
+        )
+    }
+
+    private static func reusesIdenticalInactiveMetadataBlocks() {
+        let nodeCapacity: UInt32 = 32
+        let device = formattedDevice(
+            volumeID: 30,
+            nodeCapacity: nodeCapacity,
+            blockCount: 128
+        )
+        let layout = SwiftFSLayout(
+            geometry: device.geometry,
+            nodeCapacity: nodeCapacity
+        )!
+        withScratch { scratch in
+            var provider = requireMounted(device, volumeID: 30, scratch: scratch)
+            device.events.removeAll(keepingCapacity: true)
+            let readsBeforeMutation = device.readCount
+            _ = create(
+                &provider,
+                parent: provider.rootNodeIdentifier,
+                name: "stable",
+                kind: .regularFile,
+                second: 45
+            )
+
+            var metadataWrites = 0
+            var publicationWrites = 0
+            for event in device.events {
+                guard case .write(let block) = event else { continue }
+                if block == 1 {
+                    publicationWrites += 1
+                } else if block >= layout.metadataBank1StartBlock,
+                          block < layout.metadataBank1StartBlock
+                            + UInt64(nodeCapacity) {
+                    metadataWrites += 1
+                } else {
+                    fail("empty-file creation wrote an unrelated block")
+                }
+            }
+            expect(
+                metadataWrites == 2,
+                "unchanged inactive metadata blocks were rewritten"
+            )
+            expect(publicationWrites == 1, "metadata commit publication changed")
+            expect(
+                device.readCount - readsBeforeMutation == 98,
+                "metadata reuse changed the bounded comparison-read budget"
+            )
+            print(
+                "SwiftFS sparse mutation: \(metadataWrites) metadata writes "
+                    + "instead of \(nodeCapacity), with \(nodeCapacity) "
+                    + "comparison reads"
+            )
+
+            device.events.removeAll(keepingCapacity: true)
+            device.failReadBlock = layout.metadataBank0StartBlock
+            withName("blocked") { name in
+                guard case .failure(.provider(.ioFailure)) = provider.create(
+                    parent: provider.rootNodeIdentifier,
+                    name: name,
+                    kind: .regularFile,
+                    timestamp: timestamp(46)
+                ) else { fail("failed target metadata comparison was ignored") }
+            }
+            expect(
+                device.events.isEmpty,
+                "failed metadata comparison wrote or published a snapshot"
+            )
+            expect(provider.isAvailable, "safe failed comparison poisoned mount")
+            device.failReadBlock = nil
+            _ = create(
+                &provider,
+                parent: provider.rootNodeIdentifier,
+                name: "recovered",
+                kind: .regularFile,
+                second: 47
+            )
         }
     }
 
