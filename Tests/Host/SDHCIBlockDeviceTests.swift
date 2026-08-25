@@ -46,6 +46,7 @@ private final class TestSDHCIHardware {
     var writtenBlock = [UInt8]()
     var dataWordIndex = 0
     var csdWords = [UInt32](repeating: 0, count: 4)
+    var spinObserver: ((TestSDHCIHardware) -> Void)?
     let eventLog: TestSDHCIEventLog?
 
     init(eventLog: TestSDHCIEventLog? = nil) {
@@ -257,6 +258,7 @@ private struct TestSDHCIRegisters: SDHCIRegisterAccess {
     mutating func spinWaitHint() {
         hardware.spinCount += 1
         hardware.counter &+= hardware.ticksPerSpin
+        hardware.spinObserver?(hardware)
         if let remaining = hardware.completeCommandAfterSpinCount {
             if remaining <= 1 {
                 hardware.completeCommandAfterSpinCount = nil
@@ -282,6 +284,9 @@ struct SDHCIBlockDeviceTests {
         preservesBoundsFailuresWithoutFaultingDevice()
         boundsResetClockAndCardNegotiationStalls()
         acceptsInterruptCompletionOnTheFinalPermittedSpin()
+        acceptsControllerReadinessOnTheFinalPermittedSpin()
+        acceptsCardReadinessOnTheFinalPermittedSpin()
+        preservesStoppedCounterAndElapsedDeadlineBounds()
         rejectsOCRAndCSDAddressingContradictions()
         restrictsOCRNegotiationToTheFixedThreeVoltRail()
         quarantinesWriteProtectionWhenLineRecoveryFails()
@@ -290,7 +295,7 @@ struct SDHCIBlockDeviceTests {
         honorsTransferCompletePriorityAtTimeoutBoundary()
         rejectsHostAndApplicationCommandAmbiguity()
         quiescesFirmwareHostBeforeBoardPowerCycle()
-        print("SDHCI block device: 19 groups passed")
+        print("SDHCI block device: 22 groups passed")
     }
 
     private static func selectsBoundedVersion3ClockDivisors() {
@@ -747,6 +752,250 @@ struct SDHCIBlockDeviceTests {
             "SD interrupt-boundary completion exceeded its exact spin budget"
         )
         expect(output == hardware.readBlock, "SD interrupt-boundary payload changed")
+    }
+
+    private static func acceptsControllerReadinessOnTheFinalPermittedSpin() {
+        let resetHardware = TestSDHCIHardware()
+        resetHardware.resetStuck = true
+        var resetSpinsRemaining = 3
+        resetHardware.spinObserver = { current in
+            guard current.resetStuck else { return }
+            resetSpinsRemaining -= 1
+            guard resetSpinsRemaining == 0 else { return }
+            current.resetStuck = false
+            current.write8(0, 0x2f)
+        }
+        var resetDevice = makeDevice(
+            hardware: resetHardware,
+            board: TestSDCardBoard(),
+            maximumPollCount: 3
+        )
+        expect(
+            resetDevice.initialize() == .ready,
+            "host reset completing on its final permitted spin was rejected"
+        )
+        expect(
+            resetSpinsRemaining == 0,
+            "host reset completion extended its exact spin budget"
+        )
+        expect(resetHardware.spinCount == 4, "host reset took extra bounded spins")
+
+        let clockHardware = TestSDHCIHardware()
+        clockHardware.clockStuck = true
+        var clockSpinsRemaining = 3
+        clockHardware.spinObserver = { current in
+            guard current.clockStuck,
+                  current.read16(0x2c) & 1 != 0
+            else { return }
+            clockSpinsRemaining -= 1
+            guard clockSpinsRemaining == 0 else { return }
+            current.clockStuck = false
+            current.write16(current.read16(0x2c) | (1 << 1), 0x2c)
+        }
+        var clockDevice = makeDevice(
+            hardware: clockHardware,
+            board: TestSDCardBoard(),
+            maximumPollCount: 3
+        )
+        expect(
+            clockDevice.initialize() == .ready,
+            "host clock stabilizing on its final permitted spin was rejected"
+        )
+        expect(
+            clockSpinsRemaining == 0,
+            "host clock stabilization extended its exact spin budget"
+        )
+        expect(clockHardware.spinCount == 4, "host clock took extra bounded spins")
+
+        let inhibitHardware = TestSDHCIHardware()
+        var inhibitDevice = makeDevice(
+            hardware: inhibitHardware,
+            board: TestSDCardBoard(),
+            maximumPollCount: 3
+        )
+        expect(inhibitDevice.initialize() == .ready, "inhibit boundary fixture setup")
+        inhibitHardware.write32(1, 0x24)
+        var inhibitSpinsRemaining = 3
+        inhibitHardware.spinObserver = { current in
+            guard current.read32(0x24) & 1 != 0 else { return }
+            inhibitSpinsRemaining -= 1
+            guard inhibitSpinsRemaining == 0 else { return }
+            current.write32(0, 0x24)
+        }
+        let initialInhibitSpins = inhibitHardware.spinCount
+        var output = [UInt8](repeating: 0, count: 512)
+        expect(
+            output.withUnsafeMutableBytes {
+                inhibitDevice.readBlock(at: 1, into: $0)
+            } == .success,
+            "command inhibit clearing on its final permitted spin was rejected"
+        )
+        expect(
+            inhibitHardware.spinCount == initialInhibitSpins + 3,
+            "command inhibit completion exceeded its exact spin budget"
+        )
+    }
+
+    private static func acceptsCardReadinessOnTheFinalPermittedSpin() {
+        let negotiationHardware = TestSDHCIHardware()
+        negotiationHardware.operatingConditionsReady = false
+        var negotiationSpinsRemaining = 3
+        negotiationHardware.spinObserver = { current in
+            guard current.commands.last?.index == 41,
+                  !current.operatingConditionsReady
+            else { return }
+            negotiationSpinsRemaining -= 1
+            guard negotiationSpinsRemaining == 0 else { return }
+            current.operatingConditionsReady = true
+        }
+        var negotiationDevice = makeDevice(
+            hardware: negotiationHardware,
+            board: TestSDCardBoard(),
+            maximumPollCount: 3
+        )
+        expect(
+            negotiationDevice.initialize() == .ready,
+            "ACMD41 readiness on its final permitted spin was rejected"
+        )
+        expect(
+            negotiationHardware.commands.filter { $0.index == 41 }.count == 4,
+            "ACMD41 did not observe readiness after the final bounded spin"
+        )
+        expect(
+            negotiationSpinsRemaining == 0,
+            "ACMD41 readiness extended its exact spin budget"
+        )
+        expect(
+            negotiationHardware.spinCount == 4,
+            "ACMD41 readiness took extra bounded spins"
+        )
+
+        let synchronizationHardware = TestSDHCIHardware()
+        var synchronizationDevice = makeDevice(
+            hardware: synchronizationHardware,
+            board: TestSDCardBoard(),
+            maximumPollCount: 3
+        )
+        expect(
+            synchronizationDevice.initialize() == .ready,
+            "card durability boundary fixture setup"
+        )
+        let input = [UInt8](repeating: 0x5a, count: 512)
+        expect(
+            input.withUnsafeBytes {
+                synchronizationDevice.writeBlock(at: 1, from: $0)
+            } == .success,
+            "card durability boundary did not create a pending write"
+        )
+        synchronizationHardware.queuedCardStatusResponses = [
+            7 << 9,
+            7 << 9,
+            7 << 9,
+        ]
+        let initialStatusCount = cardStatusCommandCount(synchronizationHardware)
+        let initialSpins = synchronizationHardware.spinCount
+        expect(
+            synchronizationDevice.synchronize() == .success,
+            "CMD13 readiness on its final permitted spin was rejected"
+        )
+        expect(
+            cardStatusCommandCount(synchronizationHardware)
+                == initialStatusCount + 4,
+            "CMD13 did not observe transfer readiness after the final spin"
+        )
+        expect(
+            synchronizationHardware.spinCount == initialSpins + 3,
+            "CMD13 card synchronization exceeded its exact spin budget"
+        )
+    }
+
+    private static func preservesStoppedCounterAndElapsedDeadlineBounds() {
+        let stoppedHardware = TestSDHCIHardware()
+        var stoppedDevice = makeDevice(
+            hardware: stoppedHardware,
+            board: TestSDCardBoard(),
+            maximumPollCount: 3
+        )
+        expect(stoppedDevice.initialize() == .ready, "stopped-counter fixture setup")
+        let input = [UInt8](repeating: 0x6d, count: 512)
+        expect(
+            input.withUnsafeBytes { stoppedDevice.writeBlock(at: 1, from: $0) }
+                == .success,
+            "stopped-counter fixture did not create a pending card write"
+        )
+        stoppedHardware.ticksPerSpin = 0
+        stoppedHardware.queuedCardStatusResponses = [
+            7 << 9,
+            7 << 9,
+            7 << 9,
+            7 << 9,
+        ]
+        let stoppedSpins = stoppedHardware.spinCount
+        expect(
+            stoppedDevice.synchronize() == .transportFailure,
+            "stopped counter let an unresolved SD durability barrier succeed"
+        )
+        expect(
+            stoppedHardware.spinCount == stoppedSpins + 3,
+            "stopped-counter SD synchronization exceeded its exact spin budget"
+        )
+        let commandCount = stoppedHardware.commands.count
+        var output = [UInt8](repeating: 0, count: 512)
+        expect(
+            output.withUnsafeMutableBytes {
+                stoppedDevice.readBlock(at: 1, into: $0)
+            } == .transportFailure,
+            "failed SD durability barrier left the transport available"
+        )
+        expect(
+            stoppedHardware.commands.count == commandCount,
+            "faulted SD durability barrier issued another card command"
+        )
+
+        let lateResetHardware = TestSDHCIHardware()
+        lateResetHardware.resetStuck = true
+        lateResetHardware.ticksPerSpin = 11
+        lateResetHardware.spinObserver = { current in
+            current.resetStuck = false
+            current.write8(0, 0x2f)
+        }
+        var lateResetDevice = makeDevice(
+            hardware: lateResetHardware,
+            board: TestSDCardBoard(),
+            maximumPollCount: 3
+        )
+        expect(
+            lateResetDevice.initialize() == .hostResetTimedOut,
+            "host reset completed after its elapsed deadline was accepted"
+        )
+        expect(
+            lateResetHardware.spinCount == 1,
+            "expired host-reset deadline consumed another bounded spin"
+        )
+
+        let lateCardHardware = TestSDHCIHardware()
+        var lateCardDevice = makeDevice(
+            hardware: lateCardHardware,
+            board: TestSDCardBoard(),
+            maximumPollCount: 3
+        )
+        expect(lateCardDevice.initialize() == .ready, "late card deadline fixture")
+        expect(
+            input.withUnsafeBytes { lateCardDevice.writeBlock(at: 1, from: $0) }
+                == .success,
+            "late card deadline did not create a pending write"
+        )
+        lateCardHardware.ticksPerSpin = 21
+        lateCardHardware.queuedCardStatusResponses = [7 << 9]
+        let initialLateSpins = lateCardHardware.spinCount
+        expect(
+            lateCardDevice.synchronize() == .transportFailure,
+            "CMD13 readiness after its elapsed deadline was accepted"
+        )
+        expect(
+            lateCardHardware.spinCount == initialLateSpins + 1,
+            "expired CMD13 deadline consumed another bounded spin"
+        )
     }
 
     private static func rejectsOCRAndCSDAddressingContradictions() {

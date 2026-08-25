@@ -420,8 +420,7 @@ struct SDHCIBlockDevice<Registers: SDHCIRegisterAccess, Board: SDCardBoardContro
         let negotiationStart = registers.counterValue()
         var negotiationPolls: UInt64 = 0
         var operatingConditions: UInt32?
-        while negotiationPolls < configuration.maximumPollCount,
-              registers.counterValue() &- negotiationStart
+        while registers.counterValue() &- negotiationStart
                   <= configuration.initializationTimeoutTicks {
             guard let applicationPrefix = command(
                       index: 55,
@@ -442,6 +441,9 @@ struct SDHCIBlockDevice<Registers: SDHCIRegisterAccess, Board: SDCardBoardContro
                     return .unsupportedCard
                 }
                 operatingConditions = conditions.word0
+                break
+            }
+            guard negotiationPolls < configuration.maximumPollCount else {
                 break
             }
             negotiationPolls += 1
@@ -626,8 +628,7 @@ struct SDHCIBlockDevice<Registers: SDHCIRegisterAccess, Board: SDCardBoardContro
         guard hasPendingWrites else { return .success }
         let startedAt = registers.counterValue()
         var polls: UInt64 = 0
-        while polls < configuration.maximumPollCount,
-              registers.counterValue() &- startedAt
+        while registers.counterValue() &- startedAt
                   <= configuration.initializationTimeoutTicks {
             guard let status = command(
                       index: 13,
@@ -638,6 +639,9 @@ struct SDHCIBlockDevice<Registers: SDHCIRegisterAccess, Board: SDCardBoardContro
             if cardIsReadyForTransfer(status.word0) {
                 hasPendingWrites = false
                 return .success
+            }
+            guard polls < configuration.maximumPollCount else {
+                return faultTransfer()
             }
             polls += 1
             registers.spinWaitHint()
@@ -808,11 +812,11 @@ struct SDHCIBlockDevice<Registers: SDHCIRegisterAccess, Board: SDCardBoardContro
         registers.synchronizePostedWrites()
         let startedAt = registers.counterValue()
         var polls: UInt64 = 0
-        while polls < configuration.maximumPollCount,
-              registers.counterValue() &- startedAt
+        while registers.counterValue() &- startedAt
                   <= configuration.commandTimeoutTicks {
             if registers.read8(at: SDHCIRegisterLayout.softwareReset)
                 & mask == 0 { return true }
+            guard polls < configuration.maximumPollCount else { return false }
             polls += 1
             registers.spinWaitHint()
         }
@@ -822,11 +826,11 @@ struct SDHCIBlockDevice<Registers: SDHCIRegisterAccess, Board: SDCardBoardContro
     private mutating func waitForClockStable() -> Bool {
         let startedAt = registers.counterValue()
         var polls: UInt64 = 0
-        while polls < configuration.maximumPollCount,
-              registers.counterValue() &- startedAt
+        while registers.counterValue() &- startedAt
                   <= configuration.commandTimeoutTicks {
             if registers.read16(at: SDHCIRegisterLayout.clockControl)
                 & SDHCIBit.internalClockStable != 0 { return true }
+            guard polls < configuration.maximumPollCount else { return false }
             polls += 1
             registers.spinWaitHint()
         }
@@ -836,11 +840,11 @@ struct SDHCIBlockDevice<Registers: SDHCIRegisterAccess, Board: SDCardBoardContro
     private mutating func waitForPresentStateClear(_ mask: UInt32) -> Bool {
         let startedAt = registers.counterValue()
         var polls: UInt64 = 0
-        while polls < configuration.maximumPollCount,
-              registers.counterValue() &- startedAt
+        while registers.counterValue() &- startedAt
                   <= configuration.commandTimeoutTicks {
             if registers.read32(at: SDHCIRegisterLayout.presentState)
                 & mask == 0 { return true }
+            guard polls < configuration.maximumPollCount else { return false }
             polls += 1
             registers.spinWaitHint()
         }
