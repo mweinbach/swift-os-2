@@ -249,15 +249,16 @@ struct DWC2USBDebugGadgetTests {
                 )
                 expect(gadget.service() == .busReset, "bus reset not handled")
                 expect(
-                    gadget.service() == .none,
-                    "stale coalesced reset state survived into the next pass"
+                    bank.pendingReceiveStatusCount == 0,
+                    "stale setup survived bus-reset FIFO cleanup"
                 )
-
-                bank.words[Int(DWC2RegisterLayout.deviceStatus / 4)] = 0
-                bank.injectGlobal(DWC2CoreBits.enumerationDoneInterrupt)
                 expect(
                     gadget.service() == .enumerated(.high),
-                    "high-speed enumeration not handled"
+                    "coalesced high-speed enumeration was discarded"
+                )
+                expect(
+                    gadget.service() == .none,
+                    "coalesced enumeration escaped acknowledgment"
                 )
 
                 boundReceiveFIFOServiceWork(bank: bank, gadget: &gadget)
@@ -403,7 +404,15 @@ struct DWC2USBDebugGadgetTests {
                     "configured coalesced reset was not terminal"
                 )
                 expect(
-                    gadget.state == .attached && gadget.service() == .none,
+                    gadget.state == .attached,
+                    "configured reset did not restore the attached state"
+                )
+                expect(
+                    gadget.service() == .enumerated(.high),
+                    "configured reset discarded coalesced enumeration"
+                )
+                expect(
+                    gadget.service() == .none,
                     "stale display completion escaped configured reset cleanup"
                 )
 
@@ -422,7 +431,7 @@ struct DWC2USBDebugGadgetTests {
                 }
                 expect(
                     fault.reason == .endpointZero
-                        && fault.gadgetState == .attached
+                        && fault.gadgetState == .enumerated
                         && fault.controllerState == .connected
                         && fault.globalInterrupts
                             & DWC2CoreBits.receiveFIFOLevelInterrupt != 0

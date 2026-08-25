@@ -476,13 +476,13 @@ struct DWC2USBDebugGadget<Registers: DWC2RegisterAccess> {
             controller.acknowledgeGlobalInterrupts(
                 snapshot.global & (
                     DWC2CoreBits.usbResetInterrupt
-                        | DWC2CoreBits.enumerationDoneInterrupt
                         | DWC2CoreBits.usbSuspendInterrupt
                         | DWC2CoreBits.wakeupInterrupt
                 )
             )
-            // Every other bit in this snapshot predates the reset cleanup.
-            // Re-sample hardware on the next service pass.
+            // Reset and its completed speed negotiation can coalesce before a
+            // polled service pass. Preserve ENUMDONE for the next snapshot;
+            // real hardware need not repeat that edge after reset cleanup.
             return .busReset
         }
 
