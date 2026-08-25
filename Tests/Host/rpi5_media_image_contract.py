@@ -287,6 +287,51 @@ def package_fixture(root: Path, *, mutate_kernel: bool = False) -> Path:
     return package
 
 
+def replace_hashed_package_file(
+    package: Path,
+    relative: str,
+    contents: bytes,
+) -> None:
+    path = package / relative
+    path.write_bytes(contents)
+    manifest = package / "SHA256SUMS"
+    rewritten: list[str] = []
+    replaced = False
+    for line in manifest.read_text(encoding="utf-8").splitlines():
+        recorded_digest, recorded_path = line.split("  ", 1)
+        if recorded_path == relative:
+            recorded_digest = hashlib.sha256(contents).hexdigest()
+            replaced = True
+        rewritten.append(f"{recorded_digest}  {recorded_path}")
+    require(replaced, f"package manifest does not contain {relative}")
+    manifest.write_text("\n".join(rewritten) + "\n", encoding="utf-8")
+
+
+def require_build_rejected(
+    package: Path,
+    image: Path,
+    expected_error: str,
+) -> None:
+    result = run(
+        sys.executable,
+        str(MEDIA_TOOL),
+        "build",
+        str(package),
+        str(image),
+        "--total-size-mib",
+        "160",
+        "--slot-size-mib",
+        "64",
+        "--kernel-log-block-count",
+        "64",
+    )
+    require(result.returncode != 0,
+            f"unsafe boot package passed media creation: {expected_error}")
+    require(expected_error in result.stdout,
+            f"unsafe-package failure was not specific: {result.stdout}")
+    require(not image.exists(), "rejected boot package left an output image")
+
+
 def build(package: Path, image: Path) -> None:
     result = run(
         sys.executable,
@@ -641,6 +686,83 @@ def main() -> int:
             root / "alternate-source",
             mutate_kernel=True,
         )
+
+        # A checksum only proves package integrity, not that it is safe for
+        # the Pi's independent SPI EEPROM rollback domain. Both the payload
+        # and immutable factory rescue must keep EEPROM updates disabled.
+        for relative in ("config.txt", "RESCUE-CONFIG.txt"):
+            unsafe_package = root / f"eeprom-enabled-{relative}"
+            shutil.copytree(package, unsafe_package)
+            original = (unsafe_package / relative).read_bytes()
+            require(original.count(b"bootloader_update=0") == 1,
+                    f"EEPROM policy fixture changed: {relative}")
+            replace_hashed_package_file(
+                unsafe_package,
+                relative,
+                original.replace(b"bootloader_update=0", b"bootloader_update=1"),
+            )
+            require_build_rejected(
+                unsafe_package,
+                root / f"eeprom-enabled-{relative}.img",
+                f"unsafe EEPROM update policy in {relative}",
+            )
+
+        conflicting_package = root / "eeprom-policy-override"
+        shutil.copytree(package, conflicting_package)
+        original_config = (conflicting_package / "config.txt").read_bytes()
+        replace_hashed_package_file(
+            conflicting_package,
+            "config.txt",
+            original_config
+                + b"\n[all]\n  bootloader_update = 1  # later override\n",
+        )
+        require_build_rejected(
+            conflicting_package,
+            root / "eeprom-policy-override.img",
+            "unsafe EEPROM update policy in config.txt",
+        )
+
+        trial_package = root / "eeprom-trial-override"
+        shutil.copytree(package, trial_package)
+        replace_hashed_package_file(
+            trial_package,
+            "config.txt",
+            original_config + b"\n[tryboot]\nbootloader_update=1\n",
+        )
+        require_build_rejected(
+            trial_package,
+            root / "eeprom-trial-override.img",
+            "unsafe EEPROM update policy in config.txt",
+        )
+
+        duplicate_manifest_package = root / "duplicate-manifest"
+        shutil.copytree(package, duplicate_manifest_package)
+        manifest_path = duplicate_manifest_package / "SHA256SUMS"
+        manifest_contents = manifest_path.read_text(encoding="utf-8")
+        manifest_path.write_text(
+            manifest_contents + manifest_contents.splitlines()[0] + "\n",
+            encoding="utf-8",
+        )
+        require_build_rejected(
+            duplicate_manifest_package,
+            root / "duplicate-manifest.img",
+            "duplicate case-folded FAT32 SHA256SUMS path",
+        )
+
+        # Conditional settings for other Pi models and [none] do not override
+        # Pi 5's effective configuration and must not cause false rejection.
+        inactive_package = root / "inactive-eeprom-policy"
+        shutil.copytree(package, inactive_package)
+        replace_hashed_package_file(
+            inactive_package,
+            "config.txt",
+            original_config
+                + b"\n[pi4]\nbootloader_update=1\n"
+                + b"[none]\nbootloader_update=1\n",
+        )
+        inactive_policy_image = root / "inactive-eeprom-policy.img"
+        build(inactive_package, inactive_policy_image)
+
         first = root / "first.img"
         second = root / "second.img"
         alternate = root / "alternate.img"
@@ -804,6 +926,51 @@ def main() -> int:
         rescue_error = inspect(second, should_succeed=False)
         require("selector rescue kernel8.img digest is invalid" in rescue_error,
                 "mutated selector rescue kernel was not rejected")
+
+        # Integrity alone cannot make an EEPROM-enabled selector safe: its
+        # immutable rescue policy must still be checked even if an adversarial
+        # manifest and CRC are internally self-consistent.
+        eeprom_enabled_selector = root / "eeprom-enabled-selector.img"
+        shutil.copyfile(first, eeprom_enabled_selector)
+        rescue_config = (package / "RESCUE-CONFIG.txt").read_bytes()
+        unsafe_rescue_config = rescue_config.replace(
+            b"bootloader_update=0",
+            b"bootloader_update=1",
+        )
+        require(unsafe_rescue_config != rescue_config,
+                "selector EEPROM policy fixture did not change")
+        with eeprom_enabled_selector.open("r+b") as target:
+            config_block = (
+                selector[0] + 15 + selector_clusters["config.txt"] - 2
+            )
+            target.seek(config_block * 512)
+            target.write(unsafe_rescue_config)
+            manifest_offset = selector[0] * 512 + 64
+            target.seek(manifest_offset)
+            rescue_manifest = bytearray(target.read(192))
+            require(len(rescue_manifest) == 192,
+                    "selector rescue manifest fixture is truncated")
+            rescue_manifest[32:64] = hashlib.sha256(
+                unsafe_rescue_config
+            ).digest()
+            struct.pack_into(
+                "<I",
+                rescue_manifest,
+                188,
+                zlib.crc32(rescue_manifest[:188]) & 0xFFFF_FFFF,
+            )
+            target.seek(manifest_offset)
+            target.write(rescue_manifest)
+        selector_policy_error = inspect(
+            eeprom_enabled_selector,
+            should_succeed=False,
+        )
+        require(
+            "unsafe EEPROM update policy in selector config.txt"
+                in selector_policy_error,
+            "self-consistent EEPROM-enabled selector rescue was accepted",
+        )
+
         boot_files = report["boot_files"]
         expected_files = sorted(
             str(path.relative_to(package))
@@ -1122,27 +1289,20 @@ def main() -> int:
         # Kernel-slot packages and EEPROM updates use independent rollback
         # domains. Never let an ordinary package smuggle a Pi recovery image
         # into either boot slot.
-        forbidden = package / "recovery.bin"
-        forbidden.write_bytes(b"not-an-eeprom-image")
-        forbidden_output = root / "forbidden-eeprom.img"
-        forbidden_result = run(
-            sys.executable,
-            str(MEDIA_TOOL),
-            "build",
-            str(package),
-            str(forbidden_output),
-            "--total-size-mib",
-            "160",
-            "--slot-size-mib",
-            "64",
-        )
-        require(forbidden_result.returncode != 0,
-                "builder accepted an EEPROM updater in a slot package")
-        require("forbidden EEPROM updater: recovery.bin" in forbidden_result.stdout,
-                "EEPROM rejection did not name the forbidden file")
-        require(not forbidden_output.exists(),
-                "failed forbidden-package build left an output image")
-        forbidden.unlink()
+        for name in (
+            "recovery.bin",
+            "pieeprom-2025-04-30.bin",
+            "PiEEPROM-2025-04-30.SIG",
+            "pieeprom-2025-04-30.upd",
+        ):
+            forbidden = package / name
+            forbidden.write_bytes(b"not-an-eeprom-image")
+            require_build_rejected(
+                package,
+                root / f"forbidden-{name}.img",
+                f"forbidden EEPROM updater: {name}",
+            )
+            forbidden.unlink()
 
         # A self-looping root chain is bounded and rejected. Corrupt both FAT
         # replicas so the fixture reaches chain traversal after replica checks.

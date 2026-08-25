@@ -7,7 +7,10 @@
 > high-speed enumeration-done are proven, but USB descriptor/configuration,
 > Ethernet link, HDMI,
 > native V3D VII/HVS rendering, input, and Pi EL0 scheduling remain unverified.
-> See the [latest 2026-07-20 returned-card evidence](hardware-evidence/2026-07-20-pi5-8gb-64dae29.md).
+> The [latest successful returned-card evidence](hardware-evidence/2026-07-20-pi5-8gb-64dae29.md)
+> used legacy v1 media on 2026-07-20. A [newer 2026-07-21 format-v2 boot
+> attempt](hardware-evidence/2026-07-21-pi5-8gb-95959db-v2-empty.md) left no
+> durable boot epoch, so physical v2 boot, rollback, and rescue remain unproven.
 > No general hardware-support claim is permitted until the validation gate
 > below passes.
 

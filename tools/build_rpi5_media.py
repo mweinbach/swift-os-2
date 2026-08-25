@@ -96,6 +96,25 @@ FORBIDDEN_EEPROM_UPDATE_NAMES = {
     "pieeprom.sig",
     "pieeprom.upd",
 }
+NON_RPI5_CONFIG_SECTIONS = {
+    "none",
+    "pi0",
+    "pi0w",
+    "pi02",
+    "pi02w",
+    "pi1",
+    "pi2",
+    "pi3",
+    "pi3+",
+    "pi4",
+    "pi400",
+    "cm",
+    "cm3",
+    "cm3+",
+    "cm4",
+    "cm4s",
+    "cm5",
+}
 
 KERNEL_LOG_LEVEL_NAMES = {
     0: "trace",
@@ -1523,19 +1542,104 @@ class FAT32Volume:
         write_node(self.root)
 
 
+def is_forbidden_eeprom_update_name(name: str) -> bool:
+    """Reject exact and versioned Pi SPI EEPROM update artifacts."""
+
+    folded = name.casefold()
+    return (
+        folded in FORBIDDEN_EEPROM_UPDATE_NAMES
+        or (
+            folded.startswith("pieeprom")
+            and folded.endswith((".bin", ".sig", ".upd"))
+        )
+    )
+
+
+def validate_eeprom_update_policy(contents: bytes, relative: str) -> None:
+    """Keep EEPROM updates disabled on Pi 5 normal and one-shot trial boots."""
+
+    failure = f"unsafe EEPROM update policy in {relative}"
+    try:
+        lines = contents.decode("utf-8").splitlines()
+    except UnicodeDecodeError as error:
+        raise MediaError(f"{failure}: configuration is not UTF-8") from error
+
+    normal: str | None = None
+    trial: str | None = None
+    section = "all"
+
+    def active_boot_modes() -> tuple[bool, bool] | None:
+        if section in ("all", "pi5"):
+            return True, True
+        if section == "tryboot":
+            return False, True
+        if section in NON_RPI5_CONFIG_SECTIONS:
+            return False, False
+        return None
+
+    for raw_line in lines:
+        line = raw_line.partition("#")[0].strip()
+        if not line:
+            continue
+        if line.startswith("["):
+            if not line.endswith("]") or len(line) <= 2:
+                raise MediaError(f"{failure}: malformed conditional section")
+            section = line[1:-1].strip().casefold()
+            continue
+
+        keyword = line.split(maxsplit=1)[0].casefold()
+        if keyword == "include":
+            modes = active_boot_modes()
+            if modes is None or any(modes):
+                raise MediaError(
+                    f"{failure}: configuration includes are unsupported"
+                )
+            continue
+
+        key, separator, value = line.partition("=")
+        if not separator or key.strip().casefold() != "bootloader_update":
+            continue
+        modes = active_boot_modes()
+        if modes is None:
+            raise MediaError(
+                f"{failure}: ambiguous conditional section [{section}]"
+            )
+        if modes[0]:
+            normal = value.strip()
+        if modes[1]:
+            trial = value.strip()
+
+    if normal != "0" or trial != "0":
+        raise MediaError(failure)
+
+
+def validate_boot_package_eeprom_policy(files: dict[str, bytes]) -> None:
+    for relative in ("config.txt", "RESCUE-CONFIG.txt"):
+        contents = files.get(relative)
+        if contents is None:
+            raise MediaError(
+                f"unsafe EEPROM update policy in {relative}: configuration is missing"
+            )
+        validate_eeprom_update_policy(contents, relative)
+
+
 def package_files(package: Path) -> dict[str, bytes]:
     if not package.is_dir():
         raise MediaError(f"boot package directory not found: {package}")
     checksum_path = package / "SHA256SUMS"
+    if checksum_path.is_symlink():
+        raise MediaError("boot package SHA256SUMS must not be a symlink")
     if not checksum_path.is_file():
         raise MediaError("boot package has no SHA256SUMS")
-    expected: dict[str, str] = {}
-    for line in checksum_path.read_text(encoding="utf-8").splitlines():
-        try:
-            digest, relative = line.split("  ", 1)
-        except ValueError as error:
-            raise MediaError("malformed boot-package SHA256SUMS") from error
-        expected[relative] = digest
+    if checksum_path.stat().st_size > MAXIMUM_BOOT_MANIFEST_BYTES:
+        raise MediaError("boot package SHA256SUMS exceeds its byte limit")
+    manifest = checksum_path.read_bytes()
+    if len(manifest) > MAXIMUM_BOOT_MANIFEST_BYTES:
+        raise MediaError("boot package SHA256SUMS exceeds its byte limit")
+    try:
+        expected = parse_sha256sums(manifest)
+    except MediaError as error:
+        raise MediaError(f"invalid boot-package SHA256SUMS: {error}") from error
     files: dict[str, bytes] = {}
     total_file_bytes = 0
     folded_paths: set[str] = set()
@@ -1545,7 +1649,7 @@ def package_files(package: Path) -> dict[str, bytes]:
         if not path.is_file():
             continue
         relative = path.relative_to(package).as_posix()
-        if path.name.casefold() in FORBIDDEN_EEPROM_UPDATE_NAMES:
+        if is_forbidden_eeprom_update_name(path.name):
             raise MediaError(
                 f"boot package contains forbidden EEPROM updater: {relative}"
             )
@@ -1567,6 +1671,7 @@ def package_files(package: Path) -> dict[str, bytes]:
         raise MediaError("boot package has too many files")
     if set(expected) != actual_hashed:
         raise MediaError("boot package checksum membership changed")
+    validate_boot_package_eeprom_policy(files)
     return files
 
 
@@ -3107,6 +3212,11 @@ def validated_boot_files(
     for name, digest in expected.items():
         if sha256(fat_files[name]) != digest:
             raise MediaError(f"FAT32 package checksum mismatch: {name}")
+    if (
+        canonical_hidden_sectors
+        or canonical_profile is AB_FAT32_METADATA_REVISION_3
+    ):
+        validate_boot_package_eeprom_policy(fat_files)
     return {
         name: {"byte_count": len(value), "sha256": sha256(value)}
         for name, value in sorted(fat_files.items())
@@ -3425,6 +3535,11 @@ def inspect_image(path: Path) -> dict[str, object]:
                 media["selector"],
                 allow_invalid_autoboot=True,
             )
+            if profile.revision == 3:
+                validate_eeprom_update_policy(
+                    selector_files["config.txt"],
+                    "selector config.txt",
+                )
             slot_reports = {
                 "A": inspect_ab_boot_slot(
                     image,
