@@ -890,12 +890,16 @@ struct SDHCIBlockDevice<Registers: SDHCIRegisterAccess, Board: SDCardBoardContro
         else { return false }
         let startedAt = registers.counterValue()
         var polls: UInt64 = 0
-        while registers.counterValue() &- startedAt < requiredTicks {
+        while true {
+            let elapsed = registers.counterValue() &- startedAt
+            guard elapsed <= configuration.commandTimeoutTicks else {
+                return false
+            }
+            if elapsed >= requiredTicks { return true }
             guard polls < configuration.maximumPollCount else { return false }
             polls += 1
             registers.spinWaitHint()
         }
-        return true
     }
 
     private func commandArgument(for logicalBlock: UInt64) -> UInt32? {

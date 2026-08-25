@@ -287,6 +287,7 @@ struct SDHCIBlockDeviceTests {
         acceptsControllerReadinessOnTheFinalPermittedSpin()
         acceptsCardReadinessOnTheFinalPermittedSpin()
         preservesStoppedCounterAndElapsedDeadlineBounds()
+        boundsPowerSettlingAcrossCoarseAndWrappingCounters()
         rejectsOCRAndCSDAddressingContradictions()
         restrictsOCRNegotiationToTheFixedThreeVoltRail()
         quarantinesWriteProtectionWhenLineRecoveryFails()
@@ -295,7 +296,7 @@ struct SDHCIBlockDeviceTests {
         honorsTransferCompletePriorityAtTimeoutBoundary()
         rejectsHostAndApplicationCommandAmbiguity()
         quiescesFirmwareHostBeforeBoardPowerCycle()
-        print("SDHCI block device: 22 groups passed")
+        print("SDHCI block device: 23 groups passed")
     }
 
     private static func selectsBoundedVersion3ClockDivisors() {
@@ -996,6 +997,66 @@ struct SDHCIBlockDeviceTests {
             lateCardHardware.spinCount == initialLateSpins + 1,
             "expired CMD13 deadline consumed another bounded spin"
         )
+    }
+
+    private static func boundsPowerSettlingAcrossCoarseAndWrappingCounters() {
+        let overdue = TestSDHCIHardware()
+        overdue.ticksPerSpin = 11
+        var overdueDevice = makeDevice(
+            hardware: overdue,
+            board: TestSDCardBoard(),
+            maximumPollCount: 3
+        )
+        expect(
+            overdueDevice.initialize() == .clockTimedOut,
+            "SD power settling accepted a counter sample beyond its deadline"
+        )
+        expect(overdue.spinCount == 1, "expired SD settling consumed another spin")
+        expect(
+            overdue.commands.isEmpty,
+            "expired SD power settling issued a card command"
+        )
+
+        let exact = TestSDHCIHardware()
+        exact.ticksPerSpin = 10
+        var exactDevice = makeDevice(
+            hardware: exact,
+            board: TestSDCardBoard(),
+            maximumPollCount: 3
+        )
+        expect(
+            exactDevice.initialize() == .ready,
+            "SD power settling at its exact elapsed deadline was rejected"
+        )
+        expect(exact.spinCount == 1, "exact SD settling took an extra spin")
+
+        let wrapping = TestSDHCIHardware()
+        wrapping.counter = UInt64.max - 4
+        wrapping.ticksPerSpin = 10
+        var wrappingDevice = makeDevice(
+            hardware: wrapping,
+            board: TestSDCardBoard(),
+            maximumPollCount: 3
+        )
+        expect(
+            wrappingDevice.initialize() == .ready,
+            "SD power settling rejected a valid wrapping architectural counter"
+        )
+        expect(wrapping.spinCount == 1, "wrapping SD settling took an extra spin")
+
+        let stopped = TestSDHCIHardware()
+        stopped.ticksPerSpin = 0
+        var stoppedDevice = makeDevice(
+            hardware: stopped,
+            board: TestSDCardBoard(),
+            maximumPollCount: 3
+        )
+        expect(
+            stoppedDevice.initialize() == .clockTimedOut,
+            "stopped SD settling counter bypassed its bounded poll budget"
+        )
+        expect(stopped.spinCount == 3, "stopped SD settling exceeded its spin budget")
+        expect(stopped.commands.isEmpty, "stopped SD settling reached card I/O")
     }
 
     private static func rejectsOCRAndCSDAddressingContradictions() {

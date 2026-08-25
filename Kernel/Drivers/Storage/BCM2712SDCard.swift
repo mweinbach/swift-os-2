@@ -258,14 +258,14 @@ struct BCM2712SDCardBoardControl<Access: BCM2712SDCardBoardRegisterAccess>:
     ) -> Bool {
         let startedAt = access.counterValue()
         var polls: UInt64 = 0
-        while access.counterValue() &- startedAt < requiredTicks {
-            guard polls < maximumPollCount,
-                  access.counterValue() &- startedAt <= maximumElapsedTicks
-            else { return false }
+        while true {
+            let elapsed = access.counterValue() &- startedAt
+            guard elapsed <= maximumElapsedTicks else { return false }
+            if elapsed >= requiredTicks { return true }
+            guard polls < maximumPollCount else { return false }
             polls += 1
             access.spinWaitHint()
         }
-        return true
     }
 
     private mutating func reject(

@@ -124,9 +124,10 @@ struct BCM2712SDCardTests {
         refusesAbsentOrAmbiguousSlotsWithoutWrites()
         rejectsUnsupportedClockAndResourceContractsBeforeWrites()
         boundsStoppedCountersAndRejectsPostedWriteFailures()
+        boundsSupplySettlingAcrossCoarseAndWrappingCounters()
         derivesOppositeGPIOPolaritiesWithoutFixedLevels()
         exercisesConcreteHostRegisterAccess()
-        print("BCM2712 SD card board control: 6 groups passed")
+        print("BCM2712 SD card board control: 7 groups passed")
     }
 
     private static func powerCyclesToDerivedThreeVoltPolicyAndProgramsTimer() {
@@ -238,6 +239,58 @@ struct BCM2712SDCardTests {
                 maximumElapsedTicks: 100
             ) == .failed,
             "failed timer-estimate readback was ignored"
+        )
+    }
+
+    private static func boundsSupplySettlingAcrossCoarseAndWrappingCounters() {
+        let overdue = preparedAccess()
+        overdue.ticksPerSpin = 7
+        var overdueBoard = makeBoard(access: overdue)!
+        expect(
+            overdueBoard.prepareSDCard(
+                maximumPollCount: 8,
+                maximumElapsedTicks: 6
+            ) == .timedOut,
+            "supply settling accepted a counter sample beyond its deadline"
+        )
+        expect(
+            overdue.events.filter { $0 == .spin }.count == 1,
+            "expired supply settling consumed another bounded spin"
+        )
+        expect(
+            overdue.registers[UInt(gpio + 0x04), default: 0] & (1 << 4) == 0,
+            "expired pre-power settling still enabled the removable-card rail"
+        )
+
+        let exact = preparedAccess()
+        exact.ticksPerSpin = 5
+        var exactBoard = makeBoard(access: exact)!
+        expect(
+            exactBoard.prepareSDCard(
+                maximumPollCount: 8,
+                maximumElapsedTicks: 5
+            ) == .ready,
+            "supply settling at its exact elapsed deadline was rejected"
+        )
+        expect(
+            exact.events.filter { $0 == .spin }.count == 2,
+            "exact supply settling consumed unexpected bounded spins"
+        )
+
+        let wrapping = preparedAccess()
+        wrapping.counter = UInt64.max - 2
+        wrapping.ticksPerSpin = 5
+        var wrappingBoard = makeBoard(access: wrapping)!
+        expect(
+            wrappingBoard.prepareSDCard(
+                maximumPollCount: 8,
+                maximumElapsedTicks: 5
+            ) == .ready,
+            "supply settling rejected a valid wrapping architectural counter"
+        )
+        expect(
+            wrapping.events.filter { $0 == .spin }.count == 2,
+            "wrapping supply settling consumed unexpected bounded spins"
         )
     }
 
