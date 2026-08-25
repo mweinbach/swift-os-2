@@ -107,6 +107,9 @@ struct VirtIOGPU {
     ) {
         let mode = scanout.mode
         guard mode.pixelFormat == .b8g8r8x8,
+              // RESOURCE_CREATE_2D and TRANSFER_TO_HOST_2D do not carry a
+              // guest row pitch; their attached backing is tightly packed.
+              scanout.bytesPerRow == mode.minimumBytesPerRow,
               scanout.mapping.coherency == .hardwareCoherent,
               scanout.requiredByteCount <= UInt64(UInt32.max)
         else {

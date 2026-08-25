@@ -342,6 +342,30 @@ struct VirtIOGPUProtocolTests {
             "driver rejected a coherent translated scanout"
         )
 
+        let paddedBytesPerRow = mode.minimumBytesPerRow + 4
+        guard let paddedMapping = DMAMapping(
+                  cpuPhysicalAddress: 0x4800_0000,
+                  deviceAddress: 0x0800_0000,
+                  byteCount: paddedBytesPerRow * UInt64(mode.heightInPixels),
+                  deviceAddressWidth: .bits32,
+                  coherency: .hardwareCoherent
+              ),
+              let paddedScanout = ScanoutBuffer(
+                  mode: mode,
+                  bytesPerRow: paddedBytesPerRow,
+                  mapping: paddedMapping
+              )
+        else {
+            fatalError("valid padded scanout fixture was rejected")
+        }
+        expect(
+            VirtIOGPU(
+                transport: VirtIOMMIOTransport(),
+                scanout: paddedScanout
+            ) == nil,
+            "VirtIO-GPU 2D accepted padded scanout rows without a pitch field"
+        )
+
         guard let managedMapping = DMAMapping(
             cpuPhysicalAddress: 0x4800_0000,
             deviceAddress: 0x0800_0000,
