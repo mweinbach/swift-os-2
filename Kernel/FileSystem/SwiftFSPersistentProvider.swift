@@ -44,6 +44,41 @@ private enum SwiftFSSnapshotMutation {
     )
 }
 
+/// Preserves the existing 53-bit on-disk generation and 11-bit cookie bounds
+/// while giving newly created nodes a durable, immutable slot incarnation.
+/// Legacy nodes have no marker and retain their original slot-only identity.
+private enum SwiftFSNodeIncarnation {
+    static let slotBitCount: UInt64 = 11
+    static let slotMask = (UInt64(1) << slotBitCount) - 1
+    static let revisionBitCount: UInt64 = 21
+    static let revisionMask = (UInt64(1) << revisionBitCount) - 1
+    static let taggedGenerationBit = UInt64(1) << 52
+    static let maximumEpoch = (taggedGenerationBit - 1) >> revisionBitCount
+
+    static func initialGeneration(epoch: UInt64) -> UInt64? {
+        guard epoch != 0, epoch <= maximumEpoch else { return nil }
+        return taggedGenerationBit | epoch << revisionBitCount | 1
+    }
+
+    static func epoch(for generation: UInt64) -> UInt64? {
+        guard generation != 0,
+              generation <= SwiftFSOnDisk.maximumNodeGeneration
+        else { return nil }
+        guard generation & taggedGenerationBit != 0 else { return 0 }
+        let epoch = (generation & (taggedGenerationBit - 1)) >> revisionBitCount
+        guard epoch != 0, generation & revisionMask != 0 else { return nil }
+        return epoch
+    }
+
+    static func canAdvance(_ generation: UInt64) -> Bool {
+        guard let epoch = epoch(for: generation) else { return false }
+        if epoch == 0 {
+            return generation < taggedGenerationBit - 1
+        }
+        return generation & revisionMask < revisionMask
+    }
+}
+
 /// A persistent, allocation-free VFS provider over any synchronous block
 /// transport. The provider owns the `Device` value and borrows two logical
 /// blocks of caller-owned scratch memory until it is discarded.
@@ -262,6 +297,9 @@ struct SwiftFSPersistentProvider<Device: BlockDevice>: VFSNodeProvider {
         guard let slot = checkedSlot(for: node) else { return .failure(.notFound) }
         switch loadNode(slot: slot, into: ioScratch) {
         case .node(let record):
+            guard identifierMatches(node, record: record) else {
+                return .failure(.notFound)
+            }
             guard let metadata = metadata(from: record) else {
                 isAvailable = false
                 return .failure(.corrupt)
@@ -282,7 +320,11 @@ struct SwiftFSPersistentProvider<Device: BlockDevice>: VFSNodeProvider {
         guard let parentSlot = checkedSlot(for: parent) else {
             return .failure(.notFound)
         }
-        switch requireDirectory(slot: parentSlot, into: auxiliaryScratch) {
+        switch requireDirectory(
+            slot: parentSlot,
+            identifier: parent,
+            into: auxiliaryScratch
+        ) {
         case .failure(let failure):
             return .failure(failure)
         case .empty:
@@ -314,7 +356,11 @@ struct SwiftFSPersistentProvider<Device: BlockDevice>: VFSNodeProvider {
             return .failure(.notFound)
         }
         let directory: SwiftFSNodeRecord
-        switch requireDirectory(slot: directorySlot, into: auxiliaryScratch) {
+        switch requireDirectory(
+            slot: directorySlot,
+            identifier: node,
+            into: auxiliaryScratch
+        ) {
         case .node(let record):
             directory = record
         case .empty:
@@ -363,10 +409,7 @@ struct SwiftFSPersistentProvider<Device: BlockDevice>: VFSNodeProvider {
                     count: required
                 )
                 guard case .name(let name) = VFSNameValidator.validate(nameBytes),
-                      let identifier = VFSNodeIdentifier(
-                          volume: volumeIdentifier,
-                          localValue: UInt64(slot)
-                      ),
+                      let identifier = nodeIdentifier(for: child),
                       let nextCookie = SwiftFSOnDisk.directoryCookie(
                           generation: directory.generation,
                           nextSlot: nextSlot
@@ -398,6 +441,9 @@ struct SwiftFSPersistentProvider<Device: BlockDevice>: VFSNodeProvider {
         let record: SwiftFSNodeRecord
         switch loadNode(slot: slot, into: auxiliaryScratch) {
         case .node(let loaded):
+            guard identifierMatches(node, record: loaded) else {
+                return .failure(.notFound)
+            }
             record = loaded
         case .empty:
             return .failure(.notFound)
@@ -474,6 +520,9 @@ struct SwiftFSPersistentProvider<Device: BlockDevice>: VFSNodeProvider {
         let record: SwiftFSNodeRecord
         switch loadNode(slot: slot, into: auxiliaryScratch) {
         case .node(let loaded):
+            guard identifierMatches(node, record: loaded) else {
+                return .failure(.notFound)
+            }
             record = loaded
         case .empty:
             return .failure(.notFound)
@@ -485,7 +534,7 @@ struct SwiftFSPersistentProvider<Device: BlockDevice>: VFSNodeProvider {
         guard input.baseAddress != nil,
               UInt64(input.count) <= UInt64.max - offset
         else { return .failure(.invalidOffset) }
-        guard record.generation < SwiftFSOnDisk.maximumNodeGeneration,
+        guard SwiftFSNodeIncarnation.canAdvance(record.generation),
               sequence != UInt64.max
         else { return .failure(.noSpace) }
         let newByteCount = offset + UInt64(input.count)
@@ -535,7 +584,11 @@ struct SwiftFSPersistentProvider<Device: BlockDevice>: VFSNodeProvider {
             return .failure(.provider(.notFound))
         }
         let parentRecord: SwiftFSNodeRecord
-        switch requireDirectory(slot: parentSlot, into: auxiliaryScratch) {
+        switch requireDirectory(
+            slot: parentSlot,
+            identifier: parent,
+            into: auxiliaryScratch
+        ) {
         case .node(let record):
             parentRecord = record
         case .empty:
@@ -543,8 +596,8 @@ struct SwiftFSPersistentProvider<Device: BlockDevice>: VFSNodeProvider {
         case .failure(let failure):
             return .failure(.provider(failure))
         }
-        guard parentRecord.generation < SwiftFSOnDisk.maximumNodeGeneration,
-              sequence != UInt64.max
+        guard SwiftFSNodeIncarnation.canAdvance(parentRecord.generation),
+              sequence < SwiftFSNodeIncarnation.maximumEpoch
         else { return .failure(.provider(.noSpace)) }
         switch findChild(parentSlot: parentSlot, name: name, into: ioScratch) {
         case .found:
@@ -572,13 +625,16 @@ struct SwiftFSPersistentProvider<Device: BlockDevice>: VFSNodeProvider {
                 timestamp: timestamp
             )
         )
-        guard case .completed = committed,
-              let identifier = VFSNodeIdentifier(
-                  volume: volumeIdentifier,
-                  localValue: UInt64(freeSlot)
-              )
-        else {
+        guard case .completed = committed else {
             if case .failure(let failure) = committed { return .failure(failure) }
+            return .failure(.provider(.corrupt))
+        }
+        guard let identifier = VFSNodeIdentifier(
+            volume: volumeIdentifier,
+            localValue: sequence << SwiftFSNodeIncarnation.slotBitCount
+                | UInt64(freeSlot)
+        ) else {
+            isAvailable = false
             return .failure(.provider(.corrupt))
         }
         switch metadata(for: identifier) {
@@ -600,7 +656,11 @@ struct SwiftFSPersistentProvider<Device: BlockDevice>: VFSNodeProvider {
             return .failure(.provider(.notFound))
         }
         let parentRecord: SwiftFSNodeRecord
-        switch requireDirectory(slot: parentSlot, into: auxiliaryScratch) {
+        switch requireDirectory(
+            slot: parentSlot,
+            identifier: parent,
+            into: auxiliaryScratch
+        ) {
         case .node(let record):
             parentRecord = record
         case .empty:
@@ -632,7 +692,7 @@ struct SwiftFSPersistentProvider<Device: BlockDevice>: VFSNodeProvider {
                 return .failure(.provider(currentReadFailure()))
             }
         }
-        guard parentRecord.generation < SwiftFSOnDisk.maximumNodeGeneration,
+        guard SwiftFSNodeIncarnation.canAdvance(parentRecord.generation),
               sequence != UInt64.max
         else { return .failure(.provider(.noSpace)) }
         return commit(
@@ -657,13 +717,21 @@ struct SwiftFSPersistentProvider<Device: BlockDevice>: VFSNodeProvider {
               let destinationParentSlot = checkedSlot(for: destinationParent)
         else { return .failure(.provider(.notFound)) }
         let sourceParentRecord: SwiftFSNodeRecord
-        switch requireDirectory(slot: sourceParentSlot, into: auxiliaryScratch) {
+        switch requireDirectory(
+            slot: sourceParentSlot,
+            identifier: sourceParent,
+            into: auxiliaryScratch
+        ) {
         case .node(let record): sourceParentRecord = record
         case .empty: return .failure(.provider(.notFound))
         case .failure(let failure): return .failure(.provider(failure))
         }
         let destinationParentRecord: SwiftFSNodeRecord
-        switch requireDirectory(slot: destinationParentSlot, into: auxiliaryScratch) {
+        switch requireDirectory(
+            slot: destinationParentSlot,
+            identifier: destinationParent,
+            into: auxiliaryScratch
+        ) {
         case .node(let record): destinationParentRecord = record
         case .empty: return .failure(.provider(.notFound))
         case .failure(let failure): return .failure(.provider(failure))
@@ -714,11 +782,12 @@ struct SwiftFSPersistentProvider<Device: BlockDevice>: VFSNodeProvider {
                 return .failure(.provider(currentReadFailure()))
             }
         }
-        guard target.generation < SwiftFSOnDisk.maximumNodeGeneration,
-              sourceParentRecord.generation < SwiftFSOnDisk.maximumNodeGeneration,
+        guard SwiftFSNodeIncarnation.canAdvance(target.generation),
+              SwiftFSNodeIncarnation.canAdvance(sourceParentRecord.generation),
               (sourceParentSlot == destinationParentSlot
-                || destinationParentRecord.generation
-                    < SwiftFSOnDisk.maximumNodeGeneration),
+                || SwiftFSNodeIncarnation.canAdvance(
+                    destinationParentRecord.generation
+                )),
               sequence != UInt64.max
         else { return .failure(.provider(.noSpace)) }
         return commit(
@@ -807,6 +876,7 @@ private extension SwiftFSPersistentProvider {
             case .empty:
                 if slot == SwiftFSOnDisk.rootSlot { return false }
             case .node(let record):
+                guard nodeIdentifier(for: record) != nil else { return false }
                 highestOccupiedSlot = slot
                 if slot == SwiftFSOnDisk.rootSlot {
                     guard record.kind == .directory,
@@ -927,10 +997,14 @@ private extension SwiftFSPersistentProvider {
 
     mutating func requireDirectory(
         slot: UInt32,
+        identifier: VFSNodeIdentifier,
         into buffer: UnsafeMutableRawBufferPointer
     ) -> SwiftFSNodeLoadResult {
         switch loadNode(slot: slot, into: buffer) {
         case .node(let record):
+            guard identifierMatches(identifier, record: record) else {
+                return .failure(.notFound)
+            }
             guard record.kind == .directory else {
                 return .failure(.notDirectory)
             }
@@ -1046,18 +1120,39 @@ private extension SwiftFSPersistentProvider {
     }
 
     func checkedSlot(for identifier: VFSNodeIdentifier) -> UInt32? {
+        let slot = identifier.localValue & SwiftFSNodeIncarnation.slotMask
+        let epoch = identifier.localValue >> SwiftFSNodeIncarnation.slotBitCount
         guard identifier.volume == volumeIdentifier,
-              identifier.localValue >= 1,
-              identifier.localValue <= UInt64(layout.nodeCapacity)
+              slot >= 1,
+              slot <= UInt64(layout.nodeCapacity),
+              epoch <= SwiftFSNodeIncarnation.maximumEpoch
         else { return nil }
-        return UInt32(identifier.localValue)
+        return UInt32(slot)
+    }
+
+    func identifierMatches(
+        _ identifier: VFSNodeIdentifier,
+        record: SwiftFSNodeRecord
+    ) -> Bool {
+        nodeIdentifier(for: record) == identifier
+    }
+
+    func nodeIdentifier(
+        for record: SwiftFSNodeRecord
+    ) -> VFSNodeIdentifier? {
+        guard let epoch = SwiftFSNodeIncarnation.epoch(for: record.generation),
+              epoch <= sequence,
+              record.slot != SwiftFSOnDisk.rootSlot || epoch == 0
+        else { return nil }
+        return VFSNodeIdentifier(
+            volume: volumeIdentifier,
+            localValue: epoch << SwiftFSNodeIncarnation.slotBitCount
+                | UInt64(record.slot)
+        )
     }
 
     func metadata(from record: SwiftFSNodeRecord) -> VFSNodeMetadata? {
-        guard let identifier = VFSNodeIdentifier(
-            volume: volumeIdentifier,
-            localValue: UInt64(record.slot)
-        ) else { return nil }
+        guard let identifier = nodeIdentifier(for: record) else { return nil }
         let projectedAccess: VFSAccessRights
         if accessMode == .readWrite {
             projectedAccess = record.availableAccess
@@ -1158,6 +1253,11 @@ private extension SwiftFSPersistentProvider {
                     let name,
                     let timestamp
                 ) = mutation, createdSlot == slot {
+                    guard sequence != UInt64.max,
+                          let generation = SwiftFSNodeIncarnation.initialGeneration(
+                              epoch: sequence + 1
+                          )
+                    else { return .failure(.provider(.noSpace)) }
                     outputRecord = SwiftFSNodeRecord(
                         slot: slot,
                         kind: kind,
@@ -1166,7 +1266,7 @@ private extension SwiftFSPersistentProvider {
                         byteCount: 0,
                         firstDataBlock: 0,
                         dataBlockCount: 0,
-                        generation: 1,
+                        generation: generation,
                         createdAt: timestamp,
                         modifiedAt: timestamp,
                         availableAccess: kind == .directory

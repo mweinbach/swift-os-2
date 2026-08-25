@@ -91,10 +91,13 @@ struct SwiftFSPersistentProviderTests {
         rejectsCapacityAndOffsetOverflow()
         boundsSparseSnapshotValidationReads()
         reusesIdenticalInactiveMetadataBlocks()
+        preventsReusedNodeIdentifiersFromAliasing()
+        preservesLegacyNodeIdentifiersAcrossMigration()
+        rejectsExhaustedNodeIncarnationsAndRevisions()
         publishesOnlyAfterSnapshotSynchronization()
         recoversTheOlderCommittedSnapshot()
         rejectsCorruptMediaWithoutAValidSnapshot()
-        print("SwiftFS persistent provider host tests: 11 groups passed")
+        print("SwiftFS persistent provider host tests: 14 groups passed")
     }
 
     private static func validatesLayoutAndFormattingBounds() {
@@ -569,6 +572,259 @@ struct SwiftFSPersistentProviderTests {
                 kind: .regularFile,
                 second: 47
             )
+        }
+    }
+
+    private static func preventsReusedNodeIdentifiersFromAliasing() {
+        let device = formattedDevice(volumeID: 31, nodeCapacity: 12)
+        var staleIdentifier: VFSNodeIdentifier?
+        var replacementIdentifier: VFSNodeIdentifier?
+        withScratch { scratch in
+            var provider = requireMounted(device, volumeID: 31, scratch: scratch)
+            let original = create(
+                &provider,
+                parent: provider.rootNodeIdentifier,
+                name: "original",
+                kind: .regularFile,
+                second: 80
+            )
+            write(&provider, file: original, offset: 0, bytes: [0x11])
+            remove(
+                &provider,
+                parent: provider.rootNodeIdentifier,
+                name: "original",
+                second: 81
+            )
+            let replacement = create(
+                &provider,
+                parent: provider.rootNodeIdentifier,
+                name: "replacement",
+                kind: .regularFile,
+                second: 82
+            )
+            expect(
+                original.localValue & 0x7ff == replacement.localValue & 0x7ff,
+                "slot-reuse fixture did not recycle the physical node slot"
+            )
+            expect(
+                original != replacement,
+                "recycled node slot revived its previous filesystem identity"
+            )
+            guard case .failure(.notFound) = provider.metadata(for: original)
+            else { fail("stale node identifier read replacement metadata") }
+            var one = [UInt8](repeating: 0, count: 1)
+            one.withUnsafeMutableBytes {
+                expect(
+                    provider.read(node: original, at: 0, into: $0)
+                        == .failure(.notFound),
+                    "stale node identifier read replacement data"
+                )
+            }
+            one.withUnsafeBytes {
+                expect(
+                    provider.write(node: original, at: 0, from: $0)
+                        == .failure(.notFound),
+                    "stale node identifier overwrote replacement data"
+                )
+            }
+            write(&provider, file: replacement, offset: 0, bytes: [0x22])
+            expect(
+                lookup(
+                    &provider,
+                    parent: provider.rootNodeIdentifier,
+                    name: "replacement"
+                ) == replacement,
+                "ordinary file mutation changed its immutable incarnation"
+            )
+            staleIdentifier = original
+            replacementIdentifier = replacement
+        }
+
+        withScratch { scratch in
+            var remounted = requireMounted(device, volumeID: 31, scratch: scratch)
+            guard case .failure(.notFound) = remounted.metadata(
+                for: staleIdentifier!
+            ) else { fail("stale node identifier revived after remount") }
+            expect(
+                lookup(
+                    &remounted,
+                    parent: remounted.rootNodeIdentifier,
+                    name: "replacement"
+                ) == replacementIdentifier!,
+                "durable node incarnation changed after remount"
+            )
+            expect(
+                read(&remounted, file: replacementIdentifier!, count: 1) == [0x22],
+                "replacement file changed after stale-identifier attempts"
+            )
+        }
+    }
+
+    private static func preservesLegacyNodeIdentifiersAcrossMigration() {
+        let device = formattedDevice(volumeID: 32, nodeCapacity: 8)
+        let layout = SwiftFSLayout(geometry: device.geometry, nodeCapacity: 8)!
+        withScratch { scratch in
+            let block = UnsafeMutableRawBufferPointer(
+                start: scratch.baseAddress,
+                count: device.geometry.logicalBlockByteCount
+            )
+            let legacy = SwiftFSNodeRecord(
+                slot: 2,
+                kind: .regularFile,
+                parentSlot: SwiftFSOnDisk.rootSlot,
+                nameByteCount: 6,
+                byteCount: 0,
+                firstDataBlock: 0,
+                dataBlockCount: 0,
+                generation: 9,
+                createdAt: timestamp(83),
+                modifiedAt: timestamp(83),
+                availableAccess: SwiftFSOnDisk.regularFileAccess
+            )
+            withName("legacy") { name in
+                SwiftFSOnDisk.encodeNode(legacy, name: name, into: block)
+            }
+            guard device.writeBlock(
+                at: layout.metadataBlock(for: 2, bank: 0)!,
+                from: UnsafeRawBufferPointer(block)
+            ) == .success else { fail("legacy node fixture write failed") }
+        }
+
+        withScratch { scratch in
+            var provider = requireMounted(device, volumeID: 32, scratch: scratch)
+            let legacy = lookup(
+                &provider,
+                parent: provider.rootNodeIdentifier,
+                name: "legacy"
+            )
+            expect(legacy.localValue == 2, "legacy slot-only identity changed")
+            expect(
+                provider.rootNodeIdentifier.localValue == 1,
+                "legacy root identity changed"
+            )
+            write(&provider, file: legacy, offset: 0, bytes: [0x33])
+            expect(
+                requireMetadata(&provider, legacy).generation == 10,
+                "ordinary legacy node revision changed unexpectedly"
+            )
+            remove(
+                &provider,
+                parent: provider.rootNodeIdentifier,
+                name: "legacy",
+                second: 84
+            )
+            let migrated = create(
+                &provider,
+                parent: provider.rootNodeIdentifier,
+                name: "migrated",
+                kind: .regularFile,
+                second: 85
+            )
+            expect(
+                migrated.localValue & 0x7ff == 2,
+                "legacy migration did not reuse the original slot"
+            )
+            expect(
+                migrated.localValue != legacy.localValue,
+                "legacy slot-only handle aliased its tagged replacement"
+            )
+            guard case .failure(.notFound) = provider.metadata(for: legacy)
+            else { fail("legacy slot-only handle survived slot migration") }
+        }
+    }
+
+    private static func rejectsExhaustedNodeIncarnationsAndRevisions() {
+        let marker = UInt64(1) << 52
+        let revisionMask = (UInt64(1) << 21) - 1
+        let maximumEpoch = (marker - 1) >> 21
+        let exhausted = formattedDevice(volumeID: 33, nodeCapacity: 8)
+        let exhaustedLayout = SwiftFSLayout(
+            geometry: exhausted.geometry,
+            nodeCapacity: 8
+        )!
+        withScratch { scratch in
+            let block = UnsafeMutableRawBufferPointer(
+                start: scratch.baseAddress,
+                count: exhausted.geometry.logicalBlockByteCount
+            )
+            SwiftFSOnDisk.encodeSuperblock(
+                SwiftFSSuperblock(
+                    layout: exhaustedLayout,
+                    volumeIdentifier: volume(33),
+                    sequence: maximumEpoch,
+                    activeBank: 0
+                ),
+                into: block
+            )
+            guard exhausted.writeBlock(
+                at: 0,
+                from: UnsafeRawBufferPointer(block)
+            ) == .success else { fail("exhausted sequence fixture write failed") }
+        }
+        withScratch { scratch in
+            var provider = requireMounted(exhausted, volumeID: 33, scratch: scratch)
+            exhausted.events.removeAll(keepingCapacity: true)
+            withName("overflow") { name in
+                guard case .failure(.provider(.noSpace)) = provider.create(
+                    parent: provider.rootNodeIdentifier,
+                    name: name,
+                    kind: .regularFile,
+                    timestamp: timestamp(86)
+                ) else { fail("exhausted incarnation epoch wrapped") }
+            }
+            expect(exhausted.events.isEmpty, "exhausted epoch modified media")
+        }
+
+        let revisions = formattedDevice(volumeID: 34, nodeCapacity: 8)
+        var tagged: VFSNodeIdentifier?
+        withScratch { scratch in
+            var provider = requireMounted(revisions, volumeID: 34, scratch: scratch)
+            tagged = create(
+                &provider,
+                parent: provider.rootNodeIdentifier,
+                name: "revision",
+                kind: .regularFile,
+                second: 87
+            )
+        }
+        let revisionLayout = SwiftFSLayout(
+            geometry: revisions.geometry,
+            nodeCapacity: 8
+        )!
+        withScratch { scratch in
+            let block = UnsafeMutableRawBufferPointer(
+                start: scratch.baseAddress,
+                count: revisions.geometry.logicalBlockByteCount
+            )
+            let metadataBlock = revisionLayout.metadataBlock(for: 2, bank: 1)!
+            guard revisions.readBlock(at: metadataBlock, into: block) == .success,
+                  case .node(var record)? = SwiftFSOnDisk.decodeNode(
+                      block,
+                      expectedSlot: 2,
+                      layout: revisionLayout
+                  )
+            else { fail("exhausted revision fixture read failed") }
+            record.generation = marker | UInt64(2) << 21 | revisionMask
+            withName("revision") { name in
+                SwiftFSOnDisk.encodeNode(record, name: name, into: block)
+            }
+            guard revisions.writeBlock(
+                at: metadataBlock,
+                from: UnsafeRawBufferPointer(block)
+            ) == .success else { fail("exhausted revision fixture write failed") }
+        }
+        withScratch { scratch in
+            var provider = requireMounted(revisions, volumeID: 34, scratch: scratch)
+            revisions.events.removeAll(keepingCapacity: true)
+            var byte: UInt8 = 1
+            withUnsafeBytes(of: &byte) {
+                expect(
+                    provider.write(node: tagged!, at: 0, from: $0)
+                        == .failure(.noSpace),
+                    "exhausted node revision carried into its incarnation"
+                )
+            }
+            expect(revisions.events.isEmpty, "exhausted revision modified media")
         }
     }
 
