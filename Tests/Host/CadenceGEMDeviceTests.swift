@@ -66,6 +66,7 @@ private final class TestHardware {
     var writes: [(UInt, UInt32)] = []
     var events: [String] = []
     var mdioStuck = false
+    var mdioIdleAfterSpinCount: Int?
     var completeTransmit = true
     var transmitErrorMask: UInt32 = 0
     var transmitStatusErrorMask: UInt32 = 0
@@ -89,7 +90,8 @@ private final class TestHardware {
 
     func read32(at offset: UInt) -> UInt32 {
         if offset == CadenceGEMRegisterLayout.networkStatus,
-           mdioStuck
+           (mdioStuck
+               && mdioIdleAfterSpinCount.map({ spinCount < $0 }) != false)
                || mdioStuckAfterCommandCount.map({ mdioCommandCount >= $0 })
                    == true {
             return 0
@@ -451,13 +453,14 @@ struct CadenceGEMDeviceTests {
         programsDeviceTreeAXIPipelineBeforeDMA()
         waitsForPHYIdentityAfterExternalReset()
         reportsBoundedInitializationFailures()
+        acceptsHardwareReadinessOnTheFinalPermittedSpin()
         receivesAndRecyclesBuffersWithCacheOwnership()
         faultsBeforePublishingCorruptedReceiveDescriptors()
         transmitsAndReportsBoundedCompletionFailures()
         faultsBeforePublishingCorruptedTransmitDescriptors()
         acceptsUsedDescriptorReadAfterSuccessfulTransmit()
         mapsRP1WrapperStatusWithoutEmbeddingBringUpPolicy()
-        print("cadence GEM network device: 14 groups passed")
+        print("cadence GEM network device: 15 groups passed")
     }
 
     private static func validatesDMAStorageAndConfiguration() {
@@ -1068,6 +1071,76 @@ struct CadenceGEMDeviceTests {
                 device.initialize() == .dmaCacheMaintenanceFailed,
                 "initial DMA clean failure was hidden"
             )
+        }
+    }
+
+    private static func acceptsHardwareReadinessOnTheFinalPermittedSpin() {
+        let bounds: [(pollCount: UInt64, waitTicks: UInt64, ticksPerSpin: UInt64)] = [
+            (4, 8, 0),
+            (100, 4, 1),
+        ]
+        for bound in bounds {
+            do {
+                let fixture = GEMFixture(
+                    maximumPollCount: bound.pollCount,
+                    maximumWaitTicks: bound.waitTicks
+                )
+                fixture.hardware.ticksPerSpin = bound.ticksPerSpin
+                fixture.hardware.mdioStuck = true
+                fixture.hardware.mdioIdleAfterSpinCount = 4
+                var device = fixture.makeDevice()
+
+                expect(
+                    device.initialize() == .ready,
+                    "MDIO idle on the final permitted spin was discarded"
+                )
+                expect(
+                    fixture.hardware.spinCount == 4,
+                    "MDIO final readiness exceeded its independent spin bound"
+                )
+            }
+
+            do {
+                let fixture = GEMFixture(
+                    maximumPollCount: bound.pollCount,
+                    maximumWaitTicks: bound.waitTicks
+                )
+                fixture.hardware.ticksPerSpin = bound.ticksPerSpin
+                fixture.hardware.phyRegisters[1] = 0
+                fixture.hardware.basicStatusReadyAfterSpinCount = 4
+                var device = fixture.makeDevice()
+
+                expect(
+                    device.initialize() == .ready,
+                    "PHY link on the final permitted spin was discarded"
+                )
+                expect(
+                    fixture.hardware.spinCount == 4,
+                    "PHY final readiness exceeded its independent spin bound"
+                )
+            }
+
+            do {
+                let fixture = GEMFixture(
+                    maximumPollCount: bound.pollCount,
+                    maximumWaitTicks: bound.waitTicks
+                )
+                fixture.hardware.ticksPerSpin = bound.ticksPerSpin
+                var device = fixture.makeDevice()
+                expect(device.initialize() == .ready, "TX final-spin fixture failed")
+                fixture.hardware.completeTransmit = false
+                fixture.hardware.transmitUsedAfterSpinCount = 4
+                let frame = [UInt8](repeating: 0xa5, count: 60)
+
+                expect(
+                    frame.withUnsafeBytes { device.transmit($0) } == .sent,
+                    "TX completion on the final permitted spin was discarded"
+                )
+                expect(
+                    fixture.hardware.spinCount == 4 && device.linkState == .up,
+                    "final TX completion exceeded its bound or faulted the link"
+                )
+            }
         }
     }
 

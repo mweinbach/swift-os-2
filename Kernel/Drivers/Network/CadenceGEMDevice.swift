@@ -602,10 +602,7 @@ struct CadenceGEMNetworkDevice<
         var resolvedMode: CadenceGEMLinkMode?
         var pollCount: UInt64 = 0
         let autonegotiationStartedAt = registers.counterValue()
-        while waitIsPermitted(
-            startedAt: autonegotiationStartedAt,
-            pollCount: pollCount
-        ) {
+        while true {
             // BMSR link is latch-low, so use the second of two reads.
             guard readClause22(Clause22.basicStatus) != nil,
                   let status = readClause22(Clause22.basicStatus)
@@ -620,6 +617,12 @@ struct CadenceGEMNetworkDevice<
                status & Clause22.linkUp != 0,
                case let .up(mode) = boardLinkStatus {
                 resolvedMode = mode
+                break
+            }
+            guard waitIsPermitted(
+                startedAt: autonegotiationStartedAt,
+                pollCount: pollCount
+            ) else {
                 break
             }
             pollCount += 1
@@ -819,13 +822,16 @@ struct CadenceGEMNetworkDevice<
 
         var completionPoll: UInt64 = 0
         let completionStartedAt = registers.counterValue()
-        while waitIsPermitted(
-            startedAt: completionStartedAt,
-            pollCount: completionPoll
-        ) {
+        while true {
             descriptorStatus = dma.loadDescriptorWord(at: descriptorAddress + 4)
             if descriptorStatus & TransmitDescriptor.used != 0 {
                 dma.synchronizeOwnership()
+                break
+            }
+            guard waitIsPermitted(
+                startedAt: completionStartedAt,
+                pollCount: completionPoll
+            ) else {
                 break
             }
             completionPoll += 1
@@ -1148,7 +1154,10 @@ struct CadenceGEMNetworkDevice<
             pollCount += 1
             registers.spinWaitHint()
         }
-        return false
+        // The final allowed spin may itself complete the management
+        // transaction. Observe its result without extending either wait.
+        return registers.read32(at: CadenceGEMRegisterLayout.networkStatus)
+            & Clause22.managementIdle != 0
     }
 
     @inline(__always)
