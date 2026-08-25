@@ -100,15 +100,24 @@ def dhcp_options(payload: bytes) -> dict[int, bytes]:
 class RawEthernetPeer:
     """Deterministic DHCP/ARP/ICMP peer for QEMU's framed socket backend."""
 
-    def __init__(self, connection: socket.socket) -> None:
+    def __init__(
+        self,
+        connection: socket.socket,
+        lease_seconds: int = 3600,
+        require_lease_renewal: bool = False,
+    ) -> None:
         self.connection = connection
+        self.lease_seconds = lease_seconds
+        self.require_lease_renewal = require_lease_renewal
         self.pending = bytearray()
         self.transaction_identifier: bytes | None = None
         self.discover_count = 0
         self.request_count = 0
+        self.renewal_request_count = 0
         self.arp_reply_count = 0
         self.echo_replies: list[int] = []
         self.next_echo_at: float | None = None
+        self.next_echo_sequence: int | None = None
         self.ready_observed = False
         self.completed = False
 
@@ -148,8 +157,18 @@ class RawEthernetPeer:
 
     def service_deadline(self, now: float) -> None:
         if self.next_echo_at is not None and now >= self.next_echo_at:
+            sequence = self.next_echo_sequence
             self.next_echo_at = None
-            self.send_echo_request(sequence=2)
+            self.next_echo_sequence = None
+            if sequence is None:
+                raise AssertionError("scheduled ICMP probe has no sequence")
+            self.send_echo_request(sequence=sequence)
+
+    def schedule_echo(self, sequence: int, delay: float) -> None:
+        if self.next_echo_at is not None:
+            raise AssertionError("multiple ICMP persistence probes were scheduled")
+        self.next_echo_at = time.monotonic() + delay
+        self.next_echo_sequence = sequence
 
     def send(self, frame: bytes) -> None:
         self.connection.sendall(struct.pack("!I", len(frame)) + frame)
@@ -196,13 +215,8 @@ class RawEthernetPeer:
         source_port, destination_port, length, _ = struct.unpack_from("!HHHH", datagram)
         if (source_port, destination_port) != (68, 67):
             return
-        if (
-            destination_mac != BROADCAST_MAC
-            or source_ipv4 != b"\x00" * 4
-            or destination_ipv4 != BROADCAST_IPV4
-            or length != len(datagram)
-        ):
-            raise AssertionError("guest DHCP transmission violated its broadcast contract")
+        if length != len(datagram):
+            raise AssertionError("guest DHCP transmission has an invalid UDP length")
         payload = datagram[8:]
         if payload[0:3] != bytes((1, 1, 6)) or payload[28:34] != GUEST_MAC:
             raise AssertionError("guest DHCP packet has the wrong client identity")
@@ -214,17 +228,92 @@ class RawEthernetPeer:
         options = dhcp_options(payload)
         message_type = options.get(53)
         if message_type == b"\x01":
+            self.validate_bootstrap_dhcp_envelope(
+                destination_mac,
+                source_ipv4,
+                destination_ipv4,
+                payload,
+            )
             self.discover_count += 1
             self.send_dhcp_reply(transaction, message_type=2)
         elif message_type == b"\x03":
-            if options.get(50) != GUEST_IPV4 or options.get(54) != HOST_IPV4:
-                raise AssertionError("guest DHCP request selected the wrong offer")
-            self.request_count += 1
-            self.send_dhcp_reply(transaction, message_type=5)
+            if options.get(50) == GUEST_IPV4 and options.get(54) == HOST_IPV4:
+                self.validate_bootstrap_dhcp_envelope(
+                    destination_mac,
+                    source_ipv4,
+                    destination_ipv4,
+                    payload,
+                )
+                self.request_count += 1
+                self.send_dhcp_reply(transaction, message_type=5)
+            else:
+                self.handle_lease_renewal(
+                    transaction,
+                    destination_mac,
+                    source_ipv4,
+                    destination_ipv4,
+                    payload,
+                    options,
+                )
         else:
             raise AssertionError(f"guest emitted unsupported DHCP message type {message_type!r}")
 
-    def send_dhcp_reply(self, transaction: bytes, message_type: int) -> None:
+    def validate_bootstrap_dhcp_envelope(
+        self,
+        destination_mac: bytes,
+        source_ipv4: bytes,
+        destination_ipv4: bytes,
+        payload: bytes,
+    ) -> None:
+        if (
+            destination_mac != BROADCAST_MAC
+            or source_ipv4 != b"\x00" * 4
+            or destination_ipv4 != BROADCAST_IPV4
+            or payload[10:12] != b"\x80\x00"
+            or payload[12:16] != b"\x00" * 4
+        ):
+            raise AssertionError("guest DHCP bootstrap violated its broadcast contract")
+
+    def handle_lease_renewal(
+        self,
+        transaction: bytes,
+        destination_mac: bytes,
+        source_ipv4: bytes,
+        destination_ipv4: bytes,
+        payload: bytes,
+        options: dict[int, bytes],
+    ) -> None:
+        if (
+            not self.require_lease_renewal
+            or not self.ready_observed
+            or self.request_count == 0
+            or self.renewal_request_count != 0
+        ):
+            raise AssertionError("guest emitted an unexpected DHCP lease renewal")
+        if (
+            destination_mac != HOST_MAC
+            or source_ipv4 != GUEST_IPV4
+            or destination_ipv4 != HOST_IPV4
+            or payload[10:12] != b"\x00\x00"
+            or payload[12:16] != GUEST_IPV4
+            or 50 in options
+            or 54 in options
+        ):
+            raise AssertionError(
+                "guest DHCP renewal was not an RFC-compliant unicast "
+                "REQUEST with ciaddr and without options 50/54"
+            )
+        self.renewal_request_count += 1
+        self.send_dhcp_reply(transaction, message_type=5, unicast=True)
+        if self.echo_replies == [1, 2]:
+            self.schedule_echo(sequence=3, delay=0.05)
+
+    def send_dhcp_reply(
+        self,
+        transaction: bytes,
+        message_type: int,
+        unicast: bool = False,
+    ) -> None:
         payload = bytearray(300)
         payload[0:3] = bytes((2, 1, 6))
         payload[4:8] = transaction
@@ -238,19 +327,20 @@ class RawEthernetPeer:
             + bytes((1, 4, 255, 255, 255, 0))
             + bytes((3, 4)) + HOST_IPV4
             + bytes((6, 4)) + HOST_IPV4
-            + bytes((51, 4)) + struct.pack("!I", 3600)
+            + bytes((51, 4)) + struct.pack("!I", self.lease_seconds)
             + b"\xff"
         )
         payload[240 : 240 + len(options)] = options
         datagram = struct.pack("!HHHH", 67, 68, 8 + len(payload), 0) + payload
         packet = ipv4_packet(
             HOST_IPV4,
-            BROADCAST_IPV4,
+            GUEST_IPV4 if unicast else BROADCAST_IPV4,
             protocol=17,
             payload=datagram,
             identification=message_type,
         )
-        self.send(ethernet_frame(BROADCAST_MAC, ETHERTYPE_IPV4, packet))
+        destination_mac = GUEST_MAC if unicast else BROADCAST_MAC
+        self.send(ethernet_frame(destination_mac, ETHERTYPE_IPV4, packet))
 
     def handle_arp_reply(self, destination_mac: bytes, payload: bytes) -> None:
         if not self.ready_observed:
@@ -305,8 +395,15 @@ class RawEthernetPeer:
             raise AssertionError("guest emitted an incorrect post-READY ICMP echo reply")
         self.echo_replies.append(sequence)
         if sequence == 1:
-            self.next_echo_at = time.monotonic() + PERSISTENCE_DELAY_SECONDS
+            self.schedule_echo(sequence=2, delay=PERSISTENCE_DELAY_SECONDS)
         elif sequence == 2:
+            if not self.require_lease_renewal:
+                self.completed = True
+            elif self.renewal_request_count == 1:
+                self.schedule_echo(sequence=3, delay=0.05)
+        elif sequence == 3:
+            if not self.require_lease_renewal or self.renewal_request_count != 1:
+                raise AssertionError("post-renewal ICMP completed without a renewed lease")
             self.completed = True
 
     @staticmethod
@@ -379,6 +476,7 @@ def boot_with_raw_ethernet_peer(
     timeout: float,
     cpu_count: int,
     mergeable_receive_buffers: bool = True,
+    require_lease_renewal: bool = False,
 ) -> bytes:
     connection, qemu_connection = socket.socketpair()
     network_device = "virtio-net-device,netdev=swiftosnet,mac=52:54:00:12:34:56"
@@ -413,7 +511,11 @@ def boot_with_raw_ethernet_peer(
     finally:
         qemu_connection.close()
 
-    peer = RawEthernetPeer(connection)
+    peer = RawEthernetPeer(
+        connection,
+        lease_seconds=2 if require_lease_renewal else 3600,
+        require_lease_renewal=require_lease_renewal,
+    )
     deadline = time.monotonic() + timeout
     chunks: list[bytes] = []
     selector = selectors.DefaultSelector()
@@ -459,6 +561,7 @@ def boot_with_raw_ethernet_peer(
             raise AssertionError(
                 f"{cpu_count}-CPU {receive_mode} post-READY network probe timed out: "
                 f"DHCP discover={peer.discover_count}, request={peer.request_count}, "
+                f"renewals={peer.renewal_request_count}, "
                 f"ARP replies={peer.arp_reply_count}, ICMP replies={peer.echo_replies!r}\n"
                 + transcript.decode("utf-8", errors="replace")
             )
@@ -524,13 +627,21 @@ def main() -> int:
             arguments.cpus[0],
             mergeable_receive_buffers=False,
         )
+        boot_with_raw_ethernet_peer(
+            qemu,
+            kernel,
+            arguments.timeout,
+            arguments.cpus[0],
+            require_lease_renewal=True,
+        )
     except AssertionError as error:
         print(f"VirtIO network smoke failed: {error}", file=sys.stderr)
         return 1
     cpu_configurations = ", ".join(str(count) for count in arguments.cpus)
     print(
         "VirtIO network smoke: deterministic DHCP, post-READY ARP, persistent "
-        f"ICMP ({cpu_configurations} CPUs), and modern single-buffer RX passed"
+        f"ICMP ({cpu_configurations} CPUs), modern single-buffer RX, and "
+        "a renewed two-second DHCP lease passed"
     )
     return 0
 
