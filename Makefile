@@ -562,6 +562,7 @@ network-stack-host-test: | $(BUILD_DIR)
 		Kernel/Networking/EthernetII.swift \
 		Kernel/Networking/ARP.swift \
 		Kernel/Networking/IPv4.swift \
+		Kernel/Networking/TCP.swift \
 		Kernel/Networking/UDP.swift \
 		Kernel/Networking/ICMPEcho.swift \
 		Kernel/Networking/NetworkLink.swift \
@@ -576,6 +577,7 @@ network-stack-host-test: | $(BUILD_DIR)
 		Kernel/Networking/EthernetII.swift \
 		Kernel/Networking/ARP.swift \
 		Kernel/Networking/IPv4.swift \
+		Kernel/Networking/TCP.swift \
 		Kernel/Networking/UDP.swift \
 		Kernel/Networking/ICMPEcho.swift \
 		Kernel/Networking/NetworkLink.swift \
@@ -661,6 +663,7 @@ network-boot-coordinator-host-test: | $(BUILD_DIR)
 		Kernel/Networking/EthernetII.swift \
 		Kernel/Networking/ARP.swift \
 		Kernel/Networking/IPv4.swift \
+		Kernel/Networking/TCP.swift \
 		Kernel/Networking/UDP.swift \
 		Kernel/Networking/ICMPEcho.swift \
 		Kernel/Networking/NetworkLink.swift \
