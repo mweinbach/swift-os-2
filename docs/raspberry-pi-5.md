@@ -646,7 +646,18 @@ timeout; `0xd` deasserted output; and `0xe` deasserted pad status. Register is
 zero for validation/counter stages. For MMIO stages it is the translated RP1
 address that was read back, while expected and observed preserve the exact
 values needed to distinguish a wrong aperture from an ignored clock or GPIO
-write.
+write. Ethernet stage `0x3` can also identify an ignored integer-divider write
+at `0x1f00018068`; timestamp stage `0x4` can identify the corresponding
+divider at `0x1f00018138`. Both require observed value `0x1` after an
+uninitialized zero is corrected.
+
+RP1 encodes integer clock-divider zero as division by 65,536, not unity. Before
+enabling the Ethernet and timestamp clocks, SwiftOS therefore replaces only an
+uninitialized zero divider with `1`, synchronizes the posted write, and verifies
+the readback. The pinned firmware tree assigns those clocks 125 MHz and 50 MHz,
+respectively; their selected parents already provide those rates. Existing
+nonzero dividers, parent selection, SYS clock state, and unrelated registers
+remain untouched. An ignored divider write fails closed before PHY reset.
 
 Clock attempts also emit `RP1_NET_CLOCK_STAGE`, `_METHOD`, `_RESULT`,
 `_INITIAL`, `_ALIAS_INITIAL`, `_ALIAS_DRAIN`, `_FINAL`, `_POLLS`, and

@@ -412,13 +412,15 @@ configuration still require another physical boot.
 
 The Pi image contains a DT-discovered RP1 Cadence GEM Ethernet driver sharing
 the QEMU IPv4/DHCP stack. It retains only the translated controller, clock,
-reset, GPIO, and DMA resources required for that port; selects RGMII before PHY
-negotiation; configures the Broadcom PHY's internal transmit/receive clock
-delays and the GEM's 64-bit data bus; and bounds post-reset PHY identity,
-Clause 22 management, link, and DMA waits. Host-backed register and adversarial
-transport tests cover these contracts. The newest returned-card trace stopped
-at the earlier RP1 SYS-clock alias failure, so no physical Pi PHY discovery,
-link, DHCP lease, or Ethernet frame has been observed.
+reset, GPIO, and DMA resources required for that port; repairs uninitialized
+Ethernet and timestamp integer dividers before enabling their 125 MHz and
+50 MHz clocks; selects RGMII before PHY negotiation; configures the Broadcom
+PHY's internal transmit/receive clock delays and the GEM's 64-bit data bus; and
+bounds post-reset PHY identity, Clause 22 management, link, and DMA waits.
+Host-backed register and adversarial transport tests cover these contracts. The
+newest returned-card trace stopped at the earlier RP1 SYS-clock alias failure,
+so no physical Pi PHY discovery, link, DHCP lease, or Ethernet frame has been
+observed.
 
 The Pi image also binds the boot-DT's removable `brcm,bcm2712-sdhci` controller
 to the shared synchronous block contract. After the local HDMI/USB observation
