@@ -109,8 +109,9 @@ struct PerCPUInterruptInitializationTests {
         initializesOneGlobalDistributorAndFourLocalGICCs()
         keepsAcknowledgeAndEOIStateLocalToTheCallingCPU()
         initializesAndProgramsIndependentPhysicalTimers()
+        handlesPhysicalTimerCounterRolloverAndBoundedCatchUp()
         rejectsInvalidResourcesBeforeTouchingMMIO()
-        print("per-CPU interrupt initialization host tests: 4 passed")
+        print("per-CPU interrupt initialization host tests: 5 passed")
     }
 
     private static func initializesOneGlobalDistributorAndFourLocalGICCs() {
@@ -294,6 +295,42 @@ struct PerCPUInterruptInitializationTests {
         expect(TestHardware.timerDeadlines[1] == 1_080, "CPU1 timer rearm")
         expect(cpu1Timer.nextDeadline == 1_080, "CPU1 deadline state")
         expect(cpu0Timer.nextDeadline == 150, "CPU1 rearm changed CPU0")
+    }
+
+    private static func handlesPhysicalTimerCounterRolloverAndBoundedCatchUp() {
+        TestHardware.reset()
+        var timer = GenericPhysicalTimer()
+        expect(!timer.start(periodTicks: 0), "zero timer period was accepted")
+        expect(
+            !timer.start(periodTicks: (UInt64.max >> 1) + 1),
+            "ambiguous timer period could trigger an interrupt storm"
+        )
+        expect(TestHardware.timerDeadlines[0] == 0,
+               "invalid timer periods programmed the hardware")
+
+        TestHardware.counterValues[0] = UInt64.max - 24
+        expect(timer.start(periodTicks: 10), "wrapping timer failed to start")
+        expect(timer.nextDeadline == UInt64.max - 14,
+               "initial wrapping timer deadline")
+
+        TestHardware.counterValues[0] = UInt64.max - 3
+        timer.rearmAfterInterrupt()
+        expect(
+            timer.nextDeadline == 5,
+            "timer catch-up mistook a post-wrap deadline for expired work"
+        )
+        expect(TestHardware.timerDeadlines[0] == 5,
+               "wrapped timer deadline was not committed to CVAL")
+
+        TestHardware.counterValues[0] = 6
+        timer.rearmAfterInterrupt()
+        expect(timer.nextDeadline == 15,
+               "timer did not continue normally after counter rollover")
+
+        TestHardware.counterValues[0] = 1_000
+        timer.rearmAfterInterrupt()
+        expect(timer.nextDeadline == 1_010,
+               "long-masked timer catch-up was not explicitly bounded")
     }
 
     private static func rejectsInvalidResourcesBeforeTouchingMMIO() {

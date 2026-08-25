@@ -1,6 +1,7 @@
 /// EL1 physical generic timer. Interrupt routing is owned by the GIC driver.
 struct GenericPhysicalTimer {
     private static let maximumCatchUpPeriods = 8
+    private static let maximumPeriodTicks = UInt64.max >> 1
 
     private(set) var periodTicks: UInt64 = 0
     private(set) var nextDeadline: UInt64 = 0
@@ -14,7 +15,9 @@ struct GenericPhysicalTimer {
     }
 
     mutating func start(periodTicks: UInt64) -> Bool {
-        guard periodTicks > 0 else { return false }
+        guard periodTicks > 0,
+              periodTicks <= Self.maximumPeriodTicks
+        else { return false }
         self.periodTicks = periodTicks
         nextDeadline = AArch64.counterValue &+ periodTicks
         isRunning = true
@@ -33,12 +36,12 @@ struct GenericPhysicalTimer {
         let now = AArch64.counterValue
         var deadline = nextDeadline &+ periodTicks
         var catchUpCount = 0
-        while deadline <= now,
+        while Self.hasReached(deadline: deadline, at: now),
               catchUpCount < Self.maximumCatchUpPeriods {
             deadline &+= periodTicks
             catchUpCount += 1
         }
-        if deadline <= now {
+        if Self.hasReached(deadline: deadline, at: now) {
             deadline = now &+ periodTicks
         }
         nextDeadline = deadline
@@ -50,5 +53,10 @@ struct GenericPhysicalTimer {
         isRunning = false
         periodTicks = 0
         nextDeadline = 0
+    }
+
+    @inline(__always)
+    private static func hasReached(deadline: UInt64, at now: UInt64) -> Bool {
+        now &- deadline <= maximumPeriodTicks
     }
 }
