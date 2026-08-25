@@ -11,6 +11,7 @@ import struct
 import subprocess
 import sys
 import time
+from typing import BinaryIO
 
 
 EXPECTED = [
@@ -45,6 +46,10 @@ TCP_FLAG_FIN = 0x01
 TCP_FLAG_SYN = 0x02
 TCP_FLAG_PUSH = 0x08
 TCP_FLAG_ACKNOWLEDGEMENT = 0x10
+DNS_SERVER_PORT = 53
+DNS_HOSTNAME = b"swiftos.test"
+DNS_ANSWER_IPV4 = bytes((203, 0, 113, 9))
+DNS_RESOLVED_MARKER = b"SWIFTOS:DNS_RESOLVED=0x00000000cb007109"
 PERSISTENCE_DELAY_SECONDS = 0.15
 
 
@@ -167,12 +172,16 @@ class RawEthernetPeer:
     def __init__(
         self,
         connection: socket.socket,
+        monitor_input: BinaryIO | None = None,
         lease_seconds: int = 3600,
         require_lease_renewal: bool = False,
+        require_dns: bool = False,
     ) -> None:
         self.connection = connection
+        self.monitor_input = monitor_input
         self.lease_seconds = lease_seconds
         self.require_lease_renewal = require_lease_renewal
+        self.require_dns = require_dns
         self.pending = bytearray()
         self.transaction_identifier: bytes | None = None
         self.discover_count = 0
@@ -185,11 +194,21 @@ class RawEthernetPeer:
         self.tcp_host_next_sequence = TCP_HOST_INITIAL_SEQUENCE
         self.tcp_echo_count = 0
         self.tcp_closed = False
+        self.dns_query_count = 0
+        self.dns_command_sent = False
+        self.dns_marker_seen = False
         self.echo_replies: list[int] = []
         self.next_echo_at: float | None = None
         self.next_echo_sequence: int | None = None
         self.ready_observed = False
         self.completed = False
+
+    def observe_serial(self, transcript: bytes) -> None:
+        if DNS_RESOLVED_MARKER in transcript:
+            if not self.require_dns or self.dns_query_count != 1:
+                raise AssertionError("unexpected DNS resolution marker was emitted")
+            self.dns_marker_seen = True
+            self.complete_if_ready()
 
     def consume(self, chunk: bytes) -> None:
         self.pending.extend(chunk)
@@ -311,6 +330,15 @@ class RawEthernetPeer:
                 destination_ipv4,
                 datagram,
             )
+        elif destination_port == DNS_SERVER_PORT:
+            self.handle_dns_query(
+                destination_mac,
+                source_ipv4,
+                destination_ipv4,
+                source_port,
+                checksum,
+                datagram[8:],
+            )
         elif source_port == UDP_ECHO_PORT:
             if (
                 not self.ready_observed
@@ -329,6 +357,61 @@ class RawEthernetPeer:
                 )
             self.udp_echo_count += 1
             self.complete_if_ready()
+
+    def handle_dns_query(
+        self,
+        destination_mac: bytes,
+        source_ipv4: bytes,
+        destination_ipv4: bytes,
+        source_port: int,
+        checksum: int,
+        query: bytes,
+    ) -> None:
+        if (
+            not self.require_dns
+            or not self.dns_command_sent
+            or self.dns_query_count != 0
+            or destination_mac != HOST_MAC
+            or source_ipv4 != GUEST_IPV4
+            or destination_ipv4 != HOST_IPV4
+            or source_port < 49152
+            or checksum == 0
+            or len(query) < 12
+        ):
+            raise AssertionError("guest DNS query has an invalid endpoint or checksum")
+        transaction, flags, questions, answers, authorities, additionals = (
+            struct.unpack_from("!HHHHHH", query)
+        )
+        expected_question = (
+            b"\x07swiftos\x04test\x00"
+            + struct.pack("!HH", 1, 1)
+        )
+        if (
+            flags != 0x0100
+            or (questions, answers, authorities, additionals) != (1, 0, 0, 0)
+            or query[12:] != expected_question
+        ):
+            raise AssertionError("guest DNS query does not ask for exactly swiftos.test A/IN")
+        self.dns_query_count += 1
+        response = struct.pack("!HHHHHH", transaction, 0x8180, 1, 1, 0, 0)
+        response += expected_question
+        response += b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 60, 4)
+        response += DNS_ANSWER_IPV4
+        datagram = udp_datagram(
+            HOST_IPV4,
+            GUEST_IPV4,
+            DNS_SERVER_PORT,
+            source_port,
+            response,
+        )
+        packet = ipv4_packet(
+            HOST_IPV4,
+            GUEST_IPV4,
+            protocol=17,
+            payload=datagram,
+            identification=0xD053,
+        )
+        self.send(ethernet_frame(GUEST_MAC, ETHERTYPE_IPV4, packet))
 
     def handle_tcp_segment(
         self,
@@ -647,6 +730,12 @@ class RawEthernetPeer:
         self.send_udp_echo_probes()
         self.send_echo_request(sequence=1)
         self.start_tcp_echo()
+        if self.require_dns:
+            if self.dns_command_sent or self.monitor_input is None:
+                raise AssertionError("DNS monitor command has no exclusive serial input")
+            self.dns_command_sent = True
+            self.monitor_input.write(b"DNS " + DNS_HOSTNAME + b"\n")
+            self.monitor_input.flush()
 
     def send_udp_echo_probes(self) -> None:
         off_subnet_ipv4 = bytes((10, 45, 0, 2))
@@ -754,6 +843,10 @@ class RawEthernetPeer:
     def complete_if_ready(self) -> None:
         if self.udp_echo_count != 1 or self.tcp_echo_count != 1 or not self.tcp_closed:
             return
+        if self.require_dns and (
+            self.dns_query_count != 1 or not self.dns_marker_seen
+        ):
+            return
         if self.require_lease_renewal:
             self.completed = (
                 self.renewal_request_count == 1
@@ -833,6 +926,7 @@ def boot_with_raw_ethernet_peer(
     cpu_count: int,
     mergeable_receive_buffers: bool = True,
     require_lease_renewal: bool = False,
+    require_dns: bool = False,
 ) -> bytes:
     connection, qemu_connection = socket.socketpair()
     network_device = "virtio-net-device,netdev=swiftosnet,mac=52:54:00:12:34:56"
@@ -858,6 +952,7 @@ def boot_with_raw_ethernet_peer(
     try:
         process = subprocess.Popen(
             command,
+            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=False,
@@ -869,8 +964,10 @@ def boot_with_raw_ethernet_peer(
 
     peer = RawEthernetPeer(
         connection,
+        monitor_input=process.stdin,
         lease_seconds=2 if require_lease_renewal else 3600,
         require_lease_renewal=require_lease_renewal,
+        require_dns=require_dns,
     )
     deadline = time.monotonic() + timeout
     chunks: list[bytes] = []
@@ -906,6 +1003,7 @@ def boot_with_raw_ethernet_peer(
                         )
                     if b"SWIFTOS:READY" in transcript:
                         peer.observe_ready()
+                    peer.observe_serial(transcript)
                 else:
                     chunk = connection.recv(65536)
                     if not chunk:
@@ -920,6 +1018,7 @@ def boot_with_raw_ethernet_peer(
                 f"renewals={peer.renewal_request_count}, "
                 f"ARP replies={peer.arp_reply_count}, UDP echoes={peer.udp_echo_count}, "
                 f"TCP phase={peer.tcp_phase}, TCP echoes={peer.tcp_echo_count}, "
+                f"DNS queries={peer.dns_query_count}, DNS marker={peer.dns_marker_seen}, "
                 f"ICMP replies={peer.echo_replies!r}\n"
                 + transcript.decode("utf-8", errors="replace")
             )
@@ -971,12 +1070,24 @@ def main() -> int:
     try:
         transcript = boot_with_user_network(qemu, kernel, arguments.timeout)
         validate(transcript)
+        dns_verified = False
         for cpu_count in arguments.cpus:
+            verify_dns = cpu_count == 1 and not dns_verified
             boot_with_raw_ethernet_peer(
                 qemu,
                 kernel,
                 arguments.timeout,
                 cpu_count,
+                require_dns=verify_dns,
+            )
+            dns_verified = dns_verified or verify_dns
+        if not dns_verified:
+            boot_with_raw_ethernet_peer(
+                qemu,
+                kernel,
+                arguments.timeout,
+                1,
+                require_dns=True,
             )
         boot_with_raw_ethernet_peer(
             qemu,
@@ -998,8 +1109,8 @@ def main() -> int:
     cpu_configurations = ", ".join(str(count) for count in arguments.cpus)
     print(
         "VirtIO network smoke: deterministic DHCP, post-READY ARP, checked "
-        f"UDP/TCP echo and persistent ICMP ({cpu_configurations} CPUs), modern "
-        "single-buffer RX, and "
+        f"UDP/TCP echo and persistent ICMP ({cpu_configurations} CPUs), live "
+        "DNS resolution, modern single-buffer RX, and "
         "a renewed two-second DHCP lease passed"
     )
     return 0
