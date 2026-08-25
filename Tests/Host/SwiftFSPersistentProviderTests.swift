@@ -90,6 +90,7 @@ struct SwiftFSPersistentProviderTests {
         renamesAndRemovesWithHierarchySafety()
         rejectsCapacityAndOffsetOverflow()
         boundsSparseSnapshotValidationReads()
+        boundsSparseLookupAndAllocationReads()
         reusesIdenticalInactiveMetadataBlocks()
         reusesUnchangedNeighboringFileDataBlocks()
         elidesIdenticalWritesWithoutWeakeningMutationSemantics()
@@ -99,7 +100,7 @@ struct SwiftFSPersistentProviderTests {
         publishesOnlyAfterSnapshotSynchronization()
         recoversTheOlderCommittedSnapshot()
         rejectsCorruptMediaWithoutAValidSnapshot()
-        print("SwiftFS persistent provider host tests: 16 groups passed")
+        print("SwiftFS persistent provider host tests: 17 groups passed")
     }
 
     private static func validatesLayoutAndFormattingBounds() {
@@ -499,6 +500,117 @@ struct SwiftFSPersistentProviderTests {
         )
     }
 
+    private static func boundsSparseLookupAndAllocationReads() {
+        let nodeCapacity: UInt32 = 64
+        let device = formattedDevice(
+            volumeID: 37,
+            nodeCapacity: nodeCapacity,
+            blockCount: 192
+        )
+        let layout = SwiftFSLayout(
+            geometry: device.geometry,
+            nodeCapacity: nodeCapacity
+        )!
+        withScratch { scratch in
+            var provider = requireMounted(device, volumeID: 37, scratch: scratch)
+            device.readCount = 0
+            withName("missing") { name in
+                guard case .failure(.notFound) = provider.lookup(
+                    parent: provider.rootNodeIdentifier,
+                    name: name
+                ) else { fail("empty root missing lookup unexpectedly succeeded") }
+            }
+            expect(
+                device.readCount == 1,
+                "empty-directory lookup scanned the known empty node tail"
+            )
+
+            device.events.removeAll(keepingCapacity: true)
+            device.failReadBlock = layout.metadataBank1StartBlock
+            withName("interrupted") { name in
+                guard case .failure(.provider(.ioFailure)) = provider.create(
+                    parent: provider.rootNodeIdentifier,
+                    name: name,
+                    kind: .regularFile,
+                    timestamp: timestamp(92)
+                ) else { fail("failed allocation fixture unexpectedly committed") }
+            }
+            expect(
+                device.events.isEmpty,
+                "failed allocation hint fixture modified media"
+            )
+            device.failReadBlock = nil
+
+            device.readCount = 0
+            let first = create(
+                &provider,
+                parent: provider.rootNodeIdentifier,
+                name: "first",
+                kind: .regularFile,
+                second: 93
+            )
+            expect(
+                first.localValue & 0x7ff == 2,
+                "failed allocation advanced the committed first-free hint"
+            )
+            expect(
+                device.readCount == 130,
+                "first sparse allocation scanned the empty metadata tail"
+            )
+
+            device.readCount = 0
+            let second = create(
+                &provider,
+                parent: provider.rootNodeIdentifier,
+                name: "second",
+                kind: .regularFile,
+                second: 94
+            )
+            expect(
+                second.localValue & 0x7ff == 3,
+                "second sparse allocation skipped its first free slot"
+            )
+            expect(
+                device.readCount == 131,
+                "second sparse allocation scanned unused node slots"
+            )
+
+            device.readCount = 0
+            withName("absent") { name in
+                guard case .failure(.notFound) = provider.lookup(
+                    parent: provider.rootNodeIdentifier,
+                    name: name
+                ) else { fail("sparse missing lookup unexpectedly succeeded") }
+            }
+            expect(
+                device.readCount == 3,
+                "sparse lookup reread known-empty node capacity"
+            )
+
+            remove(
+                &provider,
+                parent: provider.rootNodeIdentifier,
+                name: "first",
+                second: 95
+            )
+            let reused = create(
+                &provider,
+                parent: provider.rootNodeIdentifier,
+                name: "reused",
+                kind: .regularFile,
+                second: 96
+            )
+            expect(
+                reused.localValue & 0x7ff == 2,
+                "removal did not return its earliest free allocation hint"
+            )
+            print(
+                "SwiftFS sparse lookup: 1 empty-directory read / 3 reads for "
+                    + "2 children instead of \(nodeCapacity)"
+            )
+        }
+    }
+
     private static func reusesIdenticalInactiveMetadataBlocks() {
         let nodeCapacity: UInt32 = 32
         let device = formattedDevice(
@@ -542,7 +654,7 @@ struct SwiftFSPersistentProviderTests {
             )
             expect(publicationWrites == 1, "metadata commit publication changed")
             expect(
-                device.readCount - readsBeforeMutation == 98,
+                device.readCount - readsBeforeMutation == 66,
                 "metadata reuse changed the bounded comparison-read budget"
             )
             print(

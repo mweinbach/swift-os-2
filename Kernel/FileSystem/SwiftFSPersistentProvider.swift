@@ -94,6 +94,8 @@ struct SwiftFSPersistentProvider<Device: BlockDevice>: VFSNodeProvider {
     let layout: SwiftFSLayout
     private var sequence: UInt64
     private var activeBank: UInt8
+    private var highestOccupiedSlot: UInt32
+    private var firstFreeSlotHint: UInt32?
     private let scratchBase: UnsafeMutableRawPointer
     private(set) var isAvailable = true
 
@@ -248,6 +250,8 @@ struct SwiftFSPersistentProvider<Device: BlockDevice>: VFSNodeProvider {
             layout: newest.layout,
             sequence: newest.sequence,
             activeBank: newest.activeBank,
+            highestOccupiedSlot: newest.layout.nodeCapacity,
+            firstFreeSlotHint: SwiftFSOnDisk.rootSlot + 1,
             scratchBase: scratch.baseAddress!,
             isAvailable: true
         )
@@ -273,13 +277,26 @@ struct SwiftFSPersistentProvider<Device: BlockDevice>: VFSNodeProvider {
         device: Device,
         superblock: SwiftFSSuperblock,
         accessMode: SwiftFSAccessMode,
-        scratch: UnsafeMutableRawBufferPointer
+        scratch: UnsafeMutableRawBufferPointer,
+        highestOccupiedSlot: UInt32? = nil,
+        firstFreeSlotHint: UInt32? = nil
     ) -> Self? {
         guard scratchBuffers(
                   scratch,
                   blockByteCount: superblock.layout.logicalBlockByteCount
               ) != nil
         else { return nil }
+        let knownHighestSlot = highestOccupiedSlot
+            ?? superblock.layout.nodeCapacity
+        guard knownHighestSlot >= SwiftFSOnDisk.rootSlot,
+              knownHighestSlot <= superblock.layout.nodeCapacity
+        else { return nil }
+        if let firstFreeSlotHint {
+            guard firstFreeSlotHint > SwiftFSOnDisk.rootSlot,
+                  firstFreeSlotHint <= superblock.layout.nodeCapacity,
+                  firstFreeSlotHint <= knownHighestSlot + 1
+            else { return nil }
+        }
         return Self(
             device: device,
             volumeIdentifier: superblock.volumeIdentifier,
@@ -287,6 +304,8 @@ struct SwiftFSPersistentProvider<Device: BlockDevice>: VFSNodeProvider {
             layout: superblock.layout,
             sequence: superblock.sequence,
             activeBank: superblock.activeBank,
+            highestOccupiedSlot: knownHighestSlot,
+            firstFreeSlotHint: firstFreeSlotHint ?? SwiftFSOnDisk.rootSlot + 1,
             scratchBase: scratch.baseAddress!,
             isAvailable: true
         )
@@ -379,7 +398,7 @@ struct SwiftFSPersistentProvider<Device: BlockDevice>: VFSNodeProvider {
             nextSlot = decoded.nextSlot
         }
 
-        while nextSlot <= layout.nodeCapacity {
+        while nextSlot <= highestOccupiedSlot {
             let slot = nextSlot
             nextSlot += 1
             switch loadNode(slot: slot, into: ioScratch) {
@@ -883,6 +902,7 @@ private extension SwiftFSPersistentProvider {
     mutating func validateActiveSnapshot() -> Bool {
         var packedDataBlock: UInt64 = 0
         var highestOccupiedSlot: UInt32 = 0
+        var firstFreeSlot: UInt32?
         var slot: UInt32 = 1
         while slot <= layout.nodeCapacity {
             switch loadNode(slot: slot, into: auxiliaryScratch) {
@@ -890,6 +910,7 @@ private extension SwiftFSPersistentProvider {
                 return false
             case .empty:
                 if slot == SwiftFSOnDisk.rootSlot { return false }
+                if firstFreeSlot == nil { firstFreeSlot = slot }
             case .node(let record):
                 guard nodeIdentifier(for: record) != nil else { return false }
                 highestOccupiedSlot = slot
@@ -982,6 +1003,8 @@ private extension SwiftFSPersistentProvider {
             }
             slot += 1
         }
+        self.highestOccupiedSlot = highestOccupiedSlot
+        firstFreeSlotHint = firstFreeSlot
         isAvailable = true
         return true
     }
@@ -1037,7 +1060,7 @@ private extension SwiftFSPersistentProvider {
         into buffer: UnsafeMutableRawBufferPointer
     ) -> SwiftFSChildSearchResult {
         var slot: UInt32 = 2
-        while slot <= layout.nodeCapacity {
+        while slot <= highestOccupiedSlot {
             switch loadNode(slot: slot, into: buffer) {
             case .empty:
                 break
@@ -1073,8 +1096,8 @@ private extension SwiftFSPersistentProvider {
     }
 
     mutating func firstFreeSlot() -> SwiftFSFreeSlotResult {
-        var slot: UInt32 = 2
-        while slot <= layout.nodeCapacity {
+        guard var slot = firstFreeSlotHint else { return .full }
+        while slot <= highestOccupiedSlot {
             switch loadNode(slot: slot, into: ioScratch) {
             case .empty:
                 return .slot(slot)
@@ -1085,12 +1108,13 @@ private extension SwiftFSPersistentProvider {
             }
             slot += 1
         }
-        return .full
+        guard slot <= layout.nodeCapacity else { return .full }
+        return .slot(slot)
     }
 
     mutating func directoryHasChildren(_ directorySlot: UInt32) -> Bool? {
         var slot: UInt32 = 2
-        while slot <= layout.nodeCapacity {
+        while slot <= highestOccupiedSlot {
             switch loadNode(slot: slot, into: ioScratch) {
             case .node(let record):
                 if record.parentSlot == directorySlot { return true }
@@ -1459,6 +1483,18 @@ private extension SwiftFSPersistentProvider {
         }
         activeBank = targetBank
         sequence = newSequence
+        switch mutation {
+        case .create(let slot, _, _, _, _):
+            if slot > highestOccupiedSlot { highestOccupiedSlot = slot }
+            firstFreeSlotHint = slot < layout.nodeCapacity ? slot + 1 : nil
+        case .remove(let slot, _, _):
+            if firstFreeSlotHint == nil || slot < firstFreeSlotHint! {
+                firstFreeSlotHint = slot
+            }
+            if slot == highestOccupiedSlot { highestOccupiedSlot = slot - 1 }
+        case .rename, .write:
+            break
+        }
         return .completed
     }
 
