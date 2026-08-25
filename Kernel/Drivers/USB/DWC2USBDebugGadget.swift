@@ -487,6 +487,30 @@ struct DWC2USBDebugGadget<Registers: DWC2RegisterAccess> {
             event = .enumerated(controller.busSpeed)
         }
 
+        // The snapshot predates every SETUP we are about to pop. Consume its
+        // EP0 completion against the old transfer first; otherwise a host
+        // retry can make that stale completion commit a newer SET_ADDRESS or
+        // SET_CONFIGURATION before the replacement status stage executes.
+        if snapshot.hasInEndpointInterrupt(0) {
+            serviceFaultReason = .endpointZero
+            serviceReceiveStatus = 0
+            guard let interrupt = controller.endpointInterruptStatus(
+                      endpoint: 0,
+                      directionIn: true
+                  )
+            else { return fail() }
+            controller.acknowledgeEndpointInterrupts(
+                endpoint: 0,
+                directionIn: true,
+                mask: interrupt
+            )
+            if interrupt & DWC2CoreBits.endpointTransferComplete != 0,
+               let completionEvent = completeEndpointZeroIn(),
+               completionEvent != .none {
+                event = completionEvent
+            }
+        }
+
         if snapshot.hasReceiveFIFOEntry {
             // RXFLVL is a FIFO-not-empty indication. Drain a bounded batch so
             // host retries cannot strand SETUP state across long cooperative
@@ -527,26 +551,6 @@ struct DWC2USBDebugGadget<Registers: DWC2RegisterAccess> {
                         event = receiveEvent
                     }
                 }
-            }
-        }
-
-        if snapshot.hasInEndpointInterrupt(0) {
-            serviceFaultReason = .endpointZero
-            serviceReceiveStatus = 0
-            guard let interrupt = controller.endpointInterruptStatus(
-                      endpoint: 0,
-                      directionIn: true
-                  )
-            else { return fail() }
-            controller.acknowledgeEndpointInterrupts(
-                endpoint: 0,
-                directionIn: true,
-                mask: interrupt
-            )
-            if interrupt & DWC2CoreBits.endpointTransferComplete != 0,
-               let completionEvent = completeEndpointZeroIn(),
-               completionEvent != .none {
-                event = completionEvent
             }
         }
 

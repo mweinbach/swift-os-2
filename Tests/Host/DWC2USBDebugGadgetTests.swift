@@ -256,6 +256,10 @@ struct DWC2USBDebugGadgetTests {
                     bank: bank,
                     gadget: &gadget
                 )
+                ignoresSupersededEndpointZeroCompletion(
+                    bank: bank,
+                    gadget: &gadget
+                )
                 requestFullConfigurationDescriptor(
                     bank: bank,
                     gadget: &gadget
@@ -1036,6 +1040,104 @@ struct DWC2USBDebugGadgetTests {
             "superseded SETUP was executed instead of the newest request"
         )
 
+        completeEndpointZero(bank: bank, gadget: &gadget)
+        completeEndpointZeroOutStatus(bank: bank, gadget: &gadget)
+    }
+
+    private static func ignoresSupersededEndpointZeroCompletion(
+        bank: USBDebugGadgetRegisterBank,
+        gadget: inout DWC2USBDebugGadget<USBDebugGadgetTestRegisters>
+    ) {
+        injectSetup(
+            [0x80, USBStandardRequest.getDescriptor, 0,
+             USBDescriptorType.device, 0, 0, 18, 0],
+            bank: bank,
+            gadget: &gadget
+        )
+
+        let replacementAddress: UInt8 = 7
+        bank.loadReceiveData(
+            [0x00, USBStandardRequest.setAddress, replacementAddress,
+             0, 0, 0, 0, 0]
+        )
+        bank.injectReceiveStatus(
+            endpoint: 0,
+            packetStatus: .setupDataReceived,
+            byteCount: UInt16(USBSetupPacket.byteCount)
+        )
+        bank.injectReceiveStatus(
+            endpoint: 0,
+            packetStatus: .setupTransactionComplete,
+            byteCount: 0
+        )
+        bank.injectInCompletion(0)
+
+        expect(
+            gadget.service() == .none,
+            "superseded EP0 completion faulted the replacement SETUP"
+        )
+        let deviceConfiguration = Int(
+            DWC2RegisterLayout.deviceConfiguration / 4
+        )
+        expect(
+            bank.words[deviceConfiguration]
+                & DWC2CoreBits.deviceAddressMask == 0,
+            "superseded EP0 completion committed a newer SET_ADDRESS early"
+        )
+
+        bank.injectInCompletion(0)
+        expect(
+            gadget.service() == .none,
+            "replacement SET_ADDRESS status completion faulted"
+        )
+        expect(
+            bank.words[deviceConfiguration]
+                & DWC2CoreBits.deviceAddressMask
+                    == UInt32(replacementAddress) << 4,
+            "replacement SET_ADDRESS did not commit its own status stage"
+        )
+
+        let completedAddress: UInt8 = 9
+        injectSetup(
+            [0x00, USBStandardRequest.setAddress, completedAddress,
+             0, 0, 0, 0, 0],
+            bank: bank,
+            gadget: &gadget
+        )
+        bank.loadReceiveData(
+            [0x80, USBStandardRequest.getDescriptor, 0,
+             USBDescriptorType.device, 0, 0, 8, 0]
+        )
+        bank.injectReceiveStatus(
+            endpoint: 0,
+            packetStatus: .setupDataReceived,
+            byteCount: UInt16(USBSetupPacket.byteCount)
+        )
+        bank.injectReceiveStatus(
+            endpoint: 0,
+            packetStatus: .setupTransactionComplete,
+            byteCount: 0
+        )
+        bank.injectInCompletion(0)
+
+        expect(
+            gadget.service() == .none,
+            "completed SET_ADDRESS plus a newer SETUP faulted"
+        )
+        expect(
+            bank.words[deviceConfiguration]
+                & DWC2CoreBits.deviceAddressMask
+                    == UInt32(completedAddress) << 4,
+            "completed SET_ADDRESS was discarded by a later SETUP"
+        )
+        let inputTransferSize = Int(
+            DWC2RegisterLayout.inEndpointTransferSize(0)! / 4
+        )
+        expect(
+            bank.words[inputTransferSize]
+                == DWC2TransferSize.endpoint0In(byteCount: 8),
+            "completed status was applied to the newer descriptor transfer"
+        )
         completeEndpointZero(bank: bank, gadget: &gadget)
         completeEndpointZeroOutStatus(bank: bank, gadget: &gadget)
     }
