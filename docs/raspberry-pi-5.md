@@ -654,15 +654,21 @@ Immediately after external PHY reset, a live MDIO bus can transiently report
 all-zero or all-one identifier words. Discovery retries complete identity
 pairs only within the architectural-counter deadline, caller poll budget, and
 independent 256-pair cap. A genuine absent PHY preserves its observed identity,
-and management-bus timeouts remain terminal. The configured port feeds the
-same allocation-free Ethernet II, ARP, IPv4, UDP, ICMP echo, and DHCPv4
-polling stack exercised by QEMU.
+and management-bus timeouts remain terminal. Before publishing or consuming
+either DMA ring, the driver independently validates the exact expected
+descriptor address, ownership, wrap, length, and control fields; a corrupt or
+concurrently mutated descriptor cannot redirect guest-memory reads or writes.
+The configured port feeds the same allocation-free Ethernet II, ARP, IPv4,
+UDP, TCP, ICMP echo, DHCPv4, and DNS polling stack exercised by QEMU. DHCP
+leases support bounded renewal/rebinding/expiration, the TCP/UDP diagnostic
+endpoints accept only owned on-link traffic, and `DNS <hostname>` explicitly
+requests an asynchronous lookup through the configured resolver.
 
 These board and PHY policies are verified with pinned-DTB and adversarial
 host-register tests, not physical Ethernet traffic. The latest physical Pi
 evidence stopped at RP1 SYS-clock preparation before PHY or GEM activity;
-Ethernet link establishment, DHCP, and frame exchange on a Raspberry Pi remain
-unverified.
+Ethernet link establishment, DHCP, TCP, DNS, and frame exchange on a Raspberry
+Pi remain unverified.
 
 ## USB-C diagnostic display
 

@@ -111,11 +111,13 @@ The verified QEMU path now includes:
    locally through a GL-backed VirGL device or captured as accelerated pixels;
    and
 10. a native modern VirtIO-MMIO Ethernet driver and allocation-free Ethernet II,
-    ARP, IPv4, UDP, ICMP echo, and DHCPv4 stack. CPU0 retains exclusive device
-    ownership and continues polling after boot in both the interactive monitor
-    and multicore EL0 runtime. A real QEMU peer verifies DHCP, post-boot ARP,
-    repeated ICMP replies, one- and four-CPU operation, and modern VirtIO
-    operation with mergeable receive buffers disabled.
+    ARP, IPv4, UDP, TCP, ICMP echo, DHCPv4, and DNS stack. CPU0 retains
+    exclusive device ownership and continues polling after boot in both the
+    interactive monitor and multicore EL0 runtime. A real QEMU peer verifies
+    lease acquisition and renewal, post-boot ARP, repeated ICMP, bounded UDP,
+    complete TCP handshake/data/FIN exchanges across sequence rollover, and a
+    monitor-triggered DNS lookup on one- and four-CPU guests, including modern
+    VirtIO operation with mergeable receive buffers disabled.
 
 The production graphics invariant is now strict: CPUs may update retained scene
 state, compute animation and damage, and compile backend-neutral command buffers,
@@ -173,6 +175,10 @@ make frame-smoke
 make animation-smoke
 make virtio-gpu-smoke
 make virtio-net-smoke
+make dhcp-host-test
+make tcp-host-test
+make dns-host-test
+make dns-service-host-test
 make virtio-input-smoke
 make virtio-block-swiftfs-smoke
 make smp-el0-smoke
@@ -192,11 +198,14 @@ an eight-CPU DT is deliberately capped at four managed CPUs. Use
 kernel monitor; type monitor commands in the terminal that launched QEMU, and
 PL011 input updates both serial output and the guest terminal window.
 `make virtio-net-smoke` first checks QEMU's user-mode DHCP path, then attaches a
-raw Ethernet peer that completes DHCP and proves ARP plus repeated ICMP traffic
-after the boot-ready marker on one and four CPUs. The same peer exercises a
-modern VirtIO device with mergeable receive buffers disabled. These are live
-QEMU network proofs; Raspberry Pi Ethernet link, DHCP, and traffic have not yet
-been physically verified.
+raw Ethernet peer that completes DHCP; renews a two-second lease with the exact
+unicast wire contract; exchanges ARP, repeated ICMP, and safe bounded UDP; and
+completes a checksummed TCP handshake, 512-byte transfer across sequence
+rollover, and graceful close on one and four CPUs. The single-CPU run also
+issues `DNS swiftos.test` through the monitor and resolves a real compressed
+DNS A-record response. Modern VirtIO devices without mergeable receive buffers
+run the same exchange. These are live QEMU proofs; Raspberry Pi Ethernet link,
+DHCP, DNS, TCP, and traffic have not yet been physically verified.
 `make virtio-gpu-smoke` removes ramfb and proves the same surface plus a later
 monitor update through a modern VirtIO-MMIO GPU scanout. This is a real guest
 2D display driver against QEMU's device model, but the pixels in this smoke are

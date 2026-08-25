@@ -116,11 +116,15 @@ unless a guest implementation and a repeatable test sit behind it.
   `+37/-19` motion, and left-button down/up after guest DMA decoding.
 - A native modern VirtIO-MMIO Ethernet transport with bounded split-ring DMA,
   single-owner CPU0 service, and an allocation-free Ethernet II, ARP, IPv4,
-  UDP, ICMP echo, and DHCPv4 stack. Single-CPU monitor and four-CPU EL0 paths
-  keep polling after startup. A raw-Ethernet QEMU peer completes DHCP, resolves
-  the guest with ARP, and receives repeated post-ready ICMP echo replies on
-  both topologies; modern devices with mergeable receive buffers disabled pass
-  the same wire-level exchange.
+  UDP, TCP, ICMP echo, DHCPv4, and DNS stack. Finite DHCP leases renew, rebind,
+  or expire against real counter deadlines; RFC option-overloaded BOOTP fields,
+  point-to-point prefixes, and spoof-resistant L2/L3 ownership are validated.
+  Single-CPU monitor and four-CPU EL0 paths keep polling after startup. A
+  raw-Ethernet QEMU peer proves lease renewal, ARP, repeated ICMP, safe 512-byte
+  UDP echo, and complete TCP handshake/512-byte echo/FIN across sequence
+  rollover on both topologies and without mergeable VirtIO receive buffers.
+  The interactive `DNS swiftos.test` command sends a real checked UDP A query
+  and resolves a compressed answer without allocations or retained RX pointers.
 - Backend-neutral accelerated file-manager state with fixed-capacity provider
   loading, stable copied names, stale-cookie restart, bounded truncation,
   pointer scaling and capture, focus/hit testing, scrolling, US keyboard
@@ -271,9 +275,11 @@ claimed, and the installed local QEMU cannot exercise the GL-backed branch.
    device-neutral-to-VirGL IR lowering, GPU-only session lifecycle/damage flush,
    accelerated file-manager scene/state/input routing, VFS path/mount/access/
    handle invariants, SwiftFS format/provider/crash recovery, EL0 file-service
-   dispatch, input ABI/queue/HID state machines, Ethernet/ARP/IPv4/UDP/ICMP
-   codecs, DHCP identity/routing policy, modern VirtIO Ethernet queue and
-   bootstrap invariants, Raspberry Pi GEM/RGMII/PHY/clock policy,
+   dispatch, input ABI/queue/HID state machines, Ethernet/ARP/IPv4/UDP/TCP/ICMP
+   codecs, bounded TCP state/retransmission/sequence policy, DHCP
+   identity/lease/option-overload/routing policy, DNS compression/CNAME/query
+   ownership and asynchronous endpoint policy, modern VirtIO Ethernet queue and
+   bootstrap invariants, Raspberry Pi GEM/RGMII/PHY/clock/DMA-ownership policy,
    VirtIO-input queue/configuration/translation, preemptive EL0 scheduling,
    PSCI topology, interrupt-parent and controller-cell resolution, per-CPU
    interrupt initialization/state isolation, and bounded SMP work publication;
@@ -286,8 +292,10 @@ claimed, and the installed local QEMU cannot exercise the GL-backed branch.
 6. interactive single-CPU monitor, exact ramfb rendering, bounded retained
    animation, modern VirtIO-MMIO GPU scanout/update, QMP-to-guest VirtIO
    keyboard/pointer, persistent VirtIO-block/SwiftFS remount, and raw-Ethernet
-   DHCP/ARP/repeated-ICMP smoke tests across one- and four-CPU topologies and
-   modern VirtIO without mergeable receive buffers;
+   DHCP acquisition/renewal, ARP, repeated ICMP, UDP reflection boundaries,
+   complete TCP handshake/data/FIN, and interactive DNS response smoke across
+   one- and four-CPU topologies and modern VirtIO without mergeable receive
+   buffers;
 7. four-CPU SMP/EL0 boots on GICv3 and GICv2 from both EL1 and EL2, requiring
    ordered evidence for owned memory, final tables, three online secondaries,
    two checked work results per secondary, deterministic checksums, unique
@@ -467,8 +475,9 @@ reported `PI_SIMPLE_FB_MISSING`, so no HDMI/display claim follows.
   mounts, a general system library, or broader user-data recovery tooling;
 - SMP/IRQ-driven VirtIO input service, RP1 PCIe/xHCI and USB-host HID input,
   entropy, and additional network drivers;
-- TCP, IPv6, DNS resolution, socket/syscall interfaces, encrypted transports,
-  and general userspace network services;
+- IPv6, IPv4 fragment reassembly, multicast subscription, general
+  socket/syscall interfaces, encrypted transports, and general userspace
+  network services;
 - hardware execution and captured-pixel validation of the VirtIO/VirGL path,
   sustained frame-scheduler/graphics-worker integration, native BCM2712 V3D VII
   MMU/command submission, HVS display lists and IOMMU integration,
