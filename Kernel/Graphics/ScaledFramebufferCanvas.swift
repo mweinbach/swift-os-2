@@ -32,16 +32,64 @@ struct ScaledFramebufferCanvas {
         color: PixelColor,
         thickness: Int = 1
     ) {
-        guard let physical = viewport.transformClipped(rectangle),
-              let physicalThickness = viewport.scaledLength(thickness),
-              physicalThickness > 0
+        guard rectangle.width > 0,
+              rectangle.height > 0,
+              thickness > 0
         else {
             return
         }
-        framebuffer.stroke(
-            physical,
-            color: color,
-            thickness: physicalThickness
+        let maximumThickness = rectangle.width < rectangle.height
+            ? rectangle.width
+            : rectangle.height
+        let boundedThickness = thickness < maximumThickness
+            ? thickness
+            : maximumThickness
+        let horizontalEnd = rectangle.x.addingReportingOverflow(
+            rectangle.width
+        )
+        let verticalEnd = rectangle.y.addingReportingOverflow(
+            rectangle.height
+        )
+        let endX = horizontalEnd.overflow ? Int.max : horizontalEnd.partialValue
+        let endY = verticalEnd.overflow ? Int.max : verticalEnd.partialValue
+
+        // Clip each original edge independently. Clipping the complete frame
+        // before stroking would invent a border wherever a display crops it.
+        fill(
+            Rectangle(
+                x: rectangle.x,
+                y: rectangle.y,
+                width: rectangle.width,
+                height: boundedThickness
+            ),
+            color: color
+        )
+        fill(
+            Rectangle(
+                x: rectangle.x,
+                y: endY - boundedThickness,
+                width: rectangle.width,
+                height: boundedThickness
+            ),
+            color: color
+        )
+        fill(
+            Rectangle(
+                x: rectangle.x,
+                y: rectangle.y,
+                width: boundedThickness,
+                height: rectangle.height
+            ),
+            color: color
+        )
+        fill(
+            Rectangle(
+                x: endX - boundedThickness,
+                y: rectangle.y,
+                width: boundedThickness,
+                height: rectangle.height
+            ),
+            color: color
         )
     }
 

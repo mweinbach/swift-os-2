@@ -9,7 +9,8 @@ struct DisplayViewportTests {
         testScaledFramebufferCanvas()
         testInvalidInputsAndOverflowSafety()
         testScaledBlendAndDamageMapping()
-        print("display viewport host tests: 8 groups passed")
+        testCroppedStrokesPreserveOriginalEdges()
+        print("display viewport host tests: 9 groups passed")
     }
 
     private static func testScaledBlendAndDamageMapping() {
@@ -298,6 +299,75 @@ struct DisplayViewportTests {
         expect(
             viewport.scaledLength(Int.max) == Int.max,
             "one-to-one maximum length"
+        )
+    }
+
+    private static func testCroppedStrokesPreserveOriginalEdges() {
+        let mode = requireMode(width: 8, height: 6)
+        guard let viewport = DisplayViewport(
+                  mode: mode,
+                  logicalWidth: 12,
+                  logicalHeight: 10
+              )
+        else {
+            fatalError("cropped stroke viewport rejected")
+        }
+        expect(viewport.origin.x == -2, "cropped stroke x origin")
+        expect(viewport.origin.y == -2, "cropped stroke y origin")
+
+        let pixels = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: 48)
+        pixels.initialize(repeating: PixelColor.wallpaper.xrgb)
+        defer {
+            pixels.deinitialize()
+            pixels.deallocate()
+        }
+        let framebuffer = LinearFramebuffer(
+            baseAddress: UInt(bitPattern: pixels.baseAddress!),
+            width: 8,
+            height: 6,
+            strideInPixels: 8
+        )
+        guard let canvas = ScaledFramebufferCanvas(
+                  framebuffer: framebuffer,
+                  viewport: viewport
+              )
+        else {
+            fatalError("cropped stroke canvas rejected")
+        }
+
+        canvas.stroke(
+            Rectangle(x: 0, y: 3, width: 8, height: 4),
+            color: .cyan
+        )
+        expect(pixels[8] == PixelColor.cyan.xrgb, "cropped stroke top edge")
+        expect(pixels[32] == PixelColor.cyan.xrgb, "cropped stroke bottom edge")
+        expect(pixels[21] == PixelColor.cyan.xrgb, "cropped stroke right edge")
+        expect(
+            pixels[16] == PixelColor.wallpaper.xrgb,
+            "offscreen left stroke became a false border at the crop edge"
+        )
+
+        canvas.clear(.wallpaper)
+        canvas.stroke(
+            Rectangle(x: 4, y: 3, width: 10, height: 4),
+            color: .green
+        )
+        expect(pixels[18] == PixelColor.green.xrgb, "cropped stroke left edge")
+        expect(
+            pixels[23] == PixelColor.wallpaper.xrgb,
+            "offscreen right stroke became a false border at the crop edge"
+        )
+
+        canvas.clear(.wallpaper)
+        canvas.stroke(
+            Rectangle(x: 4, y: 4, width: 2, height: 2),
+            color: .red,
+            thickness: Int.max
+        )
+        expect(
+            pixels[18] == PixelColor.red.xrgb
+                && pixels[27] == PixelColor.red.xrgb,
+            "oversized cropped stroke did not remain inside its original bounds"
         )
     }
 
