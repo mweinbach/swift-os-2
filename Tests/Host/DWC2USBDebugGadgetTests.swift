@@ -278,6 +278,10 @@ struct DWC2USBDebugGadgetTests {
                     bank: bank,
                     gadget: &gadget
                 )
+                stallsReservedSetupWithoutDisconnecting(
+                    bank: bank,
+                    gadget: &gadget
+                )
                 requestFullConfigurationDescriptor(
                     bank: bank,
                     gadget: &gadget
@@ -1513,6 +1517,95 @@ struct DWC2USBDebugGadgetTests {
             bank.words[outputTransferSize]
                 == DWC2TransferSize.endpoint0SetupReception,
             "zero-length descriptor did not rearm the next SETUP"
+        )
+    }
+
+    private static func stallsReservedSetupWithoutDisconnecting(
+        bank: USBDebugGadgetRegisterBank,
+        gadget: inout DWC2USBDebugGadget<USBDebugGadgetTestRegisters>
+    ) {
+        let fifoStatus = Int(
+            DWC2RegisterLayout.endpoint0TransmitFIFOStatus / 4
+        )
+        let inputControl = Int(
+            DWC2RegisterLayout.inEndpointControl(0)! / 4
+        )
+        let outputControl = Int(
+            DWC2RegisterLayout.outEndpointControl(0)! / 4
+        )
+        let inputTransferSize = Int(
+            DWC2RegisterLayout.inEndpointTransferSize(0)! / 4
+        )
+        let deviceConfiguration = Int(
+            DWC2RegisterLayout.deviceConfiguration / 4
+        )
+        let originalAddress = bank.words[deviceConfiguration]
+            & DWC2CoreBits.deviceAddressMask
+
+        bank.words[fifoStatus] = 64
+        injectSetup(
+            [0x00, USBStandardRequest.setAddress, 13, 0, 0, 0, 0, 0],
+            bank: bank,
+            gadget: &gadget
+        )
+        injectSetup(
+            [0xe0, 0xff, 0, 0, 0, 0, 0, 0],
+            bank: bank,
+            gadget: &gadget
+        )
+        expect(
+            gadget.state == .enumerated && gadget.lastServiceFault == nil,
+            "reserved SETUP request kind disconnected the USB gadget"
+        )
+        expect(
+            bank.words[inputControl] & DWC2CoreBits.endpointStall != 0
+                && bank.words[outputControl] & DWC2CoreBits.endpointStall != 0,
+            "reserved SETUP request kind did not protocol-stall endpoint zero"
+        )
+        expect(
+            bank.words[deviceConfiguration]
+                & DWC2CoreBits.deviceAddressMask == originalAddress,
+            "reserved SETUP committed the superseded deferred SET_ADDRESS"
+        )
+
+        bank.words[fifoStatus] = 1 << 16 | 64
+        injectSetup(
+            [0x84, USBStandardRequest.getStatus, 0, 0, 0, 0, 2, 0],
+            bank: bank,
+            gadget: &gadget
+        )
+        expect(
+            gadget.state == .enumerated,
+            "reserved SETUP recipient disconnected the USB gadget"
+        )
+        expect(
+            bank.words[inputControl] & DWC2CoreBits.endpointStall != 0
+                && bank.words[outputControl] & DWC2CoreBits.endpointStall != 0,
+            "reserved SETUP recipient did not protocol-stall endpoint zero"
+        )
+
+        injectSetup(
+            [0x80, USBStandardRequest.getDescriptor, 0,
+             USBDescriptorType.device, 0, 0, 8, 0],
+            bank: bank,
+            gadget: &gadget
+        )
+        expect(
+            bank.words[inputControl] & DWC2CoreBits.endpointStall == 0
+                && bank.words[outputControl] & DWC2CoreBits.endpointStall == 0,
+            "valid SETUP did not clear the preceding protocol stall"
+        )
+        expect(
+            bank.words[inputTransferSize]
+                == DWC2TransferSize.endpoint0In(byteCount: 8),
+            "valid descriptor did not recover after reserved SETUP packets"
+        )
+        completeEndpointZero(bank: bank, gadget: &gadget)
+        completeEndpointZeroOutStatus(bank: bank, gadget: &gadget)
+        expect(
+            bank.words[deviceConfiguration]
+                & DWC2CoreBits.deviceAddressMask == originalAddress,
+            "protocol-stall recovery applied a superseded SET_ADDRESS"
         )
     }
 

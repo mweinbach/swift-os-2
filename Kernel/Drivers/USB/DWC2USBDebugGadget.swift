@@ -800,6 +800,7 @@ struct DWC2USBDebugGadget<Registers: DWC2RegisterAccess> {
             }
             // USB control transfers are preempted by a newer SETUP packet.
             // Discard every staged action and retain only the newest request.
+            _ = controlEndpoint.completeStatusStage(succeeded: false)
             resetEndpointZeroTransaction()
             guard stageEndpointZeroReceiveBytes(copiedByteCount) else {
                 return fail()
@@ -819,7 +820,13 @@ struct DWC2USBDebugGadget<Registers: DWC2RegisterAccess> {
                     count: USBSetupPacket.byteCount
                 )
             )
-            guard let setup else { return fail() }
+            guard let setup else {
+                resetEndpointZeroReceiveState()
+                // Reserved request kinds and recipients are host-controlled
+                // protocol errors, not terminal controller failures. Stall
+                // only EP0 so the next valid SETUP can recover enumeration.
+                return performControlAction(.stall(.unsupportedRequestKind))
+            }
             resetEndpointZeroReceiveState()
             controller.clearEndpoint0Stall()
             endpointZeroRequestedByteCount = setup.length
