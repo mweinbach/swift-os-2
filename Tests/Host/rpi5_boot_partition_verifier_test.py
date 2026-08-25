@@ -229,6 +229,136 @@ def corrupt_kernel(image: Path, boot_start: int) -> None:
         target.write(bytes([original[0] ^ 0xFF]))
 
 
+def omit_manifest_entry(
+    image: Path,
+    boot_start: int,
+    omitted_path: str,
+) -> None:
+    sectors_per_cluster, _, _, _ = fat_geometry(image, boot_start)
+    root_offsets = root_directory_offsets(image, boot_start)
+    manifest_directory_offset: int | None = None
+    manifest_cluster: int | None = None
+    manifest_byte_count: int | None = None
+    with image.open("rb") as source:
+        for root_offset in root_offsets:
+            source.seek(root_offset)
+            root = source.read(sectors_per_cluster * 512)
+            for offset in range(0, len(root), 32):
+                entry = root[offset:offset + 32]
+                if entry[0] == 0:
+                    break
+                if entry[0:11] == b"SHA256~1   ":
+                    manifest_directory_offset = root_offset + offset
+                    manifest_cluster = (
+                        struct.unpack_from("<H", entry, 20)[0] << 16
+                        | struct.unpack_from("<H", entry, 26)[0]
+                    )
+                    manifest_byte_count = struct.unpack_from("<I", entry, 28)[0]
+                    break
+            if manifest_cluster is not None:
+                break
+    require(
+        manifest_directory_offset is not None
+            and manifest_cluster is not None
+            and manifest_byte_count is not None,
+        "SHA256SUMS fixture directory entry is missing",
+    )
+
+    manifest_offsets = cluster_offsets(image, boot_start, manifest_cluster)
+    cluster_bytes = sectors_per_cluster * 512
+    with image.open("r+b") as target:
+        chunks: list[bytes] = []
+        for offset in manifest_offsets:
+            target.seek(offset)
+            chunks.append(target.read(cluster_bytes))
+        manifest = b"".join(chunks)[:manifest_byte_count]
+        lines = manifest.splitlines(keepends=True)
+        retained = [
+            line for line in lines
+            if line.split(b"  ", 1)[1].rstrip(b"\r\n")
+                != omitted_path.encode("utf-8")
+        ]
+        require(len(retained) == len(lines) - 1,
+                "manifest fixture does not contain the omitted path")
+        rewritten = b"".join(retained)
+        require(
+            (len(rewritten) + cluster_bytes - 1) // cluster_bytes
+                == len(manifest_offsets),
+            "manifest fixture would change its FAT cluster-chain length",
+        )
+        padded = rewritten.ljust(len(manifest_offsets) * cluster_bytes, b"\0")
+        for index, offset in enumerate(manifest_offsets):
+            target.seek(offset)
+            target.write(padded[index * cluster_bytes:(index + 1) * cluster_bytes])
+        target.seek(manifest_directory_offset + 28)
+        target.write(struct.pack("<I", len(rewritten)))
+
+
+def rewrite_as_legacy_v1(image: Path) -> None:
+    with image.open("r+b") as target:
+        mbr = bytearray(target.read(512))
+        slot_a = bytearray(mbr[462:478])
+        data = bytes(mbr[494:510])
+        slot_a[0] = 0x80
+        mbr[446:510] = bytes(64)
+        mbr[446:462] = slot_a
+        mbr[462:478] = data
+        target.seek(0)
+        target.write(mbr)
+
+
+def set_selector_default_b(image: Path) -> None:
+    with image.open("r+b") as target:
+        mbr = target.read(512)
+        selector_start, _ = struct.unpack_from("<II", mbr, 454)
+        policy = (
+            b"[all]\ntryboot_a_b=1\nboot_partition=3\n"
+            b"[tryboot]\nboot_partition=2\n"
+        )
+        target.seek((selector_start + 15) * 512)
+        target.write(policy.ljust(512, b"\0"))
+
+
+def set_selector_commit_pending(image: Path) -> None:
+    with image.open("r+b") as target:
+        mbr = target.read(512)
+        data_start, _ = struct.unpack_from("<II", mbr, 502)
+        for replica in (0, 1):
+            offset = (data_start + replica) * 512 + 64
+            target.seek(offset)
+            record = bytearray(target.read(160))
+            require(len(record) == 160, "boot-control fixture is truncated")
+            require(record[25] == 1, "boot-control fixture does not confirm A")
+            record[24] = 4
+            record[26] = 2
+            record[27] = 1
+            confirmed_generation = struct.unpack_from("<Q", record, 32)[0]
+            struct.pack_into("<Q", record, 40, confirmed_generation + 1)
+            struct.pack_into("<Q", record, 48, 0x5357_4946_544F_5301)
+            slot_block_count = struct.unpack_from("<Q", record, 64)[0]
+            struct.pack_into("<Q", record, 56, slot_block_count)
+            record[104:136] = record[72:104]
+            struct.pack_into(
+                "<I",
+                record,
+                156,
+                zlib.crc32(record[:156]) & 0xFFFF_FFFF,
+            )
+            target.seek(offset)
+            target.write(record)
+
+
+def set_slot_hidden_sectors(
+    image: Path,
+    boot_start: int,
+    boot_sector: int,
+    hidden_sectors: int,
+) -> None:
+    with image.open("r+b") as target:
+        target.seek((boot_start + boot_sector) * 512 + 28)
+        target.write(struct.pack("<I", hidden_sectors))
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(
         prefix="swiftos-rpi5-boot-verifier-"
@@ -266,6 +396,90 @@ def main() -> int:
             "whole-media verifier lost location-specific BPB_HiddSec",
         )
 
+        wrong_selector = root / "selector-journal-disagreement.img"
+        shutil.copyfile(pristine, wrong_selector)
+        set_selector_default_b(wrong_selector)
+        selector_diagnostic = verify(wrong_selector, slot="a")
+        require(
+            selector_diagnostic["selected_slots"] == ["A"]
+                and selector_diagnostic["selector_policy"]
+                    ["matches_durable_state"] is False,
+            "slot-specific diagnostics rejected a recoverable selector mismatch",
+        )
+        error = verify(wrong_selector, should_succeed=False)
+        require(
+            "selector default disagrees with boot-control state" in error,
+            "whole-media verification accepted an unconfirmed selector target",
+        )
+        set_selector_commit_pending(wrong_selector)
+        pending_selector = verify(wrong_selector)
+        require(
+            pending_selector["selector_policy"]["phase"]
+                == "selector-commit-pending"
+                and pending_selector["selector_policy"]["confirmed_slot"] == "A"
+                and pending_selector["selector_policy"]["candidate_slot"] == "B"
+                and pending_selector["selector_policy"]["default_slot"] == "B"
+                and pending_selector["selector_policy"]
+                    ["matches_durable_state"] is True,
+            "a valid selector-commit crash snapshot was incorrectly rejected",
+        )
+
+        missing_kernel = root / "manifest-without-kernel.img"
+        shutil.copyfile(pristine, missing_kernel)
+        omit_manifest_entry(missing_kernel, boot_start, "kernel8.img")
+        omit_manifest_entry(missing_kernel, slot_b_start, "kernel8.img")
+        error = verify(missing_kernel, should_succeed=False)
+        require(
+            "required Pi 5 boot assets" in error and "kernel8.img" in error,
+            "whole-media verification accepted a manifest without its kernel",
+        )
+
+        missing_rescue_source = root / "manifest-without-rescue-source.img"
+        shutil.copyfile(pristine, missing_rescue_source)
+        omit_manifest_entry(
+            missing_rescue_source,
+            boot_start,
+            "RESCUE-CONFIG.txt",
+        )
+        omit_manifest_entry(
+            missing_rescue_source,
+            slot_b_start,
+            "RESCUE-CONFIG.txt",
+        )
+        error = verify(missing_rescue_source, should_succeed=False)
+        require(
+            "required A/B release assets" in error
+                and "RESCUE-CONFIG.txt" in error,
+            "A/B verification accepted a manifest without its rescue source",
+        )
+
+        legacy_v1 = root / "legacy-v1-without-rescue-source.img"
+        shutil.copyfile(pristine, legacy_v1)
+        omit_manifest_entry(legacy_v1, boot_start, "RESCUE-CONFIG.txt")
+        rewrite_as_legacy_v1(legacy_v1)
+        legacy_report = verify(legacy_v1)
+        require(
+            legacy_report["selected_slots"] == ["A"]
+                and "RESCUE-CONFIG.txt"
+                    not in legacy_report["required_files"],
+            "legacy v1 verification incorrectly required A/B release assets",
+        )
+
+        wrong_hidden = root / "wrong-hidden-sectors.img"
+        shutil.copyfile(pristine, wrong_hidden)
+        set_slot_hidden_sectors(wrong_hidden, boot_start, 6, slot_b_start)
+        error = verify(wrong_hidden, slot="a", should_succeed=False)
+        require(
+            "boot-sector replicas disagree" in error,
+            "A/B verification accepted a mismatched backup BPB_HiddSec",
+        )
+        set_slot_hidden_sectors(wrong_hidden, boot_start, 0, slot_b_start)
+        error = verify(wrong_hidden, slot="a", should_succeed=False)
+        require(
+            "not the SwiftOS FAT32 format" in error,
+            "A/B verification accepted BPB_HiddSec naming its peer slot",
+        )
+
         metadata = root / "host-metadata.img"
         shutil.copyfile(pristine, metadata)
         add_unrelated_host_metadata(metadata, boot_start)
@@ -291,6 +505,20 @@ def main() -> int:
                 "partition-image mode was not reported")
         require(partition_report["fat32"]["hidden_sectors"] == boot_start,
                 "partition capture lost its physical BPB_HiddSec evidence")
+
+        partition_without_rescue = root / "partition-without-rescue-source.img"
+        shutil.copyfile(partition, partition_without_rescue)
+        omit_manifest_entry(partition_without_rescue, 0, "RESCUE-CONFIG.txt")
+        partition_legacy_report = verify(
+            partition_without_rescue,
+            partition_image=True,
+            slot="a",
+        )
+        require(
+            "RESCUE-CONFIG.txt"
+                not in partition_legacy_report["required_files"],
+            "partition-only diagnostics incorrectly inferred a trusted A/B layout",
+        )
 
         corrupt = root / "corrupt-required-file.img"
         shutil.copyfile(pristine, corrupt)
@@ -336,7 +564,7 @@ def main() -> int:
             "boot verifier did not explicitly refuse legacy A/B media",
         )
 
-    print("Raspberry Pi 5 boot partition verifier: 7 groups passed")
+    print("Raspberry Pi 5 boot partition verifier: 14 groups passed")
     return 0
 
 

@@ -22,10 +22,57 @@ import build_rpi5_media as media
 import inspect_rpi5_persistent_log as source_io
 
 
+REQUIRED_PI5_BOOT_ASSETS = frozenset({
+    "config.txt",
+    "kernel8.img",
+    "bcm2712-rpi-5-b.dtb",
+    "overlays/dwc2.dtbo",
+})
+REQUIRED_AB_RELEASE_ASSETS = frozenset({
+    "BOOT-MANIFEST.txt",
+    "BUILD-METADATA.txt",
+    "MEDIA-LAYOUT.txt",
+    "RESCUE-CONFIG.txt",
+})
+
+
+def require_boot_manifest_assets(
+    result: dict[str, object],
+    *,
+    current_ab_release: bool,
+) -> None:
+    required_files = result["required_files"]
+    assert isinstance(required_files, dict)
+    missing_boot_assets = sorted(REQUIRED_PI5_BOOT_ASSETS - required_files.keys())
+    if missing_boot_assets:
+        raise media.MediaError(
+            "FAT32 SHA256SUMS omits required Pi 5 boot assets: "
+            + ", ".join(missing_boot_assets)
+        )
+    if current_ab_release:
+        missing_release_assets = sorted(
+            REQUIRED_AB_RELEASE_ASSETS - required_files.keys()
+        )
+        if missing_release_assets:
+            raise media.MediaError(
+                "FAT32 SHA256SUMS omits required A/B release assets: "
+                + ", ".join(missing_release_assets)
+            )
+    forbidden = sorted(
+        path for path in required_files
+        if media.is_forbidden_eeprom_update_name(Path(path).name)
+    )
+    if forbidden:
+        raise media.MediaError(
+            "FAT32 SHA256SUMS includes forbidden EEPROM updater: "
+            + ", ".join(forbidden)
+        )
+
+
 def require_current_ab_layout(
     image: source_io.BoundedReadOnlyMedia,
     layout: dict[str, dict[str, int | bool]],
-) -> None:
+) -> dict[str, object]:
     data = layout["data"]
     data_start = int(data["start_block"])
     data_count = int(data["block_count"])
@@ -73,6 +120,7 @@ def require_current_ab_layout(
         layout["slot_a"]["block_count"]
     ):
         raise media.MediaError("A/B boot-control state targets another layout")
+    return newest
 
 
 def read_mbr_boot_partitions(
@@ -82,6 +130,7 @@ def read_mbr_boot_partitions(
     list[dict[str, int | bool]],
     dict[str, dict[str, int | bool]],
     dict[str, int | bool] | None,
+    dict[str, object] | None,
 ]:
     mbr = media.read_exact(image, 0, media.SECTOR_SIZE, "MBR")
     if mbr[510:512] != b"\x55\xaa":
@@ -125,14 +174,18 @@ def read_mbr_boot_partitions(
 
     version, layout = media.classify_media_layout(entries)
     if version == "v1":
-        return entries, {"A": layout["boot"]}, None
-    require_current_ab_layout(image, layout)
+        return entries, {"A": layout["boot"]}, None, None
+    boot_control = require_current_ab_layout(image, layout)
     selector = layout["selector"]
-    media.FAT12SelectorVolume.read_autoboot(image, selector)
+    autoboot = media.FAT12SelectorVolume.read_autoboot(image, selector)
+    selector_default = "A" if autoboot == media.SELECTOR_AUTOBOOT_A else "B"
     return entries, {
         "A": layout["slot_a"],
         "B": layout["slot_b"],
-    }, selector
+    }, selector, {
+        "default_slot": selector_default,
+        "boot_control": boot_control,
+    }
 
 
 def verify_stream(
@@ -164,15 +217,31 @@ def verify_stream(
             }
         }
         selector = None
+        ab_state = None
         validate_hidden_sectors = False
         canonical_hidden_sectors = False
     else:
-        entries, slots, selector = read_mbr_boot_partitions(
+        entries, slots, selector, ab_state = read_mbr_boot_partitions(
             image,
             geometry.logical_block_count,
         )
         validate_hidden_sectors = True
         canonical_hidden_sectors = selector is not None
+
+    selector_matches_durable_state: bool | None = None
+    if ab_state is not None:
+        boot_control = ab_state["boot_control"]
+        assert isinstance(boot_control, dict)
+        allowed_defaults = {boot_control["confirmed_slot"]}
+        if boot_control["phase"] == "selector-commit-pending":
+            allowed_defaults.add(boot_control["candidate_slot"])
+        selector_matches_durable_state = (
+            ab_state["default_slot"] in allowed_defaults
+        )
+        if selected_slot == "both" and not selector_matches_durable_state:
+            raise media.MediaError(
+                "A/B selector default disagrees with boot-control state"
+            )
 
     requested = (
         sorted(slots)
@@ -189,6 +258,10 @@ def verify_stream(
             validate_hidden_sectors=validate_hidden_sectors,
             canonical_hidden_sectors=canonical_hidden_sectors,
             expected_manifest=expected_manifest,
+        )
+        require_boot_manifest_assets(
+            slot_results[slot],
+            current_ab_release=selector is not None,
         )
         slot_results[slot]["partition"] = slots[slot]
     if len(slot_results) == 2 and (
@@ -215,6 +288,16 @@ def verify_stream(
     result["boot_partition"] = slots[primary_slot]
     if selector is not None:
         result["selector_partition"] = selector
+        assert ab_state is not None
+        boot_control = ab_state["boot_control"]
+        assert isinstance(boot_control, dict)
+        result["selector_policy"] = {
+            "default_slot": ab_state["default_slot"],
+            "confirmed_slot": boot_control["confirmed_slot"],
+            "candidate_slot": boot_control["candidate_slot"],
+            "phase": boot_control["phase"],
+            "matches_durable_state": selector_matches_durable_state,
+        }
     return result
 
 
