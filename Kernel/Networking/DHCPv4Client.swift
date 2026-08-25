@@ -137,12 +137,28 @@ private enum DHCPv4ReplyDecodeResult {
     case rejected(DHCPv4ReceiveRejection)
 }
 
+private struct DHCPv4OptionFields {
+    var messageType: DHCPv4MessageType?
+    var subnetMask: IPv4Address?
+    var router: IPv4Address?
+    var domainNameServer: IPv4Address?
+    var serverIdentifier: IPv4Address?
+    var leaseDurationSeconds: UInt32?
+    var renewalTimeSeconds: UInt32?
+    var rebindingTimeSeconds: UInt32?
+    var overloadSelector: UInt8?
+}
+
 private enum DHCPv4Wire {
     static let bootRequest: UInt8 = 1
     static let bootReply: UInt8 = 2
     static let ethernetHardwareType: UInt8 = 1
     static let ethernetHardwareAddressLength: UInt8 = 6
     static let fixedHeaderByteCount = 236
+    static let serverNameOffset = 44
+    static let serverNameByteCount = 64
+    static let bootFileOffset = 108
+    static let bootFileByteCount = 128
     static let optionsOffset = 240
     static let minimumReplyByteCount = optionsOffset
     /// RFC 2131 clients accept at least 576-byte IP datagrams. A 300-byte
@@ -157,6 +173,7 @@ private enum DHCPv4Wire {
     static let optionDomainNameServer: UInt8 = 6
     static let optionRequestedAddress: UInt8 = 50
     static let optionLeaseTime: UInt8 = 51
+    static let optionOverload: UInt8 = 52
     static let optionMessageType: UInt8 = 53
     static let optionServerIdentifier: UInt8 = 54
     static let optionParameterRequestList: UInt8 = 55
@@ -205,110 +222,41 @@ private enum DHCPv4Wire {
             return .rejected(.invalidMagicCookie)
         }
 
-        var messageType: DHCPv4MessageType?
-        var subnetMask: IPv4Address?
-        var router: IPv4Address?
-        var domainNameServer: IPv4Address?
-        var serverIdentifier: IPv4Address?
-        var leaseDurationSeconds: UInt32?
-        var renewalTimeSeconds: UInt32?
-        var rebindingTimeSeconds: UInt32?
-        var offset = optionsOffset
-        var foundEnd = false
-
-        while offset < input.count {
-            let code = input[offset]
-            offset += 1
-            if code == optionPad { continue }
-            if code == optionEnd {
-                foundEnd = true
-                break
-            }
-            guard offset < input.count else {
-                return .rejected(.malformedOptions)
-            }
-            let length = Int(input[offset])
-            offset += 1
-            guard NetworkWire.contains(input, offset: offset, count: length)
-            else {
-                return .rejected(.malformedOptions)
-            }
-
-            switch code {
-            case optionMessageType:
-                guard length == 1,
-                      messageType == nil,
-                      let decoded = DHCPv4MessageType(rawValue: input[offset])
-                else {
-                    return .rejected(.malformedOptions)
-                }
-                messageType = decoded
-            case optionSubnetMask:
-                guard length == 4,
-                      subnetMask == nil,
-                      let decoded = IPv4Address.decode(from: input, at: offset)
-                else {
-                    return .rejected(.malformedOptions)
-                }
-                subnetMask = decoded
-            case optionRouter:
-                guard length >= 4,
-                      length & 3 == 0,
-                      router == nil,
-                      let decoded = IPv4Address.decode(from: input, at: offset)
-                else {
-                    return .rejected(.malformedOptions)
-                }
-                router = decoded
-            case optionDomainNameServer:
-                guard length >= 4,
-                      length & 3 == 0,
-                      domainNameServer == nil,
-                      let decoded = IPv4Address.decode(from: input, at: offset)
-                else {
-                    return .rejected(.malformedOptions)
-                }
-                domainNameServer = decoded
-            case optionServerIdentifier:
-                guard length == 4,
-                      serverIdentifier == nil,
-                      let decoded = IPv4Address.decode(from: input, at: offset)
-                else {
-                    return .rejected(.malformedOptions)
-                }
-                serverIdentifier = decoded
-            case optionLeaseTime:
-                guard length == 4,
-                      leaseDurationSeconds == nil,
-                      let decoded = NetworkWire.readUInt32BE(input, at: offset)
-                else {
-                    return .rejected(.malformedOptions)
-                }
-                leaseDurationSeconds = decoded
-            case optionRenewalTime:
-                guard length == 4,
-                      renewalTimeSeconds == nil,
-                      let decoded = NetworkWire.readUInt32BE(input, at: offset)
-                else {
-                    return .rejected(.malformedOptions)
-                }
-                renewalTimeSeconds = decoded
-            case optionRebindingTime:
-                guard length == 4,
-                      rebindingTimeSeconds == nil,
-                      let decoded = NetworkWire.readUInt32BE(input, at: offset)
-                else {
-                    return .rejected(.malformedOptions)
-                }
-                rebindingTimeSeconds = decoded
-            default:
-                break
-            }
-            offset += length
+        var options = DHCPv4OptionFields()
+        guard decodeOptions(
+            input,
+            offset: optionsOffset,
+            byteCount: input.count - optionsOffset,
+            allowsOverloadSelector: true,
+            into: &options
+        ) else {
+            return .rejected(.malformedOptions)
         }
-
-        guard foundEnd else { return .rejected(.malformedOptions) }
-        guard let messageType else {
+        if let overloadSelector = options.overloadSelector {
+            if overloadSelector & 1 != 0,
+               !decodeOptions(
+                   input,
+                   offset: bootFileOffset,
+                   byteCount: bootFileByteCount,
+                   allowsOverloadSelector: false,
+                   into: &options
+               )
+            {
+                return .rejected(.malformedOptions)
+            }
+            if overloadSelector & 2 != 0,
+               !decodeOptions(
+                   input,
+                   offset: serverNameOffset,
+                   byteCount: serverNameByteCount,
+                   allowsOverloadSelector: false,
+                   into: &options
+               )
+            {
+                return .rejected(.malformedOptions)
+            }
+        }
+        guard let messageType = options.messageType else {
             return .rejected(.missingMessageType)
         }
         return .decoded(
@@ -318,15 +266,128 @@ private enum DHCPv4Wire {
                 offeredAddress: offeredAddress,
                 relayAgentAddress: relayAgentAddress,
                 messageType: messageType,
-                subnetMask: subnetMask,
-                router: router,
-                domainNameServer: domainNameServer,
-                serverIdentifier: serverIdentifier,
-                leaseDurationSeconds: leaseDurationSeconds,
-                renewalTimeSeconds: renewalTimeSeconds,
-                rebindingTimeSeconds: rebindingTimeSeconds
+                subnetMask: options.subnetMask,
+                router: options.router,
+                domainNameServer: options.domainNameServer,
+                serverIdentifier: options.serverIdentifier,
+                leaseDurationSeconds: options.leaseDurationSeconds,
+                renewalTimeSeconds: options.renewalTimeSeconds,
+                rebindingTimeSeconds: options.rebindingTimeSeconds
             )
         )
+    }
+
+    private static func decodeOptions(
+        _ input: UnsafeRawBufferPointer,
+        offset startOffset: Int,
+        byteCount: Int,
+        allowsOverloadSelector: Bool,
+        into options: inout DHCPv4OptionFields
+    ) -> Bool {
+        guard NetworkWire.contains(input, offset: startOffset, count: byteCount)
+        else {
+            return false
+        }
+        var offset = startOffset
+        let endOffset = startOffset + byteCount
+        while offset < endOffset {
+            let code = input[offset]
+            offset += 1
+            if code == optionPad { continue }
+            if code == optionEnd { return true }
+
+            guard offset < endOffset else { return false }
+            let length = Int(input[offset])
+            offset += 1
+            guard length <= endOffset - offset,
+                  NetworkWire.contains(input, offset: offset, count: length)
+            else {
+                return false
+            }
+
+            switch code {
+            case optionOverload:
+                guard allowsOverloadSelector,
+                      length == 1,
+                      options.overloadSelector == nil,
+                      input[offset] >= 1,
+                      input[offset] <= 3
+                else {
+                    return false
+                }
+                options.overloadSelector = input[offset]
+            case optionMessageType:
+                guard length == 1,
+                      options.messageType == nil,
+                      let decoded = DHCPv4MessageType(rawValue: input[offset])
+                else {
+                    return false
+                }
+                options.messageType = decoded
+            case optionSubnetMask:
+                guard length == 4,
+                      options.subnetMask == nil,
+                      let decoded = IPv4Address.decode(from: input, at: offset)
+                else {
+                    return false
+                }
+                options.subnetMask = decoded
+            case optionRouter:
+                guard length >= 4,
+                      length & 3 == 0,
+                      options.router == nil,
+                      let decoded = IPv4Address.decode(from: input, at: offset)
+                else {
+                    return false
+                }
+                options.router = decoded
+            case optionDomainNameServer:
+                guard length >= 4,
+                      length & 3 == 0,
+                      options.domainNameServer == nil,
+                      let decoded = IPv4Address.decode(from: input, at: offset)
+                else {
+                    return false
+                }
+                options.domainNameServer = decoded
+            case optionServerIdentifier:
+                guard length == 4,
+                      options.serverIdentifier == nil,
+                      let decoded = IPv4Address.decode(from: input, at: offset)
+                else {
+                    return false
+                }
+                options.serverIdentifier = decoded
+            case optionLeaseTime:
+                guard length == 4,
+                      options.leaseDurationSeconds == nil,
+                      let decoded = NetworkWire.readUInt32BE(input, at: offset)
+                else {
+                    return false
+                }
+                options.leaseDurationSeconds = decoded
+            case optionRenewalTime:
+                guard length == 4,
+                      options.renewalTimeSeconds == nil,
+                      let decoded = NetworkWire.readUInt32BE(input, at: offset)
+                else {
+                    return false
+                }
+                options.renewalTimeSeconds = decoded
+            case optionRebindingTime:
+                guard length == 4,
+                      options.rebindingTimeSeconds == nil,
+                      let decoded = NetworkWire.readUInt32BE(input, at: offset)
+                else {
+                    return false
+                }
+                options.rebindingTimeSeconds = decoded
+            default:
+                break
+            }
+            offset += length
+        }
+        return false
     }
 
     static func encodeClientPacket(
