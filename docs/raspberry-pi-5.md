@@ -586,11 +586,14 @@ accounting for every reported byte with no overflow, alias, or truncation.
 ## Early serial: BCM2712 UART10 only
 
 The only early-debug route is the PL011-compatible UART10 on Raspberry Pi 5's
-dedicated three-pin debug connector. Until alias/stdout-path resolution lands,
-Pi discovery enumerates enabled PL011 resources, translates them through DT
+dedicated three-pin debug connector. Pi discovery resolves the firmware
+`/chosen/stdout-path`, including `/aliases` indirection and optional UART
+settings, validates the selected enabled PL011 node, translates its DT
 `ranges`, and accepts only the UART10 physical address `0x107d001000` with a
-sufficient register span. The actual pinned firmware-DTB probe enforces that
-translation rather than selecting the first PL011 node.
+sufficient register span. A genuinely absent `stdout-path` permits the bounded
+legacy UART10 search; a present malformed, unresolved, disabled, or mismatched
+selection fails closed. The pinned firmware-DTB probe and adversarial host
+fixtures enforce this distinction.
 
 `enable_uart=1` and `uart_2ndstage=1` are explicit boot preconditions. The
 current PL011 driver does not program UART10 clocks, baud, pinmux, or control
@@ -636,6 +639,30 @@ clock preparation. One complete marker group is emitted in stage order for each
 attempted clock, following one shared SYS/PLL snapshot group, so a successful
 SYS fallback remains visible after later stages without repeating immutable
 snapshot data.
+
+## RP1 Ethernet: bounded GEM, RGMII, and PHY bring-up
+
+The Pi Ethernet path discovers the Cadence GEM controller and its required
+RP1 clock, reset, GPIO, and DMA resources from the firmware Device Tree. It
+configures the GEM interface for RGMII and its internal DMA data bus for the
+RP1's 64-bit width before starting Clause 22 PHY management. For the detected
+Broadcom BCM54213/BCM54210 family it enables the PHY's internal receive and
+transmit RGMII clock delays with bounded shadow-register read/modify/write;
+unrelated PHYs do not receive those Broadcom-specific writes.
+
+Immediately after external PHY reset, a live MDIO bus can transiently report
+all-zero or all-one identifier words. Discovery retries complete identity
+pairs only within the architectural-counter deadline, caller poll budget, and
+independent 256-pair cap. A genuine absent PHY preserves its observed identity,
+and management-bus timeouts remain terminal. The configured port feeds the
+same allocation-free Ethernet II, ARP, IPv4, UDP, ICMP echo, and DHCPv4
+polling stack exercised by QEMU.
+
+These board and PHY policies are verified with pinned-DTB and adversarial
+host-register tests, not physical Ethernet traffic. The latest physical Pi
+evidence stopped at RP1 SYS-clock preparation before PHY or GEM activity;
+Ethernet link establishment, DHCP, and frame exchange on a Raspberry Pi remain
+unverified.
 
 ## USB-C diagnostic display
 

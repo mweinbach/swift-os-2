@@ -108,7 +108,14 @@ The verified QEMU path now includes:
    provider, presents the first frame, completes the opening transition, and in
    single-CPU mode serializes input draining with GPU redraws. This path is
    compiled, host-tested, and source-audited, but it has not been exercised
-   locally through a GL-backed VirGL device or captured as accelerated pixels.
+   locally through a GL-backed VirGL device or captured as accelerated pixels;
+   and
+10. a native modern VirtIO-MMIO Ethernet driver and allocation-free Ethernet II,
+    ARP, IPv4, UDP, ICMP echo, and DHCPv4 stack. CPU0 retains exclusive device
+    ownership and continues polling after boot in both the interactive monitor
+    and multicore EL0 runtime. A real QEMU peer verifies DHCP, post-boot ARP,
+    repeated ICMP replies, one- and four-CPU operation, and modern VirtIO
+    operation with mergeable receive buffers disabled.
 
 The production graphics invariant is now strict: CPUs may update retained scene
 state, compute animation and damage, and compile backend-neutral command buffers,
@@ -165,6 +172,7 @@ make monitor-smoke
 make frame-smoke
 make animation-smoke
 make virtio-gpu-smoke
+make virtio-net-smoke
 make virtio-input-smoke
 make virtio-block-swiftfs-smoke
 make smp-el0-smoke
@@ -183,6 +191,12 @@ an eight-CPU DT is deliberately capped at four managed CPUs. Use
 `QEMU_CPUS=1 make run` for the interactive EL1
 kernel monitor; type monitor commands in the terminal that launched QEMU, and
 PL011 input updates both serial output and the guest terminal window.
+`make virtio-net-smoke` first checks QEMU's user-mode DHCP path, then attaches a
+raw Ethernet peer that completes DHCP and proves ARP plus repeated ICMP traffic
+after the boot-ready marker on one and four CPUs. The same peer exercises a
+modern VirtIO device with mergeable receive buffers disabled. These are live
+QEMU network proofs; Raspberry Pi Ethernet link, DHCP, and traffic have not yet
+been physically verified.
 `make virtio-gpu-smoke` removes ramfb and proves the same surface plus a later
 monitor update through a modern VirtIO-MMIO GPU scanout. This is a real guest
 2D display driver against QEMU's device model, but the pixels in this smoke are

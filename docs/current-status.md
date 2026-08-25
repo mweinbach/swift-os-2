@@ -114,6 +114,13 @@ unless a guest implementation and a repeatable test sit behind it.
   and `SYN_REPORT` boundaries. In single-CPU monitor mode, QEMU keyboard and
   mouse devices feed the canonical queue; QMP proves A down/up, relative
   `+37/-19` motion, and left-button down/up after guest DMA decoding.
+- A native modern VirtIO-MMIO Ethernet transport with bounded split-ring DMA,
+  single-owner CPU0 service, and an allocation-free Ethernet II, ARP, IPv4,
+  UDP, ICMP echo, and DHCPv4 stack. Single-CPU monitor and four-CPU EL0 paths
+  keep polling after startup. A raw-Ethernet QEMU peer completes DHCP, resolves
+  the guest with ARP, and receives repeated post-ready ICMP echo replies on
+  both topologies; modern devices with mergeable receive buffers disabled pass
+  the same wire-level exchange.
 - Backend-neutral accelerated file-manager state with fixed-capacity provider
   loading, stable copied names, stale-cookie restart, bounded truncation,
   pointer scaling and capture, focus/hit testing, scrolling, US keyboard
@@ -264,7 +271,9 @@ claimed, and the installed local QEMU cannot exercise the GL-backed branch.
    device-neutral-to-VirGL IR lowering, GPU-only session lifecycle/damage flush,
    accelerated file-manager scene/state/input routing, VFS path/mount/access/
    handle invariants, SwiftFS format/provider/crash recovery, EL0 file-service
-   dispatch, input ABI/queue/HID state machines,
+   dispatch, input ABI/queue/HID state machines, Ethernet/ARP/IPv4/UDP/ICMP
+   codecs, DHCP identity/routing policy, modern VirtIO Ethernet queue and
+   bootstrap invariants, Raspberry Pi GEM/RGMII/PHY/clock policy,
    VirtIO-input queue/configuration/translation, preemptive EL0 scheduling,
    PSCI topology, interrupt-parent and controller-cell resolution, per-CPU
    interrupt initialization/state isolation, and bounded SMP work publication;
@@ -276,7 +285,9 @@ claimed, and the installed local QEMU cannot exercise the GL-backed branch.
    including final paging, exception/GIC setup, ramfb publication, and timer IRQs;
 6. interactive single-CPU monitor, exact ramfb rendering, bounded retained
    animation, modern VirtIO-MMIO GPU scanout/update, QMP-to-guest VirtIO
-   keyboard/pointer, and persistent VirtIO-block/SwiftFS remount smoke tests;
+   keyboard/pointer, persistent VirtIO-block/SwiftFS remount, and raw-Ethernet
+   DHCP/ARP/repeated-ICMP smoke tests across one- and four-CPU topologies and
+   modern VirtIO without mergeable receive buffers;
 7. four-CPU SMP/EL0 boots on GICv3 and GICv2 from both EL1 and EL2, requiring
    ordered evidence for owned memory, final tables, three online secondaries,
    two checked work results per secondary, deterministic checksums, unique
@@ -377,6 +388,16 @@ across the optional OUT-complete indication, and drains a bounded eight-entry
 RX-status batch per cooperative pass. Those corrections and descriptor-level
 configuration still require another physical boot.
 
+The Pi image contains a DT-discovered RP1 Cadence GEM Ethernet driver sharing
+the QEMU IPv4/DHCP stack. It retains only the translated controller, clock,
+reset, GPIO, and DMA resources required for that port; selects RGMII before PHY
+negotiation; configures the Broadcom PHY's internal transmit/receive clock
+delays and the GEM's 64-bit data bus; and bounds post-reset PHY identity,
+Clause 22 management, link, and DMA waits. Host-backed register and adversarial
+transport tests cover these contracts. The newest returned-card trace stopped
+at the earlier RP1 SYS-clock alias failure, so no physical Pi PHY discovery,
+link, DHCP lease, or Ethernet frame has been observed.
+
 The Pi image also binds the boot-DT's removable `brcm,bcm2712-sdhci` controller
 to the shared synchronous block contract. After the local HDMI/USB observation
 window, it initializes the card in bounded PIO mode, accepts only an
@@ -446,6 +467,8 @@ reported `PI_SIMPLE_FB_MISSING`, so no HDMI/display claim follows.
   mounts, a general system library, or broader user-data recovery tooling;
 - SMP/IRQ-driven VirtIO input service, RP1 PCIe/xHCI and USB-host HID input,
   entropy, and additional network drivers;
+- TCP, IPv6, DNS resolution, socket/syscall interfaces, encrypted transports,
+  and general userspace network services;
 - hardware execution and captured-pixel validation of the VirtIO/VirGL path,
   sustained frame-scheduler/graphics-worker integration, native BCM2712 V3D VII
   MMU/command submission, HVS display lists and IOMMU integration,
