@@ -94,13 +94,14 @@ struct SwiftFSPersistentProviderTests {
         reusesIdenticalInactiveMetadataBlocks()
         reusesUnchangedNeighboringFileDataBlocks()
         elidesIdenticalWritesWithoutWeakeningMutationSemantics()
+        advancesAutomaticTimestampsOnlyWhenFileBytesChange()
         preventsReusedNodeIdentifiersFromAliasing()
         preservesLegacyNodeIdentifiersAcrossMigration()
         rejectsExhaustedNodeIncarnationsAndRevisions()
         publishesOnlyAfterSnapshotSynchronization()
         recoversTheOlderCommittedSnapshot()
         rejectsCorruptMediaWithoutAValidSnapshot()
-        print("SwiftFS persistent provider host tests: 17 groups passed")
+        print("SwiftFS persistent provider host tests: 18 groups passed")
     }
 
     private static func validatesLayoutAndFormattingBounds() {
@@ -898,6 +899,112 @@ struct SwiftFSPersistentProviderTests {
                 "explicit timestamp update did not advance generation"
             )
             print("SwiftFS identical in-place write: zero writes and zero barriers")
+        }
+    }
+
+    private static func advancesAutomaticTimestampsOnlyWhenFileBytesChange() {
+        let device = formattedDevice(volumeID: 38, nodeCapacity: 8)
+        withScratch { scratch in
+            var provider = requireMounted(device, volumeID: 38, scratch: scratch)
+            let file = create(
+                &provider,
+                parent: provider.rootNodeIdentifier,
+                name: "automatic.bin",
+                kind: .regularFile,
+                second: 100
+            )
+            var byte: UInt8 = 0x41
+            withUnsafeBytes(of: &byte) {
+                expect(
+                    provider.write(
+                        node: file,
+                        at: 0,
+                        from: $0,
+                        modifiedAtIfChanged: timestamp(101)
+                    ) == .transferred(byteCount: 1),
+                    "first automatically timestamped write failed"
+                )
+            }
+            let before = requireMetadata(&provider, file)
+            expect(
+                before.modifiedAt == timestamp(101),
+                "first automatically timestamped write did not advance mtime"
+            )
+
+            device.events.removeAll(keepingCapacity: true)
+            let readsBeforeNoOp = device.readCount
+            withUnsafeBytes(of: &byte) {
+                expect(
+                    provider.write(
+                        node: file,
+                        at: 0,
+                        from: $0,
+                        modifiedAtIfChanged: timestamp(102)
+                    ) == .transferred(byteCount: 1),
+                    "identical automatically timestamped write failed"
+                )
+            }
+            expect(
+                device.events.isEmpty,
+                "identical automatically timestamped write touched media"
+            )
+            expect(
+                device.readCount - readsBeforeNoOp == 2,
+                "automatically timestamped no-op compared data more than once"
+            )
+            expect(
+                requireMetadata(&provider, file) == before,
+                "identical automatic write changed timestamp or generation"
+            )
+
+            byte = 0x42
+            withUnsafeBytes(of: &byte) {
+                expect(
+                    provider.write(
+                        node: file,
+                        at: 0,
+                        from: $0,
+                        modifiedAtIfChanged: timestamp(103)
+                    ) == .transferred(byteCount: 1),
+                    "changed automatically timestamped write failed"
+                )
+            }
+            let changed = requireMetadata(&provider, file)
+            expect(
+                changed.modifiedAt == timestamp(103),
+                "changed automatically timestamped write did not update mtime"
+            )
+            expect(
+                changed.generation == before.generation + 1,
+                "changed automatically timestamped write did not update revision"
+            )
+            expect(
+                read(&provider, file: file, count: 1) == [0x42],
+                "changed automatically timestamped write lost file data"
+            )
+
+            device.events.removeAll(keepingCapacity: true)
+            let empty: [UInt8] = []
+            empty.withUnsafeBytes {
+                expect(
+                    provider.write(
+                        node: file,
+                        at: UInt64.max,
+                        from: $0,
+                        modifiedAtIfChanged: timestamp(104)
+                    ) == .transferred(byteCount: 0),
+                    "automatically timestamped zero-byte semantics changed"
+                )
+            }
+            expect(
+                device.events.isEmpty,
+                "automatically timestamped zero-byte write touched media"
+            )
+            expect(
+                requireMetadata(&provider, file) == changed,
+                "zero-byte automatic write changed metadata"
+            )
+            print("SwiftFS automatic mtime: changed bytes only; identical writes remain free")
         }
     }
 

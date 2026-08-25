@@ -533,6 +533,37 @@ struct SwiftFSPersistentProvider<Device: BlockDevice>: VFSNodeProvider {
         from input: UnsafeRawBufferPointer,
         modifiedAt: VFSTimestamp?
     ) -> VFSDataIOResult {
+        write(
+            node: node,
+            at: offset,
+            from: input,
+            modifiedAt: modifiedAt,
+            onlyAdvanceTimestampWhenDataChanges: false
+        )
+    }
+
+    mutating func write(
+        node: VFSNodeIdentifier,
+        at offset: UInt64,
+        from input: UnsafeRawBufferPointer,
+        modifiedAtIfChanged: VFSTimestamp
+    ) -> VFSDataIOResult {
+        write(
+            node: node,
+            at: offset,
+            from: input,
+            modifiedAt: modifiedAtIfChanged,
+            onlyAdvanceTimestampWhenDataChanges: true
+        )
+    }
+
+    private mutating func write(
+        node: VFSNodeIdentifier,
+        at offset: UInt64,
+        from input: UnsafeRawBufferPointer,
+        modifiedAt: VFSTimestamp?,
+        onlyAdvanceTimestampWhenDataChanges: Bool
+    ) -> VFSDataIOResult {
         guard isAvailable else { return .failure(.unavailable) }
         guard accessMode == .readWrite else { return .failure(.readOnly) }
         guard let slot = checkedSlot(for: node) else { return .failure(.notFound) }
@@ -567,7 +598,8 @@ struct SwiftFSPersistentProvider<Device: BlockDevice>: VFSNodeProvider {
             return .failure(.noSpace)
         }
         if newByteCount <= record.byteCount,
-           modifiedAt == nil || modifiedAt == record.modifiedAt {
+           modifiedAt == nil || modifiedAt == record.modifiedAt
+                || onlyAdvanceTimestampWhenDataChanges {
             switch existingDataMatches(
                 record: record,
                 offset: offset,
