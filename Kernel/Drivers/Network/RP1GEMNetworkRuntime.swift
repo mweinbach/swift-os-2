@@ -32,6 +32,8 @@ enum RP1GEMNetworkRuntime {
     private nonisolated(unsafe) static var faulted = false
     private nonisolated(unsafe) static var console: EarlyConsole?
     private nonisolated(unsafe) static var reportedConfiguration = false
+    private nonisolated(unsafe) static var bootstrapObservation:
+        RP1GEMNetworkBootstrapPolicy?
     private nonisolated(unsafe) static var pendingPlatform: Platform?
     private nonisolated(unsafe) static var deferredActivation:
         PlatformDeferredActivationGate?
@@ -208,13 +210,17 @@ enum RP1GEMNetworkRuntime {
         }
 
         let startTicks = AArch64.counterValue
-        guard var service = NetworkBootCoordinator.makeService(
+        guard let service = NetworkBootCoordinator.makeService(
                   link: device,
                   receiveScratchAddress: workspace.receiveScratchAddress,
                   transmitScratchAddress: workspace.transmitScratchAddress,
                   scratchByteCount: RP1GEMBootstrapMemory.scratchByteCount,
                   counterFrequency: frequency,
                   startTicks: startTicks
+              ), let bootstrapObservation = RP1GEMNetworkBootstrapPolicy(
+                  startedAtTicks: startTicks,
+                  timeoutTicks: frequency
+                      * RP1GEMNetworkBootPolicy.bootstrapDeadlineSeconds
               )
         else {
             console.write("SWIFTOS:RP1_NET_SERVICE_INVALID\n")
@@ -228,34 +234,12 @@ enum RP1GEMNetworkRuntime {
         )
         console.write("\n")
         console.write("SWIFTOS:RP1_NET_BOOT_POLLING\n")
-        var clock = AArch64NetworkBootClock()
-        let outcome = NetworkBootCoordinator.poll(
-            service: &service,
-            startTicks: startTicks,
-            deadlineDeltaTicks: frequency
-                * RP1GEMNetworkBootPolicy.bootstrapDeadlineSeconds,
-            linkDownPolicy: .recoverable,
-            clock: &clock
-        )
-
-        switch outcome {
-        case .configured:
-            retain(service, console: console, reported: true)
-            console.write("SWIFTOS:DHCP_BOUND\n")
-            if let network = service.networkConfiguration {
-                writeAddress(network.address, console: console)
-            }
-        case .timedOut:
-            // Once hardware initialization has established a link, the
-            // monitor loop keeps servicing DHCP and later link reconnection.
-            // Cold boot without a trained PHY still exits above with a
-            // bounded initialization timeout.
-            retain(service, console: console, reported: false)
-            console.write("SWIFTOS:DHCP_TIMEOUT\n")
-        case .fault(let pollingFault):
-            faulted = true
-            writePollingFault(pollingFault, console: console)
-        }
+        // USB and SD share this CPU. Retain DHCP immediately and let its
+        // existing bounded cooperative service advance one poll per pass;
+        // missing network replies must not create a second twelve-second
+        // blackout after PHY training has already occupied the boot CPU.
+        Self.bootstrapObservation = bootstrapObservation
+        retain(service, console: console, reported: false)
     }
 
     static func serviceOnce() {
@@ -275,12 +259,14 @@ enum RP1GEMNetworkRuntime {
         }
 
         guard var service = activeService else { return }
-        let event = service.poll(nowTicks: AArch64.counterValue)
+        let nowTicks = AArch64.counterValue
+        let event = service.poll(nowTicks: nowTicks)
         if let pollingFault = NetworkBootCoordinator.pollingFault(
             for: event,
             linkDownPolicy: .recoverable
         ) {
             activeService = nil
+            bootstrapObservation = nil
             faulted = true
             if let console {
                 writePollingFault(pollingFault, console: console)
@@ -289,6 +275,20 @@ enum RP1GEMNetworkRuntime {
         }
 
         activeService = service
+        if var observation = bootstrapObservation {
+            switch observation.observe(
+                nowTicks: nowTicks,
+                isConfigured: service.networkConfiguration != nil
+            ) {
+            case .waiting:
+                bootstrapObservation = observation
+            case .configured, .inactive:
+                bootstrapObservation = nil
+            case .timedOut:
+                bootstrapObservation = nil
+                console?.write("SWIFTOS:DHCP_TIMEOUT\n")
+            }
+        }
         if !reportedConfiguration,
            let network = service.networkConfiguration,
            let console {
