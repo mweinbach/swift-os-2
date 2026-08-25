@@ -131,6 +131,14 @@ private struct USBDebugGadgetTestRegisters: DWC2RegisterAccess {
             return
         }
         let index = Int(offset / 4)
+        let endpointBlock = offset & 0xf00
+        if (endpointBlock == 0x900 || endpointBlock == 0xb00),
+           offset & 0x1f == 0,
+           value & DWC2CoreBits.endpointDisable != 0,
+           bank.words[index] & DWC2CoreBits.endpointEnable != 0 {
+            bank.words[index] = value & ~DWC2CoreBits.endpointEnable
+            return
+        }
         if offset == DWC2RegisterLayout.resetControl,
            value & (
                DWC2CoreBits.coreSoftReset

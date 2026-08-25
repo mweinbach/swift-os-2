@@ -135,10 +135,11 @@ struct DWC2DeviceControllerTests {
         handlesResetEnumerationAndConfiguration()
         queuesEndpointZeroOnlyWithGlobalCapacity()
         queuesBoundedInAndOutTransfers()
+        waitsForDataEndpointDisablesBeforeResetAndDeconfiguration()
         quiescesControllerForRestartWithBoundedAHBWait()
         drainsReceivePacketsAndMalformedEntries()
         reportsInterruptSnapshots()
-        print("DWC2 device controller: 10 groups passed")
+        print("DWC2 device controller: 11 groups passed")
     }
 
     private static func initializesADeviceCapableCore() {
@@ -484,6 +485,56 @@ struct DWC2DeviceControllerTests {
                 controller.armOutTransfer(endpoint: 1, byteCount: 64)
                     == .invalidEndpoint,
                 "notification endpoint accepted OUT data"
+            )
+        }
+    }
+
+    private static func waitsForDataEndpointDisablesBeforeResetAndDeconfiguration() {
+        let deconfigurationTrace = DWC2TestTrace()
+        withConfiguredController(trace: deconfigurationTrace) { controller, _ in
+            expect(
+                controller.armOutTransfer(endpoint: 2, byteCount: 512)
+                    == .queued,
+                "deconfiguration fixture did not arm endpoint two OUT"
+            )
+            deconfigurationTrace.endpointDisableCompletion = .stalled
+            deconfigurationTrace.resetRestartObservations()
+            expect(
+                !controller.deconfigureCompositeEndpoints(maximumPollCount: 2),
+                "deconfiguration ignored an active endpoint disable timeout"
+            )
+            expect(
+                deconfigurationTrace.endpointDisableRequestCount > 0
+                    && deconfigurationTrace.endpointDisableCompletionCount == 0,
+                "deconfiguration did not retain its stalled data endpoint"
+            )
+            expect(
+                deconfigurationTrace.fifoFlushWriteCount == 0,
+                "deconfiguration flushed a FIFO still owned by an active endpoint"
+            )
+        }
+
+        let resetTrace = DWC2TestTrace()
+        withConfiguredController(trace: resetTrace) { controller, _ in
+            expect(
+                controller.armOutTransfer(endpoint: 3, byteCount: 512)
+                    == .queued,
+                "bus-reset fixture did not arm endpoint three OUT"
+            )
+            resetTrace.endpointDisableCompletion = .stalled
+            resetTrace.resetRestartObservations()
+            expect(
+                !controller.handleBusReset(maximumPollCount: 2),
+                "bus reset ignored an active endpoint disable timeout"
+            )
+            expect(
+                resetTrace.endpointDisableRequestCount > 0
+                    && resetTrace.endpointDisableCompletionCount == 0,
+                "bus reset did not retain its stalled data endpoint"
+            )
+            expect(
+                resetTrace.fifoFlushWriteCount == 0,
+                "bus reset flushed a FIFO still owned by an active endpoint"
             )
         }
     }

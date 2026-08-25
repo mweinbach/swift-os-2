@@ -399,7 +399,7 @@ struct DWC2Controller<Registers: DWC2RegisterAccess> {
                 | DWC2CoreBits.ahbGlobalInterruptEnable
         )
         write(ahb, DWC2RegisterLayout.ahbConfiguration)
-        let activeEndpoints = requestAllEndpointDisables()
+        let activeEndpoints = requestEndpointDisables(startingAt: 0)
         guard waitForEndpointDisables(
                   activeEndpoints,
                   maximumPollCount: maximumPollCount
@@ -470,7 +470,12 @@ struct DWC2Controller<Registers: DWC2RegisterAccess> {
         guard state == .connected || state == .configured,
               maximumPollCount > 0
         else { return false }
-        quiesceNonControlEndpoints()
+        let activeEndpoints = requestEndpointDisables(startingAt: 1)
+        guard waitForEndpointDisables(
+                  activeEndpoints,
+                  maximumPollCount: maximumPollCount
+              )
+        else { return false }
         write(
             DWC2CoreBits.transmitFIFOFlush
                 | DWC2CoreBits.allTransmitFIFOs,
@@ -624,7 +629,12 @@ struct DWC2Controller<Registers: DWC2RegisterAccess> {
         maximumPollCount: Int = 100_000
     ) -> Bool {
         guard state == .configured, maximumPollCount > 0 else { return false }
-        quiesceNonControlEndpoints()
+        let activeEndpoints = requestEndpointDisables(startingAt: 1)
+        guard waitForEndpointDisables(
+                  activeEndpoints,
+                  maximumPollCount: maximumPollCount
+              )
+        else { return false }
         write(0x0001_0001, DWC2RegisterLayout.allEndpointInterruptMask)
         write(
             DWC2CoreBits.transmitFIFOFlush
@@ -917,35 +927,16 @@ struct DWC2Controller<Registers: DWC2RegisterAccess> {
         write(UInt32.max, output)
     }
 
-    private mutating func quiesceNonControlEndpoints() {
-        var endpoint: UInt8 = 1
-        while endpoint < DWC2CompositeFIFOPlan.endpointCount {
-            if let input = DWC2RegisterLayout.inEndpointControl(endpoint) {
-                var control = read(input) | DWC2CoreBits.setNAK
-                if control & DWC2CoreBits.endpointEnable != 0 {
-                    control |= DWC2CoreBits.endpointDisable
-                }
-                write(control, input)
-            }
-            if endpoint != 1,
-               let output = DWC2RegisterLayout.outEndpointControl(endpoint) {
-                var control = read(output) | DWC2CoreBits.setNAK
-                if control & DWC2CoreBits.endpointEnable != 0 {
-                    control |= DWC2CoreBits.endpointDisable
-                }
-                write(control, output)
-            }
-            endpoint += 1
-        }
-    }
-
-    /// Requests every active endpoint to stop before the FIFO state is touched.
-    /// The returned bitmap records the endpoints that were enabled when the
-    /// request was made: IN endpoints occupy bits 0...15 and OUT endpoints
-    /// occupy bits 16...31.
-    private mutating func requestAllEndpointDisables() -> UInt32 {
+    /// Requests active endpoints to stop before the FIFO state is touched.
+    /// Starting at zero shuts down the whole controller; starting at one keeps
+    /// EP0 available while bus reset or SET_CONFIGURATION replaces data pipes.
+    /// The returned bitmap records endpoints enabled at the handoff: IN
+    /// endpoints occupy bits 0...15 and OUT endpoints occupy bits 16...31.
+    private mutating func requestEndpointDisables(
+        startingAt firstEndpoint: UInt8
+    ) -> UInt32 {
         var activeEndpoints: UInt32 = 0
-        var endpoint: UInt8 = 0
+        var endpoint = firstEndpoint
         while endpoint < DWC2CompositeFIFOPlan.endpointCount {
             if let input = DWC2RegisterLayout.inEndpointControl(endpoint) {
                 var control = read(input)
