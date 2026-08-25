@@ -15,7 +15,7 @@ RPI5_BOOT_OBJECT := $(RPI5_BUILD_DIR)/boot.o
 RPI5_HEADER_OBJECT := $(RPI5_BUILD_DIR)/image-header.o
 RPI5_KERNEL_ELF := $(RPI5_BUILD_DIR)/swiftos-rpi5.elf
 RPI5_KERNEL_IMAGE := $(RPI5_BUILD_DIR)/kernel8.img
-RPI5_MEDIA_IMAGE := $(RPI5_BUILD_DIR)/swiftos-rpi5-media.img
+RPI5_PACKAGE_ROOT ?= $(RPI5_BUILD_DIR)/releases
 RPI5_MEDIA_SIZE_MIB ?= 1024
 RPI5_MEDIA_BLOCK_COUNT ?=
 RPI5_SLOT_SIZE_MIB ?= 128
@@ -25,7 +25,10 @@ USB_DISPLAY_VIEWER := $(BUILD_DIR)/swiftos-usb-display
 USB_UPDATE := $(BUILD_DIR)/swiftos-usb-update
 SWIFTOS_CONTROL := $(BUILD_DIR)/swiftosctl
 
-SWIFTC ?= swiftc
+# Xcode's selected swiftc may omit the bare-metal Embedded Swift standard
+# library. Prefer an already-installed Swiftly toolchain when available; callers
+# can still select a specific compiler with SWIFTC=/path/to/swiftc.
+SWIFTC ?= $(if $(wildcard $(HOME)/.swiftly/bin/swiftc),$(HOME)/.swiftly/bin/swiftc,swiftc)
 MACOS_SWIFTC ?= xcrun swiftc
 CLANG ?= clang
 LD_LLD ?= ld.lld
@@ -154,14 +157,35 @@ rpi5-package: rpi5-inspect
 		RPI5_DTB=$(RPI5_FIRMWARE)/boot/bcm2712-rpi-5-b.dtb
 	$(MAKE) platform-network-pinned-fdt-test \
 		RPI5_DTB=$(RPI5_FIRMWARE)/boot/bcm2712-rpi-5-b.dtb
-	Boards/RaspberryPi5/package-boot.sh $(RPI5_KERNEL_IMAGE) \
-		$(RPI5_FIRMWARE) $(RPI5_BUILD_DIR)/boot
-	$(PYTHON) tools/build_rpi5_media.py build \
-		$(RPI5_BUILD_DIR)/boot $(RPI5_MEDIA_IMAGE) \
-		$(if $(RPI5_MEDIA_BLOCK_COUNT),--total-block-count $(RPI5_MEDIA_BLOCK_COUNT),--total-size-mib $(RPI5_MEDIA_SIZE_MIB)) \
-		--slot-size-mib $(RPI5_SLOT_SIZE_MIB) \
-		--kernel-log-block-count $(RPI5_KERNEL_LOG_BLOCK_COUNT)
-	$(PYTHON) tools/build_rpi5_media.py inspect $(RPI5_MEDIA_IMAGE) >/dev/null
+	@set -eu; \
+		swiftos_revision=$$(git rev-parse --short=12 HEAD); \
+		mkdir -p "$(RPI5_PACKAGE_ROOT)"; \
+		release_directory=$$(mktemp -d \
+			"$(RPI5_PACKAGE_ROOT)/rpi5-$$swiftos_revision-XXXXXXXX"); \
+		boot_directory="$$release_directory/boot"; \
+		media_image="$$release_directory/swiftos-rpi5-media.img"; \
+		expected_block_count="$(RPI5_MEDIA_BLOCK_COUNT)"; \
+		if [ -z "$$expected_block_count" ]; then \
+			expected_block_count=$$(( $(RPI5_MEDIA_SIZE_MIB) * 2048 )); \
+		fi; \
+		printf '%s\n' "Staging Raspberry Pi 5 release in $$release_directory"; \
+		Boards/RaspberryPi5/package-boot.sh "$(RPI5_KERNEL_IMAGE)" \
+			"$(RPI5_FIRMWARE)" "$$boot_directory"; \
+		$(PYTHON) tools/build_rpi5_media.py build \
+			"$$boot_directory" "$$media_image" \
+			$(if $(RPI5_MEDIA_BLOCK_COUNT),--total-block-count $(RPI5_MEDIA_BLOCK_COUNT),--total-size-mib $(RPI5_MEDIA_SIZE_MIB)) \
+			--slot-size-mib $(RPI5_SLOT_SIZE_MIB) \
+			--kernel-log-block-count $(RPI5_KERNEL_LOG_BLOCK_COUNT); \
+		$(PYTHON) tools/build_rpi5_media.py inspect "$$media_image" \
+			> "$$release_directory/media-inspect.json"; \
+		$(PYTHON) tools/verify_rpi5_boot_partition.py "$$media_image" \
+			--expected-block-count "$$expected_block_count" \
+			--expected-sha256sums "$$boot_directory/SHA256SUMS" \
+			--slot both > "$$release_directory/boot-verification.json"; \
+		printf '%s\n' "Verified Raspberry Pi 5 release: $$release_directory" \
+			"Boot package: $$boot_directory" "Media image: $$media_image" \
+			"Media evidence: $$release_directory/media-inspect.json" \
+			"Boot evidence: $$release_directory/boot-verification.json"
 
 rpi5-package-test:
 	$(PYTHON) Tests/Host/rpi5_package_contract.py
@@ -1626,6 +1650,7 @@ inspect: build
 		Tests/Host/el0_linker_storage_contract.py $(KERNEL_ELF)
 
 smoke: build
+	$(PYTHON) Tests/Smoke/boot_smoke.py --self-test
 	QEMU=$(QEMU) $(PYTHON) Tests/Smoke/boot_smoke.py $(KERNEL_BIN) --boots 3
 	QEMU=$(QEMU) $(PYTHON) Tests/Smoke/boot_smoke.py $(KERNEL_BIN) \
 		--boots 1 --virtualization

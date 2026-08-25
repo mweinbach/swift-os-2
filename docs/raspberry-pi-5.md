@@ -117,9 +117,15 @@ Package it with a pinned firmware checkout:
 RPI5_FIRMWARE=/path/to/pinned/raspberrypi-firmware make rpi5-package
 ```
 
-This writes both the validated boot directory and
-`.build/raspberry-pi-5/swiftos-rpi5-media.img`. The default image is a compact
-sparse 1 GiB format-v2 artifact with this MBR geometry:
+Each invocation creates a fresh revision-labelled release directory under
+`.build/raspberry-pi-5/releases/` and prints its exact path. The release
+contains `boot/`, `swiftos-rpi5-media.img`, `media-inspect.json`, and
+`boot-verification.json`. Existing packages and images are never overwritten;
+repeating the command stages a separate release. Packaging succeeds only after
+the complete image passes structural inspection and both payload slots match
+that release's trusted `boot/SHA256SUMS`. Set `RPI5_PACKAGE_ROOT` to override
+the release parent directory. The default image is a compact sparse 1 GiB
+format-v2 artifact with this MBR geometry:
 
 | Entry | Default extent | Volume/type | Role |
 | --- | --- | --- | --- |
@@ -139,8 +145,9 @@ and format-v2 layout fingerprint revision 3. For physical media, pass the exact
 ```sh
 RPI5_FIRMWARE=/path/to/pinned/raspberrypi-firmware \
 RPI5_MEDIA_BLOCK_COUNT=EXACT_CARD_BLOCK_COUNT make rpi5-package
+RPI5_RELEASE_DIR=.build/raspberry-pi-5/releases/rpi5-REVISION-RANDOM
 python3 tools/build_rpi5_media.py inspect \
-  .build/raspberry-pi-5/swiftos-rpi5-media.img
+  "$RPI5_RELEASE_DIR/swiftos-rpi5-media.img"
 ```
 
 The builder refuses existing outputs and every non-regular-file target; it does
@@ -206,29 +213,31 @@ semantically verify both payload slots before flashing:
 ```sh
 RPI5_FIRMWARE=/path/to/pinned/raspberrypi-firmware \
 RPI5_MEDIA_BLOCK_COUNT=EXACT_CARD_BLOCK_COUNT make rpi5-package
+RPI5_RELEASE_DIR=.build/raspberry-pi-5/releases/rpi5-REVISION-RANDOM
 python3 tools/build_rpi5_media.py inspect \
-  .build/raspberry-pi-5/swiftos-rpi5-media.img
+  "$RPI5_RELEASE_DIR/swiftos-rpi5-media.img"
 python3 tools/verify_rpi5_boot_partition.py \
-  .build/raspberry-pi-5/swiftos-rpi5-media.img \
+  "$RPI5_RELEASE_DIR/swiftos-rpi5-media.img" \
   --expected-block-count EXACT_CARD_BLOCK_COUNT \
-  --expected-sha256sums .build/raspberry-pi-5/boot/SHA256SUMS \
+  --expected-sha256sums "$RPI5_RELEASE_DIR/boot/SHA256SUMS" \
   --slot both
 ```
 
-The builder refuses an existing output, so move an earlier boot directory and
-media image aside instead of silently overwriting release evidence. For the
+Use the exact release-directory path printed by the packaging command in place
+of `rpi5-REVISION-RANDOM`; never substitute an older image from another release.
+Each package and builder output still refuses an existing destination. For the
 initial card write, unmount the verified whole disk and write the exact-card
 image to its raw whole-disk node; substitute the freshly resolved `N` in both
 commands and check it again before entering the privileged command:
 
 ```sh
 diskutil unmountDisk /dev/diskN
-sudo dd if=.build/raspberry-pi-5/swiftos-rpi5-media.img \
+sudo dd if="$RPI5_RELEASE_DIR/swiftos-rpi5-media.img" \
   of=/dev/rdiskN bs=4m
 sync
 sudo python3 tools/verify_rpi5_boot_partition.py /dev/diskN \
   --expected-block-count EXACT_CARD_BLOCK_COUNT \
-  --expected-sha256sums .build/raspberry-pi-5/boot/SHA256SUMS \
+  --expected-sha256sums "$RPI5_RELEASE_DIR/boot/SHA256SUMS" \
   --slot both
 sudo python3 tools/inspect_rpi5_persistent_log.py /dev/rdiskN \
   --expected-block-count EXACT_CARD_BLOCK_COUNT > /dev/null
@@ -335,7 +344,7 @@ CRCs, and journal identities provide integrity, not release authenticity. A
 future ingress must establish that trust before it receives raw inactive-slot
 write authority. `SUPD` remains a volatile 16 MiB RAM chainloader and is
 intentionally not reused for 128 MiB slot installation. Do not mount and copy
-`.build/raspberry-pi-5/boot/` into either slot, and never edit
+any staged release's `boot/` directory into either slot, and never edit
 `SWIFTOS-CTL/autoboot.txt` manually. Those shortcuts bypass active-slot proof,
 non-bootable staging, durable candidate verification, rollback state, rescue
 validation, and selector readback. No physical v2 update or rollback is claimed
