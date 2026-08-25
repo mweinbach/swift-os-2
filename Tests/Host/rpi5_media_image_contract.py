@@ -1133,6 +1133,36 @@ def main() -> int:
                 and torn_report["boot_control_journal"]["valid_replicas"] == 1,
                 "one torn boot-control replica did not recover from its peer")
 
+        reserved_journal = root / "reserved-journal-header.img"
+        shutil.copyfile(first, reserved_journal)
+        with reserved_journal.open("r+b") as target:
+            target.seek(data[0] * 512 + 64)
+            unsupported = bytearray(target.read(160))
+            unsupported[12] = 0x80
+            struct.pack_into(
+                "<I",
+                unsupported,
+                156,
+                zlib.crc32(unsupported[:156]) & 0xFFFF_FFFF,
+            )
+            target.seek(data[0] * 512 + 64)
+            target.write(unsupported)
+        reserved_report = inspect(reserved_journal)
+        require(
+            reserved_report["boot_control_journal"]["status"] == "degraded"
+                and reserved_report["boot_control_journal"]["valid_replicas"]
+                    == 1,
+            "CRC-valid reserved boot-control flags gained host journal authority",
+        )
+        with reserved_journal.open("r+b") as target:
+            target.seek((data[0] + 1) * 512 + 64)
+            target.write(unsupported)
+        reserved_error = inspect(reserved_journal, should_succeed=False)
+        require(
+            "boot-control record is corrupt" in reserved_error,
+            "two unsupported journal headers were treated as recoverable",
+        )
+
         # A torn one-sector selector commit must not hide the immutable rescue
         # volume or the journal-authorized repair direction. The candidate was
         # already fully verified and health-confirmed in this phase, so repair

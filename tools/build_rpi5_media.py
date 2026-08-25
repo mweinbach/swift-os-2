@@ -2721,6 +2721,7 @@ def decode_boot_control_record(block: bytes) -> dict[str, object] | None:
         record[:8] != BOOT_CONTROL_MAGIC
         or struct.unpack_from("<H", record, 8)[0] != BOOT_CONTROL_VERSION
         or struct.unpack_from("<H", record, 10)[0] != BOOT_CONTROL_BYTES
+        or any(record[12:16])
         or struct.unpack_from("<I", record, 156)[0] != crc32(record[:156])
         or any(record[144:156])
     ):
