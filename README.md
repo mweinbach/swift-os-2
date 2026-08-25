@@ -144,7 +144,8 @@ host input, a user-facing surface/window protocol, networking, and a stable
 system library and syscall ABI.
 
 See [Architecture](docs/architecture.md), [Renderer foundation](docs/renderer.md),
-[Files and input](docs/files-and-input.md), and
+[Files and input](docs/files-and-input.md),
+[Filesystems, partitions, and durability](docs/filesystems.md), and
 [Hardware roadmap](docs/hardware-roadmap.md) for the contracts behind those
 milestones. [Current status](docs/current-status.md) separates working guest
 code from the next kernel frontiers.

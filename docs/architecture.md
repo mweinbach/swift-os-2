@@ -341,14 +341,18 @@ animation policy remain shared.
 ## Storage and user ABI direction
 
 SwiftFS sits above the synchronous `BlockDevice` contract rather than VirtIO or
-SDHCI directly. It alternates complete metadata/data banks and publishes a
-CRC-protected superblock only after the inactive snapshot synchronizes. QEMU
-reaches it through a VirtIO-backed signed data volume; the Pi runtime derives a
-disjoint SwiftFS range beside the private log arena and exposes the same mounted-
-provider seam through stable classified allocations. The Pi SD description also
-retains its DT-resolved GIC SPI for a future asynchronous transport, while the
-current driver remains polled. The Pi transport and mount remain physical-
-hardware-unverified.
+SDHCI directly. It alternates complete metadata/data banks, reuses identical
+inactive metadata blocks to reduce SD wear, and publishes a CRC-protected
+superblock only after the inactive snapshot synchronizes. QEMU reaches it
+through a VirtIO-backed magic- and CRC-validated data volume; the Pi runtime
+derives a disjoint SwiftFS range beside the private log arena and exposes the
+same mounted-provider seam through stable classified allocations. The Pi SD
+description also retains its DT-resolved GIC SPI for a future asynchronous
+transport, while the current driver remains polled. Older physical legacy-v1
+media demonstrated Pi SD transport, SwiftFS mount/remount, and persistent-log
+recovery; the current format-v2 A/B media has not completed a physical boot.
+See [Filesystems, partitions, and durability](filesystems.md) for exact
+container geometry, usable capacity, measured I/O, and format limitations.
 
 The first file-service SVC uses fixed-width request/result records, validates
 whole EL0 ranges before copying, and confines each process to bounded generation-

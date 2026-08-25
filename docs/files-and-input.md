@@ -24,7 +24,7 @@ The first namespace is deliberately small and role-based:
 
 Kernel log arenas, journals, swap, update staging, and raw media descriptors are
 kernel-only volumes. They cannot be mounted into the user namespace. The
-existing signed Pi data partition therefore keeps two distinct ownership
+existing magic- and CRC-validated Pi data partition therefore keeps two distinct ownership
 domains: its bounded kernel-log arena remains private, while a disjoint user-
 data arena backs SwiftFS. QEMU applies the same separation to its VirtIO block-
 backed data volume. Neither path exposes raw blocks through the namespace.
@@ -45,14 +45,15 @@ of silently naming a different object.
 SwiftFS is the first concrete persistent `/Users` provider. It is an original,
 allocation-free format over any synchronous SwiftOS block device. Each mutation
 writes a complete copy-on-write snapshot to the inactive metadata/data bank,
-synchronizes it, and only then publishes the next CRC-protected superblock.
+reuses matching inactive metadata blocks to reduce SD wear, synchronizes the
+snapshot, and only then publishes the next CRC-protected superblock.
 Mount chooses the newest structurally valid snapshot and can fall back to the
 older committed bank after a torn publication. CRC-32 provides accidental-
 corruption and torn-write detection, not authentication or hostile-media
 protection. The initial volume has a fixed 32-node capacity.
 
 On QEMU, the native modern VirtIO-MMIO block driver opens or initializes a
-signed data volume, reserves its kernel-log prefix, opens or formats SwiftFS in
+magic- and CRC-validated data volume, reserves its kernel-log prefix, opens or formats SwiftFS in
 the remaining user range, and retains both transport and mounted provider in
 stable allocator-owned records. The provider is mounted at `/Users` behind a
 borrowed-provider backend; filesystem code contains no VirtIO addresses.
@@ -72,14 +73,18 @@ allocator-owned SD record, filesystem scratch, and provider record remain
 stable for every borrowed view. A host-tested policy derives disjoint absolute
 kernel-log and SwiftFS ranges. Its resumable bootstrap performs at most one
 block read, write, synchronize, or CPU-only validation phase per cooperative
-pass, and never shares that pass with log recovery/appends. No Pi SD transfer,
-SwiftFS mount, or recovery has been observed on physical hardware.
+pass, and never shares that pass with log recovery/appends. Older legacy-v1 Pi
+media demonstrated SD transfers, SwiftFS mount/remount, and persistent-log
+recovery. The current format-v2 A/B layout, trial/rollback, and power-cut
+recovery have not yet completed physical validation.
 
 The remaining limitations are meaningful: there is no executable loader,
 pathname-creating EL0 API, general process-credential model, POSIX compatibility
 layer, dynamic mount service, or EL0 file-manager application. SwiftFS currently
-commits whole bounded snapshots and is a correctness-first filesystem rather
-than a scalable general disk format.
+commits whole bounded snapshots with reused unchanged metadata and is a
+correctness-first filesystem rather than a scalable general disk format. See
+[Filesystems, partitions, and durability](filesystems.md) for its exact
+partition layout, usable capacity, measured write savings, and limitations.
 
 ## Input records and devices
 
