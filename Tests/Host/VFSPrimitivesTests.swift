@@ -6,12 +6,13 @@ struct VFSPrimitivesTests {
         validatesStableNamesAndMetadata()
         enforcesTheRootNamespaceLayout()
         resolvesOnlyAtComponentBoundaries()
+        iteratesRelativeMountComponentsInOnePass()
         appliesRoleMountNodeAndCapabilityPolicy()
         invalidatesStaleGenerationHandles()
         revokesOnlyHandlesForTheExactMountedNode()
         detachesProvidersOnlyAfterHandleRevocation()
         poisonsExhaustedHandleGenerations()
-        print("VFS primitives host tests: 10 groups passed")
+        print("VFS primitives host tests: 11 groups passed")
     }
 
     private static func normalizesBoundedAbsolutePaths() {
@@ -528,6 +529,39 @@ struct VFSPrimitivesTests {
                 ) == .denied(.missingDeviceCapability),
                 "malformed device mount bypassed capability policy"
             )
+        }
+    }
+
+    private static func iteratesRelativeMountComponentsInOnePass() {
+        withNamespace(slotCount: 1) { namespace in
+            expectMount(
+                &namespace,
+                volume(80, role: .user),
+                path: "/Users",
+                mountID: 80,
+                access: .all
+            )
+            withCanonical("/Users/alice/Documents/Report.swift") { path in
+                guard case .mount(let resolved) = namespace.resolve(path) else {
+                    fail("component iterator fixture was not mounted")
+                }
+                var iterator = resolved.relativePath.makeComponentIterator()
+                expectName(iterator.next(), equals: "alice")
+                expectName(iterator.next(), equals: "Documents")
+                expectName(iterator.next(), equals: "Report.swift")
+                expect(iterator.next() == nil, "component iterator did not finish")
+                expect(iterator.next() == nil, "exhausted component iterator revived")
+
+                var independent = resolved.relativePath.makeComponentIterator()
+                expectName(independent.next(), equals: "alice")
+            }
+            withCanonical("/Users") { path in
+                guard case .mount(let resolved) = namespace.resolve(path) else {
+                    fail("mount-root iterator fixture did not resolve")
+                }
+                var iterator = resolved.relativePath.makeComponentIterator()
+                expect(iterator.next() == nil, "mount root exposed a path component")
+            }
         }
     }
 

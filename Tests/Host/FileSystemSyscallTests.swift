@@ -960,6 +960,13 @@ struct FileSystemSyscallTests {
     private static func rejectsUnauthorizedCrossMountAndInvalidMutationPaths() {
         withHarness { service, memory, userBacking in
             expect(
+                FileSystemOperation.createFile.rawValue == 7
+                    && FileSystemOperation.createDirectory.rawValue == 8
+                    && FileSystemOperation.remove.rawValue == 9
+                    && FileSystemOperation.rename.rawValue == 10,
+                "additive mutation operation numbers changed"
+            )
+            expect(
                 performPathMutation(
                     .createFile,
                     path: "/System/override",
@@ -984,6 +991,20 @@ struct FileSystemSyscallTests {
                     userBacking: userBacking
                 ) == .accessDenied,
                 "mounted provider root was removable"
+            )
+            expect(
+                resultDetail(userBacking) == FileSystemStatusDetail.immutableRoot.rawValue,
+                "provider-root removal denial detail"
+            )
+            expect(
+                performPathMutation(
+                    .createFile,
+                    path: "/",
+                    service: &service,
+                    memory: memory,
+                    userBacking: userBacking
+                ) == .accessDenied,
+                "synthetic filesystem root accepted a file"
             )
 
             let source: StaticString = "/Users/alice/file.txt"
@@ -1036,6 +1057,31 @@ struct FileSystemSyscallTests {
                 "invalid second rename range reached parent resolution"
             )
             expect(
+                perform(
+                    makeRequest(
+                        .createFile,
+                        access: VFSAccessRights.create.rawValue,
+                        arguments: (pathAddress, 1, 0, 0, 0, 0)
+                    ),
+                    service: &service,
+                    memory: memory,
+                    userBacking: userBacking
+                ) == .invalidRequest,
+                "mutation operation accepted a user-supplied access mask"
+            )
+            expect(
+                perform(
+                    makeRequest(
+                        .remove,
+                        arguments: (pathAddress, 1, 1, 0, 0, 0)
+                    ),
+                    service: &service,
+                    memory: memory,
+                    userBacking: userBacking
+                ) == .invalidRequest,
+                "mutation operation accepted nonzero reserved arguments"
+            )
+            expect(
                 performPathMutation(
                     .createDirectory,
                     path: "/Users/alice/../escape",
@@ -1048,6 +1094,13 @@ struct FileSystemSyscallTests {
         }
 
         withHarness(removeDirectoryNotEmpty: true) { service, memory, userBacking in
+            let handle = open(
+                path: "/Users/alice/file.txt",
+                access: .readData,
+                service: &service,
+                memory: memory,
+                userBacking: userBacking
+            )
             expect(
                 performPathMutation(
                     .remove,
@@ -1057,6 +1110,19 @@ struct FileSystemSyscallTests {
                     userBacking: userBacking
                 ) == .directoryNotEmpty,
                 "nonempty-directory provider failure was collapsed"
+            )
+            expect(service.openHandleCount == 1, "failed removal revoked a live handle")
+            expect(
+                perform(
+                    makeRequest(
+                        .read,
+                        arguments: (handle, 0, dataAddress, 1, 0, 0)
+                    ),
+                    service: &service,
+                    memory: memory,
+                    userBacking: userBacking
+                ) == .success,
+                "failed removal invalidated the original node"
             )
         }
 
@@ -1110,6 +1176,45 @@ struct FileSystemSyscallTests {
                 "mount authority denial cause"
             )
             expect(service.backend.createCallCount == 0, "denied mount reached create")
+        }
+
+        withHarness(mutationIsReadOnly: true) { service, memory, userBacking in
+            expect(
+                performPathMutation(
+                    .createFile,
+                    path: "/Users/alice/readonly.txt",
+                    service: &service,
+                    memory: memory,
+                    userBacking: userBacking
+                ) == .readOnly,
+                "read-only provider failure was not preserved"
+            )
+        }
+
+        withHarness(renameWouldCreateCycle: true) { service, memory, userBacking in
+            let source: StaticString = "/Users/alice/file.txt"
+            let destination: StaticString = "/Users/alice/loop"
+            copyASCII(source, to: userBacking, offset: pathOffset)
+            copyASCII(destination, to: userBacking, offset: destinationPathOffset)
+            expect(
+                perform(
+                    makeRequest(
+                        .rename,
+                        arguments: (
+                            pathAddress,
+                            UInt64(source.utf8CodeUnitCount),
+                            destinationPathAddress,
+                            UInt64(destination.utf8CodeUnitCount),
+                            0,
+                            0
+                        )
+                    ),
+                    service: &service,
+                    memory: memory,
+                    userBacking: userBacking
+                ) == .wouldCreateCycle,
+                "directory-cycle provider failure was not preserved"
+            )
         }
     }
 
@@ -1165,6 +1270,8 @@ private struct FakeFileServiceBackend: VFSFileServiceBackend {
     let malformedDirectoryRequirement: Int?
     let returnsRestartDirectoryCookie: Bool
     let removeDirectoryNotEmpty: Bool
+    let mutationIsReadOnly: Bool
+    let renameWouldCreateCycle: Bool
     let parentDirectoryAccess: VFSAccessRights?
     let configuredUserMountAccess: VFSAccessRights?
     private(set) var resolveCallCount = 0
@@ -1186,6 +1293,8 @@ private struct FakeFileServiceBackend: VFSFileServiceBackend {
         malformedDirectoryRequirement: Int? = nil,
         returnsRestartDirectoryCookie: Bool = false,
         removeDirectoryNotEmpty: Bool = false,
+        mutationIsReadOnly: Bool = false,
+        renameWouldCreateCycle: Bool = false,
         parentDirectoryAccess: VFSAccessRights? = nil,
         userMountAccess: VFSAccessRights? = nil
     ) {
@@ -1193,6 +1302,8 @@ private struct FakeFileServiceBackend: VFSFileServiceBackend {
         self.malformedDirectoryRequirement = malformedDirectoryRequirement
         self.returnsRestartDirectoryCookie = returnsRestartDirectoryCookie
         self.removeDirectoryNotEmpty = removeDirectoryNotEmpty
+        self.mutationIsReadOnly = mutationIsReadOnly
+        self.renameWouldCreateCycle = renameWouldCreateCycle
         self.parentDirectoryAccess = parentDirectoryAccess
         configuredUserMountAccess = userMountAccess
     }
@@ -1263,6 +1374,7 @@ private struct FakeFileServiceBackend: VFSFileServiceBackend {
         timestamp: VFSTimestamp
     ) -> VFSNodeCreationResult {
         createCallCount += 1
+        if mutationIsReadOnly { return .failure(.provider(.readOnly)) }
         lastCreatedName = string(from: name)
         lastMutationTimestamp = timestamp
         let access: VFSAccessRights = kind == .directory
@@ -1291,6 +1403,7 @@ private struct FakeFileServiceBackend: VFSFileServiceBackend {
         timestamp: VFSTimestamp
     ) -> FileServiceNodeRemovalResult {
         removeCallCount += 1
+        if mutationIsReadOnly { return .failure(.provider(.readOnly)) }
         lastMutationTimestamp = timestamp
         if removeDirectoryNotEmpty {
             return .failure(.directoryNotEmpty)
@@ -1309,6 +1422,8 @@ private struct FakeFileServiceBackend: VFSFileServiceBackend {
         timestamp: VFSTimestamp
     ) -> VFSNodeMutationResult {
         renameCallCount += 1
+        if mutationIsReadOnly { return .failure(.provider(.readOnly)) }
+        if renameWouldCreateCycle { return .failure(.wouldCreateCycle) }
         lastRenamedSource = string(from: sourceName)
         lastRenamedDestination = string(from: destinationName)
         lastMutationTimestamp = timestamp
@@ -1548,6 +1663,8 @@ private func withHarness(
     malformedDirectoryRequirement: Int? = nil,
     returnsRestartDirectoryCookie: Bool = false,
     removeDirectoryNotEmpty: Bool = false,
+    mutationIsReadOnly: Bool = false,
+    renameWouldCreateCycle: Bool = false,
     parentDirectoryAccess: VFSAccessRights? = nil,
     userMountAccess: VFSAccessRights? = nil,
     _ body: (
@@ -1623,6 +1740,8 @@ private func withHarness(
             malformedDirectoryRequirement: malformedDirectoryRequirement,
             returnsRestartDirectoryCookie: returnsRestartDirectoryCookie,
             removeDirectoryNotEmpty: removeDirectoryNotEmpty,
+            mutationIsReadOnly: mutationIsReadOnly,
+            renameWouldCreateCycle: renameWouldCreateCycle,
             parentDirectoryAccess: parentDirectoryAccess,
             userMountAccess: userMountAccess
         ),

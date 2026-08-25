@@ -323,6 +323,7 @@ struct BorrowedMountedProviderBackend<Provider: VFSNodeProvider>:
         }
 
         var current = rootMetadata
+        var components = relativePath.makeComponentIterator()
         var componentIndex = 0
         while componentIndex < traversedComponentCount {
             guard current.kind == .directory else {
@@ -331,7 +332,7 @@ struct BorrowedMountedProviderBackend<Provider: VFSNodeProvider>:
             guard current.availableAccess.contains(.traverse) else {
                 return .denied(.deniedByNode)
             }
-            guard let component = relativePath.component(at: componentIndex) else {
+            guard let component = components.next() else {
                 return .failure(.corrupt)
             }
             switch provider.pointee.lookup(

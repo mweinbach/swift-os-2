@@ -492,6 +492,45 @@ struct BorrowedMountedProviderBackendTests {
                 }
             }
         }
+
+        withHarness { _, provider, namespace in
+            let slots = UnsafeMutablePointer<VFSHandleSlot>.allocate(capacity: 1)
+            defer {
+                slots.deinitialize(count: 1)
+                slots.deallocate()
+            }
+            var handles = VFSHandleTable(uninitializedSlots: slots, slotCount: 1)!
+            guard case .unmounted = namespace.pointee.unmount(
+                mountIdentifier: mountID(1),
+                revoking: &handles
+            ) else { fail("restricted mount fixture detach") }
+            withCanonical("/Users") { path in
+                expect(
+                    namespace.pointee.mount(
+                        userMount.volume,
+                        at: path,
+                        mountIdentifier: mountID(1),
+                        userAccess: .readData.union(.readMetadata)
+                    ) == .mounted,
+                    "restricted mount fixture attach"
+                )
+            }
+            var restricted = Backend(
+                borrowing: namespace,
+                provider: provider,
+                mountIdentifier: mountID(1),
+                rootNode: rootNode
+            )!
+            withCanonical("/Users/alice") { path in
+                guard case .denied(.deniedByMount) = restricted.resolve(path: path) else {
+                    fail("mount without traversal authority searched its children")
+                }
+            }
+            expect(
+                provider.pointee.lookupCallCount == 0,
+                "mount traversal denial reached provider lookup"
+            )
+        }
     }
 
     private static func forwardsInPlaceProviderOperations() {
@@ -833,13 +872,14 @@ struct BorrowedMountedProviderBackendTests {
                         mountIdentifier: mountID(1),
                         access: .create.union(.remove).union(.traverse)
                     )
-                    withName("child") { name in
-                        guard case .created = backend.createNode(
+                    let nestedDirectory: VFSNodeIdentifier = withName("child") { name in
+                        guard case .created(let child) = backend.createNode(
                             in: projectParent,
                             name: name,
-                            kind: .regularFile,
+                            kind: .directory,
                             timestamp: timestamp
                         ) else { fail("nested SwiftFS backend create") }
+                        return child.identifier
                     }
                     withName("Projects") { name in
                         guard case .failure(.directoryNotEmpty) = backend.removeNode(
@@ -847,6 +887,25 @@ struct BorrowedMountedProviderBackendTests {
                             name: name,
                             timestamp: timestamp
                         ) else { fail("backend removed a nonempty directory") }
+                    }
+                    let nestedParent = VFSOpenHandle(
+                        node: nestedDirectory,
+                        mountIdentifier: mountID(1),
+                        access: .create.union(.remove).union(.traverse)
+                    )
+                    withName("Projects") { sourceName in
+                        withName("loop") { destinationName in
+                            expect(
+                                backend.renameNode(
+                                    from: parentHandle,
+                                    sourceName: sourceName,
+                                    to: nestedParent,
+                                    destinationName: destinationName,
+                                    timestamp: timestamp
+                                ) == .failure(.wouldCreateCycle),
+                                "backend moved a directory into its descendant"
+                            )
+                        }
                     }
                 }
             }

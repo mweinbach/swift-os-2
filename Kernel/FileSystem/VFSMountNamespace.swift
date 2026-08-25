@@ -47,6 +47,13 @@ struct VFSRelativePathView {
 
     var isMountRoot: Bool { byteCount == 0 }
 
+    func makeComponentIterator() -> VFSRelativePathComponentIterator {
+        VFSRelativePathComponentIterator(
+            bytes: bytes,
+            byteCount: byteCount
+        )
+    }
+
     func component(at requestedIndex: Int) -> VFSNameView? {
         guard requestedIndex >= 0, requestedIndex < componentCount,
               let bytes
@@ -70,6 +77,38 @@ struct VFSRelativePathView {
             start = end + 1
         }
         return nil
+    }
+}
+
+/// A single forward scan avoids rescanning long paths from their first
+/// component for every provider lookup.
+struct VFSRelativePathComponentIterator {
+    private let bytes: UnsafePointer<UInt8>?
+    private let byteCount: Int
+    private var nextOffset = 0
+
+    fileprivate init(bytes: UnsafePointer<UInt8>?, byteCount: Int) {
+        self.bytes = bytes
+        self.byteCount = byteCount
+    }
+
+    mutating func next() -> VFSNameView? {
+        guard nextOffset < byteCount, let bytes else { return nil }
+        let start = nextOffset
+        var end = start
+        while end < byteCount, bytes[end] != 0x2f {
+            end += 1
+        }
+        let raw = UnsafeRawBufferPointer(
+            start: bytes + start,
+            count: end - start
+        )
+        guard case .name(let component) = VFSNameValidator.validate(raw) else {
+            nextOffset = byteCount
+            return nil
+        }
+        nextOffset = end == byteCount ? end : end + 1
+        return component
     }
 }
 
