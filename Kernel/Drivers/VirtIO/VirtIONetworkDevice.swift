@@ -79,10 +79,10 @@ enum VirtIONetworkConfiguration {
     static let minimumSupportedMTU: UInt16 = 68
     static let maximumSupportedMTU: UInt16 = 1_500
     static let ethernetHeaderByteCount = 14
-    // SwiftOS requires VIRTIO_NET_F_MRG_RXBUF so `num_buffers` is present.
-    // A 1,536-byte buffer holds the largest supported Ethernet frame and its
-    // header, so a conforming device must complete each supported frame in one
-    // descriptor; larger or multi-buffer packets are rejected explicitly.
+    // Modern VIRTIO_F_VERSION_1 devices always use the 12-byte network header.
+    // When MRG_RXBUF is negotiated, num_buffers must explicitly select one
+    // descriptor; without that optional feature its field is not meaningful.
+    // A 1,536-byte buffer holds every supported Ethernet frame and its header.
     static let virtioHeaderByteCount = 12
     static let packetBufferByteCount: UInt64 = 1_536
 }
@@ -331,8 +331,9 @@ struct VirtIONetworkDevice<Registers: VirtIONetworkRegisterAccess>: NetworkLink 
         offeredFeatures = offered
         let required = VirtIOTransportFeature.version1
             | VirtIONetworkFeature.mac
-            | VirtIONetworkFeature.mergeableReceiveBuffers
-        let optional = VirtIONetworkFeature.status | VirtIONetworkFeature.mtu
+        let optional = VirtIONetworkFeature.mergeableReceiveBuffers
+            | VirtIONetworkFeature.status
+            | VirtIONetworkFeature.mtu
         guard let selection = VirtIOFeatureSelection.select(
                   offered: offered,
                   required: required,
@@ -797,9 +798,17 @@ struct VirtIONetworkDevice<Registers: VirtIONetworkRegisterAccess>: NetworkLink 
     }
 
     private func validVirtioHeader(at address: UInt64) -> Bool {
-        PhysicalBytes.read8(at: address) == 0
-            && PhysicalBytes.read8(at: address + 1) == 0
-            && PhysicalBytes.readLE16(at: address + 10) == 1
+        guard PhysicalBytes.read8(at: address) == 0,
+              PhysicalBytes.read8(at: address + 1) == 0
+        else {
+            return false
+        }
+        guard negotiatedFeatures & VirtIONetworkFeature.mergeableReceiveBuffers
+                != 0
+        else {
+            return true
+        }
+        return PhysicalBytes.readLE16(at: address + 10) == 1
     }
 
     private func copyPhysicalBytes(

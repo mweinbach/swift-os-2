@@ -378,8 +378,12 @@ def boot_with_raw_ethernet_peer(
     kernel: Path,
     timeout: float,
     cpu_count: int,
+    mergeable_receive_buffers: bool = True,
 ) -> bytes:
     connection, qemu_connection = socket.socketpair()
+    network_device = "virtio-net-device,netdev=swiftosnet,mac=52:54:00:12:34:56"
+    if not mergeable_receive_buffers:
+        network_device += ",mrg_rxbuf=off"
     command = [
         qemu,
         "-machine", "virt,gic-version=3",
@@ -390,7 +394,7 @@ def boot_with_raw_ethernet_peer(
         "-device", "ramfb,id=ramfb0",
         "-global", "virtio-mmio.force-legacy=false",
         "-netdev", f"socket,id=swiftosnet,fd={qemu_connection.fileno()}",
-        "-device", "virtio-net-device,netdev=swiftosnet,mac=52:54:00:12:34:56",
+        "-device", network_device,
         "-display", "none",
         "-monitor", "none",
         "-serial", "stdio",
@@ -451,8 +455,9 @@ def boot_with_raw_ethernet_peer(
                     peer.consume(chunk)
         transcript = b"".join(chunks).replace(b"\r", b"")
         if not peer.completed:
+            receive_mode = "mergeable" if mergeable_receive_buffers else "single-buffer"
             raise AssertionError(
-                f"{cpu_count}-CPU post-READY network probe timed out: "
+                f"{cpu_count}-CPU {receive_mode} post-READY network probe timed out: "
                 f"DHCP discover={peer.discover_count}, request={peer.request_count}, "
                 f"ARP replies={peer.arp_reply_count}, ICMP replies={peer.echo_replies!r}\n"
                 + transcript.decode("utf-8", errors="replace")
@@ -512,13 +517,20 @@ def main() -> int:
                 arguments.timeout,
                 cpu_count,
             )
+        boot_with_raw_ethernet_peer(
+            qemu,
+            kernel,
+            arguments.timeout,
+            arguments.cpus[0],
+            mergeable_receive_buffers=False,
+        )
     except AssertionError as error:
         print(f"VirtIO network smoke failed: {error}", file=sys.stderr)
         return 1
     cpu_configurations = ", ".join(str(count) for count in arguments.cpus)
     print(
-        "VirtIO network smoke: deterministic DHCP plus post-READY ARP and "
-        f"persistent ICMP passed ({cpu_configurations} CPUs)"
+        "VirtIO network smoke: deterministic DHCP, post-READY ARP, persistent "
+        f"ICMP ({cpu_configurations} CPUs), and modern single-buffer RX passed"
     )
     return 0
 

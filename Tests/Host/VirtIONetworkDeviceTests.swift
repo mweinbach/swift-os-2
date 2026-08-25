@@ -407,6 +407,37 @@ struct VirtIONetworkDeviceTests {
                 "minimal feature selection changed"
             )
         }
+        withFixture(configure: { hardware in
+            hardware.offeredFeatures = VirtIOTransportFeature.version1
+                | VirtIONetworkFeature.mac
+            hardware.setLink(up: false)
+            hardware.setMTU(0)
+        }) { device, hardware, storage in
+            require(
+                device.initialize() == .ready,
+                "modern single-buffer device without mergeable RX was rejected"
+            )
+            require(
+                hardware.driverFeatures
+                    == VirtIOTransportFeature.version1 | VirtIONetworkFeature.mac,
+                "single-buffer device negotiated an unavailable feature"
+            )
+            let frame = [UInt8](repeating: 0x5c, count: 60)
+            injectReceivePacket(
+                descriptorID: 1,
+                frame: frame,
+                storage: storage,
+                hardware: hardware,
+                headerBufferCount: 0
+            )
+            var output = [UInt8](repeating: 0, count: frame.count)
+            require(
+                output.withUnsafeMutableBytes { device.pollReceive(into: $0) }
+                    == .received(byteCount: frame.count),
+                "single-buffer modern RX depended on unnegotiated num_buffers"
+            )
+            require(output == frame, "single-buffer modern RX payload changed")
+        }
     }
 
     private static func receivesAndRecyclesPackets() {
@@ -566,20 +597,20 @@ struct VirtIONetworkDeviceTests {
             require(hardware.status & 128 != 0, "feature rejection did not fail device")
         }
         withFixture(configure: { hardware in
-            hardware.offeredFeatures = VirtIOTransportFeature.version1
-                | VirtIONetworkFeature.mac
+            hardware.offeredFeatures = VirtIONetworkFeature.mac
+                | VirtIONetworkFeature.mergeableReceiveBuffers
         }) { device, hardware, _ in
             require(
                 device.initialize() == .missingRequiredFeature,
-                "device without mergeable RX headers was accepted"
+                "device without modern transport semantics was accepted"
             )
             require(
                 hardware.driverFeatures == 0,
-                "missing mergeable RX feature was partially negotiated"
+                "missing modern transport feature was partially negotiated"
             )
             require(
                 hardware.status & 128 != 0,
-                "missing mergeable RX feature did not fail device"
+                "missing modern transport feature did not fail device"
             )
         }
         withFixture(configure: { hardware in
