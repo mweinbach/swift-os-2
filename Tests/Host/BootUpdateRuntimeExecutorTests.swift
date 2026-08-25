@@ -454,6 +454,10 @@ struct BootUpdateRuntimeExecutorTests {
             ],
             "pre-write selector rejection leaked its media lease"
         )
+        expect(
+            !rejectedExecutor.durabilityRecoveryRequired,
+            "proven pre-write selector rejection quarantined safe media"
+        )
 
         var uncertainPort = TestBootUpdateRuntimePort(
             record: selectorCommitPendingRecord()
@@ -485,6 +489,57 @@ struct BootUpdateRuntimeExecutorTests {
             ],
             "uncertain selector result leaked its media lease"
         )
+        expect(
+            uncertainExecutor.durabilityRecoveryRequired,
+            "possibly written selector did not quarantine same-boot SD work"
+        )
+        uncertainPort.events = []
+        expect(
+            uncertainExecutor.serviceOnce(
+                through: &uncertainPort,
+                observation: normal(.a),
+                layout: layout,
+                maximumBlockCount: 3
+            ) == .failure(.durabilityRecoveryRequired),
+            "uncertain selector durability permitted another service effect"
+        )
+        expect(
+            uncertainExecutor.beginRelease(
+                descriptor(),
+                through: &uncertainPort,
+                observation: normal(.a),
+                layout: layout
+            ) == .failure(.durabilityRecoveryRequired),
+            "uncertain selector durability admitted a new release"
+        )
+        expect(
+            uncertainExecutor.recoverCurrentBoot(
+                through: &uncertainPort,
+                observation: normal(.a),
+                layout: layout
+            ) == .failure(.durabilityRecoveryRequired),
+            "same-boot recovery cleared uncertain selector durability"
+        )
+        expect(
+            uncertainExecutor.recoverSelectorFromRecovery(
+                through: &uncertainPort,
+                context: .recovery,
+                layout: layout
+            ) == .failure(.durabilityRecoveryRequired),
+            "uncertain selector durability granted recovery repair authority"
+        )
+        expect(
+            uncertainPort.events.isEmpty,
+            "quarantined selector durability reopened the shared SD owner"
+        )
+
+        var rebootedExecutor = BootUpdateRuntimeExecutor()
+        guard case .recovered = rebootedExecutor.recoverCurrentBoot(
+                  through: &uncertainPort,
+                  observation: normal(.a),
+                  layout: layout
+              )
+        else { fail("a fresh boot could not reconcile selector ambiguity") }
     }
 
     private static func repairsOnlyAPostHealthSelectorFromRecovery() {

@@ -164,10 +164,11 @@ private enum BootUpdateRuntimePersistenceResult {
 /// firmware boot observation has been recovered into the journal once.
 struct BootUpdateRuntimeExecutor {
     private(set) var recoveredCurrentBoot = false
-    /// A failed journal barrier leaves the executor unable to distinguish an
-    /// old durable record from a newly visible but not yet durable replica.
-    /// No further media effect is safe in this boot. A fresh executor after a
-    /// reset reopens the journal and reconciles whichever record survived.
+    /// A failed journal barrier or selector commit leaves the executor unable
+    /// to distinguish the old durable state from bytes that became visible but
+    /// may not survive a reset. No further media effect is safe in this boot.
+    /// A fresh executor after reset reopens the journal and reconciles the
+    /// surviving record and firmware-observed boot identity.
     private(set) var durabilityRecoveryRequired = false
 
     /// Repairs the only selector sector from a generic recovery environment.
@@ -377,6 +378,7 @@ struct BootUpdateRuntimeExecutor {
             case .rejectedBeforeWrite:
                 return .failure(.selectorCommitRejectedBeforeWrite)
             case .durabilityUncertain:
+                durabilityRecoveryRequired = true
                 return .failure(.selectorCommitDurabilityUncertain)
             case .committed:
                 break
