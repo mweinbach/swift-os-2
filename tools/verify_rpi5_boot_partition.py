@@ -37,11 +37,33 @@ REQUIRED_AB_RELEASE_ASSETS = frozenset({
 
 
 def is_forbidden_eeprom_update_path(path: str) -> bool:
-    name = Path(path).name.casefold()
-    return name == "recovery.bin" or (
-        name.startswith("pieeprom")
-        and Path(name).suffix in {".bin", ".sig", ".upd"}
+    return media.is_forbidden_eeprom_update_name(Path(path).name)
+
+
+def require_no_firmware_visible_eeprom_updates(
+    image: source_io.BoundedReadOnlyMedia,
+    partition: dict[str, int | bool],
+    *,
+    validate_hidden_sectors: bool,
+) -> None:
+    """Inspect root names only; firmware does not consult SHA256SUMS."""
+
+    reader = media.FAT32Reader(
+        image,
+        partition,
+        validate_hidden_sectors=validate_hidden_sectors,
     )
+    forbidden = sorted(
+        entry.name
+        for entry in reader._directory_entries(reader.root_cluster)
+        if not entry.is_directory
+        and media.is_forbidden_eeprom_update_name(entry.name)
+    )
+    if forbidden:
+        raise media.MediaError(
+            "FAT32 boot root contains forbidden EEPROM updater: "
+            + ", ".join(forbidden)
+        )
 
 
 def require_boot_manifest_assets(
@@ -270,6 +292,11 @@ def verify_stream(
         require_boot_manifest_assets(
             slot_results[slot],
             current_ab_release=selector is not None,
+        )
+        require_no_firmware_visible_eeprom_updates(
+            image,
+            slots[slot],
+            validate_hidden_sectors=validate_hidden_sectors,
         )
         slot_results[slot]["partition"] = slots[slot]
     if len(slot_results) == 2 and (

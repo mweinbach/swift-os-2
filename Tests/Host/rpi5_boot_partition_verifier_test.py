@@ -201,6 +201,32 @@ def add_unrelated_host_metadata(image: Path, boot_start: int) -> None:
         target.write(root)
 
 
+def add_unmanifested_root_file(
+    image: Path,
+    boot_start: int,
+    short_name: bytes,
+) -> None:
+    """Add a zero-length firmware-visible root file outside SHA256SUMS."""
+
+    require(len(short_name) == 11, "fixture FAT32 short name is malformed")
+    sectors_per_cluster, _, _, _ = fat_geometry(image, boot_start)
+    with image.open("r+b") as target:
+        for root_offset in root_directory_offsets(image, boot_start):
+            target.seek(root_offset)
+            directory = bytearray(target.read(sectors_per_cluster * 512))
+            for offset in range(0, len(directory), 32):
+                if directory[offset] != 0:
+                    continue
+                entry = bytearray(32)
+                entry[0:11] = short_name
+                entry[11] = 0x20
+                directory[offset:offset + 32] = entry
+                target.seek(root_offset)
+                target.write(directory)
+                return
+    raise AssertionError("fixture root directory has no free entry")
+
+
 def corrupt_kernel(image: Path, boot_start: int) -> None:
     sectors_per_cluster, _, _, data_start = fat_geometry(image, boot_start)
     root_offsets = root_directory_offsets(image, boot_start)
@@ -524,6 +550,27 @@ def main() -> int:
                 "self-consistent A/B payload enabled an EEPROM update",
             )
 
+        for short_name in (
+            b"RECOVERYBIN",
+            b"PIEEPROMBIN",
+            b"PIEEPROMSIG",
+            b"PIEEPROMUPD",
+        ):
+            unsafe_eeprom_file = root / (
+                "unmanifested-eeprom-" + short_name.decode("ascii") + ".img"
+            )
+            shutil.copyfile(pristine, unsafe_eeprom_file)
+            add_unmanifested_root_file(
+                unsafe_eeprom_file,
+                slot_b_start,
+                short_name,
+            )
+            error = verify(unsafe_eeprom_file, should_succeed=False)
+            require(
+                "forbidden EEPROM updater" in error,
+                "an unmanifested firmware-visible EEPROM updater was accepted",
+            )
+
         wrong_selector = root / "selector-journal-disagreement.img"
         shutil.copyfile(pristine, wrong_selector)
         set_selector_default_b(wrong_selector)
@@ -692,7 +739,7 @@ def main() -> int:
             "boot verifier did not explicitly refuse legacy A/B media",
         )
 
-    print("Raspberry Pi 5 boot partition verifier: 15 groups passed")
+    print("Raspberry Pi 5 boot partition verifier: 16 groups passed")
     return 0
 
 
