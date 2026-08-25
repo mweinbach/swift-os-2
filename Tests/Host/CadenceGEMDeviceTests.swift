@@ -84,6 +84,8 @@ private final class TestHardware {
     var broadcomClockControlSelected = false
     var mdioCommandCount = 0
     var mdioStuckAfterCommandCount: Int?
+    var phyIdentifierReadyAfterSpinCount: Int?
+    var transientPHYIdentifierValue: UInt16 = UInt16.max
 
     func read32(at offset: UInt) -> UInt32 {
         if offset == CadenceGEMRegisterLayout.networkStatus,
@@ -109,7 +111,11 @@ private final class TestHardware {
             let register = UInt8(truncatingIfNeeded: value >> 18) & 0x1f
             if operation == 2 {
                 let phyValue: UInt16
-                if register == 0x18, broadcomAuxiliaryMiscSelected,
+                if (register == 2 || register == 3),
+                   let readyAfter = phyIdentifierReadyAfterSpinCount,
+                   spinCount < readyAfter {
+                    phyValue = transientPHYIdentifierValue
+                } else if register == 0x18, broadcomAuxiliaryMiscSelected,
                    let auxiliary = broadcomAuxiliaryMiscShadow {
                     phyValue = auxiliary
                 } else if register == 0x1c, broadcomClockControlSelected,
@@ -428,12 +434,13 @@ struct CadenceGEMDeviceTests {
         selectsRGMIIBeforeStartingPHYAutonegotiation()
         programsBroadcomRGMIIClockDelaysBeforeAutonegotiation()
         configuresRP1s64BitDMADataBus()
+        waitsForPHYIdentityAfterExternalReset()
         reportsBoundedInitializationFailures()
         receivesAndRecyclesBuffersWithCacheOwnership()
         transmitsAndReportsBoundedCompletionFailures()
         acceptsUsedDescriptorReadAfterSuccessfulTransmit()
         mapsRP1WrapperStatusWithoutEmbeddingBringUpPolicy()
-        print("cadence GEM network device: 10 groups passed")
+        print("cadence GEM network device: 11 groups passed")
     }
 
     private static func validatesDMAStorageAndConfiguration() {
@@ -729,6 +736,85 @@ struct CadenceGEMDeviceTests {
             expect(
                 frame.withUnsafeBytes { device.transmit($0) } == .sent,
                 "RP1 GEM DMA reported a bus error because its 64-bit width was not programmed"
+            )
+        }
+    }
+
+    private static func waitsForPHYIdentityAfterExternalReset() {
+        for transitionalValue in [UInt16(0), UInt16.max] {
+            let fixture = GEMFixture(maximumPollCount: 8)
+            fixture.hardware.phyIdentifierReadyAfterSpinCount = 3
+            fixture.hardware.transientPHYIdentifierValue = transitionalValue
+            var device = fixture.makeDevice()
+
+            expect(
+                device.initialize() == .ready,
+                "a transient PHY identity immediately after reset permanently disabled Ethernet"
+            )
+            expect(
+                device.phyIdentifier1 == 0x600d
+                    && device.phyIdentifier2 == 0x8421,
+                "the recovered post-reset PHY identity was not retained"
+            )
+            expect(
+                fixture.hardware.spinCount == 3,
+                "PHY identity recovery did not stop immediately after valid data appeared"
+            )
+        }
+
+        do {
+            let fixture = GEMFixture(maximumPollCount: 4)
+            fixture.hardware.phyIdentifierReadyAfterSpinCount = 5
+            var device = fixture.makeDevice()
+
+            expect(
+                device.initialize() == .phyNotFound(
+                    identifier1: UInt16.max,
+                    identifier2: UInt16.max
+                ),
+                "an absent PHY did not preserve its exact final all-ones identity"
+            )
+            expect(
+                fixture.hardware.spinCount == 3,
+                "missing-PHY retries exceeded their caller-provided poll bound"
+            )
+        }
+
+        do {
+            let fixture = GEMFixture(maximumPollCount: 1_000)
+            fixture.hardware.phyIdentifierReadyAfterSpinCount = 300
+            var device = fixture.makeDevice()
+
+            expect(
+                device.initialize() == .phyNotFound(
+                    identifier1: UInt16.max,
+                    identifier2: UInt16.max
+                ),
+                "a stopped timer allowed unbounded PHY identity probing"
+            )
+            expect(
+                fixture.hardware.spinCount == 255
+                    && fixture.hardware.mdioCommandCount == 512,
+                "post-reset PHY discovery escaped its independent 256-read-pair cap"
+            )
+        }
+
+        do {
+            let fixture = GEMFixture(maximumPollCount: 100, maximumWaitTicks: 3)
+            fixture.hardware.phyIdentifierReadyAfterSpinCount = 10
+            fixture.hardware.ticksPerSpin = 1
+            var device = fixture.makeDevice()
+
+            expect(
+                device.initialize() == .phyNotFound(
+                    identifier1: UInt16.max,
+                    identifier2: UInt16.max
+                ),
+                "PHY discovery ignored its architectural-counter deadline"
+            )
+            expect(
+                fixture.hardware.spinCount == 3,
+                "post-reset PHY discovery ran past its elapsed-time deadline"
             )
         }
     }

@@ -422,6 +422,7 @@ struct CadenceGEMNetworkDevice<
         static var autonegotiationComplete: UInt16 { 1 << 5 }
         static var linkUp: UInt16 { 1 << 2 }
         static var managementIdle: UInt32 { 1 << 2 }
+        static var maximumIdentityProbeCount: UInt64 { 256 }
     }
 
     private enum BroadcomRGMII {
@@ -511,16 +512,42 @@ struct CadenceGEMNetworkDevice<
             at: CadenceGEMRegisterLayout.networkControl
         )
 
-        guard let identifier1 = readClause22(Clause22.identifier1),
-              let identifier2 = readClause22(Clause22.identifier2)
-        else {
-            return failInitialization(.mdioTimedOut)
+        // GPIO deassertion precedes this phase immediately. While the PHY's
+        // oscillator and strap latches settle, a functioning Clause 22 bus can
+        // transiently return all-zero or all-one identity words. Retry only a
+        // small, independently capped number of complete identity pairs.
+        let identityStartedAt = registers.counterValue()
+        var identityPollCount: UInt64 = 0
+        while identityPollCount < Clause22.maximumIdentityProbeCount,
+              waitIsPermitted(
+                  startedAt: identityStartedAt,
+                  pollCount: identityPollCount
+              ) {
+            guard let identifier1 = readClause22(Clause22.identifier1),
+                  let identifier2 = readClause22(Clause22.identifier2)
+            else {
+                return failInitialization(.mdioTimedOut)
+            }
+            phyIdentifier1 = identifier1
+            phyIdentifier2 = identifier2
+            if !Self.invalidPHYIdentifier(identifier1, identifier2) {
+                break
+            }
+            identityPollCount += 1
+            if identityPollCount < Clause22.maximumIdentityProbeCount,
+               waitIsPermitted(
+                   startedAt: identityStartedAt,
+                   pollCount: identityPollCount
+               ) {
+                registers.spinWaitHint()
+            }
         }
-        phyIdentifier1 = identifier1
-        phyIdentifier2 = identifier2
-        guard !Self.invalidPHYIdentifier(identifier1, identifier2) else {
+        guard !Self.invalidPHYIdentifier(phyIdentifier1, phyIdentifier2) else {
             return failInitialization(
-                .phyNotFound(identifier1: identifier1, identifier2: identifier2)
+                .phyNotFound(
+                    identifier1: phyIdentifier1,
+                    identifier2: phyIdentifier2
+                )
             )
         }
         guard configurePHYInterface() else {
