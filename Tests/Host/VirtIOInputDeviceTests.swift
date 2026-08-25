@@ -368,9 +368,10 @@ struct VirtIOInputDeviceTests {
         preservesPointerMotionBeforeButtonsAcrossBoundedPolls()
         boundsPollingAndRecyclesDescriptors()
         failsClosedOnMalformedCompletion()
+        failsClosedWhenDeviceStatusStopsBeingOperational()
         handlesConfigurationChanges()
         rejectsInvalidDevicesAndNegotiation()
-        print("VirtIO input device: 7 groups passed")
+        print("VirtIO input device: 8 groups passed")
     }
 
     private static func initializesModernEventQueue() {
@@ -671,6 +672,46 @@ struct VirtIOInputDeviceTests {
         )
         withExtendedLifetime(dma) {}
         withExtendedLifetime(duplicateDMA) {}
+    }
+
+    private static func failsClosedWhenDeviceStatusStopsBeingOperational() {
+        let resetHardware = VirtIOInputTestHardware()
+        let resetDMA = VirtIOInputTestDMA()
+        var resetDevice = initializedDevice(hardware: resetHardware, dma: resetDMA)
+        complete(resetHardware, 1, 30, 1)
+        let resetAvailableIndex = resetDMA.storage.eventQueue.cpuPhysicalAddress
+            + resetDMA.storage.eventQueueLayout.availableOffset + 2
+        resetHardware.status = 0
+        var resetSink = VirtIOInputRecordingSink()
+        expect(
+            resetDevice.poll(timestampTicks: 1, into: &resetSink) == .deviceFault,
+            "device reset without DRIVER_OK still consumed its input queue"
+        )
+        expect(
+            resetSink.events.isEmpty
+                && PhysicalBytes.readLE16(at: resetAvailableIndex) == 64,
+            "reset input device emitted events or recycled DMA ownership"
+        )
+
+        let failedHardware = VirtIOInputTestHardware()
+        let failedDMA = VirtIOInputTestDMA()
+        var failedDevice = initializedDevice(hardware: failedHardware, dma: failedDMA)
+        complete(failedHardware, 1, 30, 1)
+        let failedAvailableIndex = failedDMA.storage.eventQueue.cpuPhysicalAddress
+            + failedDMA.storage.eventQueueLayout.availableOffset + 2
+        failedHardware.status |= 128
+        var failedSink = VirtIOInputRecordingSink()
+        expect(
+            failedDevice.poll(timestampTicks: 2, into: &failedSink) == .deviceFault,
+            "FAILED input device still consumed its input queue"
+        )
+        expect(
+            failedSink.events.isEmpty
+                && PhysicalBytes.readLE16(at: failedAvailableIndex) == 64,
+            "FAILED input device emitted events or recycled DMA ownership"
+        )
+        withExtendedLifetime(resetDMA) {}
+        withExtendedLifetime(failedDMA) {}
     }
 
     private static func handlesConfigurationChanges() {

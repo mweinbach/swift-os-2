@@ -341,7 +341,7 @@ struct VirtIOInputDevice<Registers: VirtIOInputRegisterAccess> {
         else {
             return .invalidLimit
         }
-        guard !deviceNeedsReset else {
+        guard deviceIsOperational else {
             faultDevice()
             return .deviceFault
         }
@@ -468,9 +468,12 @@ struct VirtIOInputDevice<Registers: VirtIOInputRegisterAccess> {
         )
     }
 
-    private var deviceNeedsReset: Bool {
-        registers.read32(at: VirtIOInputMMIORegisterLayout.status)
-            & Status.deviceNeedsReset != 0
+    private var deviceIsOperational: Bool {
+        let status = registers.read32(
+            at: VirtIOInputMMIORegisterLayout.status
+        )
+        return status & Status.driverOK != 0
+            && status & (Status.failed | Status.deviceNeedsReset) == 0
     }
 
     private func readDeviceFeatures() -> UInt64 {
