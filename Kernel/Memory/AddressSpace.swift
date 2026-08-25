@@ -1,4 +1,6 @@
 struct AddressSpaceIdentifier: Equatable {
+    static let translationTableBitOffset: UInt64 = 48
+
     let value: UInt16
     let generation: UInt64
 
@@ -91,9 +93,11 @@ struct AddressSpaceMetadata: Equatable {
         self.identifier = identifier
     }
 
-    /// TTBR value for a 48-bit output address and an 8-bit ASID in [63:56].
+    /// TTBR value for a 48-bit output address and an 8-bit ASID in [55:48].
     var translationTableBaseRegisterValue: UInt64 {
-        rootTablePhysicalAddress | UInt64(identifier.value) << 56
+        rootTablePhysicalAddress
+            | UInt64(identifier.value)
+                << AddressSpaceIdentifier.translationTableBitOffset
     }
 }
 

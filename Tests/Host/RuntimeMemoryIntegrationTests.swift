@@ -481,8 +481,8 @@ struct RuntimeMemoryIntegrationTests {
                                             .translationTableBaseRegisterValue
                                             == tables.addressSpace
                                                 .rootTablePhysicalAddress
-                                                | UInt64(7) << 56,
-                                        "TTBR ASID encoding"
+                                                | UInt64(7) << 48,
+                                        "eight-bit TTBR ASID is outside bits 55 through 48"
                                     )
                                     expect(
                                         tables.summary.level2BlockCount == 4096,

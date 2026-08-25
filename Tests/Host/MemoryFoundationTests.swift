@@ -497,8 +497,17 @@ struct MemoryFoundationTests {
                 rootTablePhysicalAddress: 0x4200_0000,
                 identifier: wrapped.identifier
             )?.translationTableBaseRegisterValue
-                == (UInt64(1) << 56 | 0x4200_0000),
-            "user TTBR encoding"
+                == (UInt64(1) << 48 | 0x4200_0000),
+            "eight-bit TTBR ASID must occupy bits 55 through 48"
+        )
+        expect(
+            AddressSpaceMetadata(
+                kind: .user,
+                rootTablePhysicalAddress: 0x4200_0000,
+                identifier: allocation.identifier
+            )?.translationTableBaseRegisterValue
+                == (UInt64(0xff) << 48 | 0x4200_0000),
+            "maximum eight-bit TTBR ASID escaped bits 55 through 48"
         )
         expect(
             AddressSpaceMetadata(

@@ -231,7 +231,9 @@ extension AArch64 {
         addressSpaceIdentifier: UInt16
     ) {
         archInstallTTBR0(
-            rootPhysicalAddress | UInt64(addressSpaceIdentifier) << 56
+            rootPhysicalAddress
+                | UInt64(addressSpaceIdentifier)
+                    << AddressSpaceIdentifier.translationTableBitOffset
         )
     }
 
