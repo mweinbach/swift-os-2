@@ -342,8 +342,9 @@ animation policy remain shared.
 
 SwiftFS sits above the synchronous `BlockDevice` contract rather than VirtIO or
 SDHCI directly. It alternates complete metadata/data banks, reuses identical
-inactive metadata blocks to reduce SD wear, and publishes a CRC-protected
-superblock only after the inactive snapshot synchronizes. QEMU reaches it
+inactive metadata and file-data blocks to reduce SD wear, and publishes a
+CRC-protected superblock only after the inactive snapshot synchronizes. QEMU
+reaches it
 through a VirtIO-backed magic- and CRC-validated data volume; the Pi runtime
 derives a disjoint SwiftFS range beside the private log arena and exposes the
 same mounted-provider seam through stable classified allocations. The Pi SD
@@ -357,7 +358,8 @@ container geometry, usable capacity, measured I/O, and format limitations.
 The first file-service SVC uses fixed-width request/result records, validates
 whole EL0 ranges before copying, and confines each process to bounded generation-
 tagged handles. Its operation vocabulary is `open`, `read`, `write`, `stat`,
-`readdir`, and `close`. It is a real checked crossing, but not a POSIX ABI or a
+`readdir`, `close`, file creation, directory creation, removal, and
+same-volume rename. It is a real checked crossing, but not a POSIX ABI or a
 general system library.
 
 The eventual kernel ABI will cover process/thread control, virtual memory,

@@ -59,13 +59,15 @@ stable allocator-owned records. The provider is mounted at `/Users` behind a
 borrowed-provider backend; filesystem code contains no VirtIO addresses.
 
 The versioned EL0 file request/result ABI supports `open`, partial `read` and
-`write`, `stat`, restartable `readdir`, and `close`. The service validates whole
-user ranges before copying, uses a bounded per-process generation-tagged handle
-table, and rechecks mount, node, and requested-access policy. Host tests cross
-all six operations. The QEMU multi-boot smoke separately proves blank format
-and seed, a second-boot remount, live EL0 open/read/write/close while the
-scheduler continues preempting two threads, and a final remount that observes
-the EL0-written contents.
+`write`, `stat`, restartable `readdir`, `close`, file creation, directory
+creation, removal, and same-volume rename. The service validates whole user
+ranges before copying, uses bounded per-process generation-tagged handles,
+checks parent traversal and mount/role rights, generates mutation timestamps
+in the kernel, and revokes removed-node handles before slot reuse. Host tests
+cover all ten operations. The four-boot QEMU smoke proves blank format and
+seed, remount, live EL0 open/read/write/close/mkdir/create/rename/remove while
+two threads remain preemptible, and post-reboot renamed-file content and
+removed-file absence.
 
 The Raspberry Pi storage runtime reaches the same SwiftFS format and mounted-
 provider seam through a partition-bounded view of the removable SD device. Its
@@ -79,10 +81,11 @@ recovery. The current format-v2 A/B layout, trial/rollback, and power-cut
 recovery have not yet completed physical validation.
 
 The remaining limitations are meaningful: there is no executable loader,
-pathname-creating EL0 API, general process-credential model, POSIX compatibility
-layer, dynamic mount service, or EL0 file-manager application. SwiftFS currently
-commits whole bounded snapshots with reused unchanged metadata and is a
-correctness-first filesystem rather than a scalable general disk format. See
+general process-credential model, POSIX compatibility layer, dynamic mount
+service, or EL0 file-manager application. SwiftFS currently commits whole
+bounded snapshots while reusing unchanged metadata and file-data blocks; it
+remains a correctness-first filesystem rather than a scalable general disk
+format. See
 [Filesystems, partitions, and durability](filesystems.md) for its exact
 partition layout, usable capacity, measured write savings, and limitations.
 

@@ -96,14 +96,18 @@ unless a guest implementation and a repeatable test sit behind it.
 - A native modern VirtIO-MMIO block driver and crash-consistent SwiftFS user
   volume on QEMU. The runtime initializes or opens the magic- and CRC-validated
   data volume, isolates the kernel-log and user ranges, formats or remounts
-  alternating copy-on-write SwiftFS banks, seeds `Welcome.txt`, and publishes
-  the concrete provider from stable allocator-owned storage.
+  alternating copy-on-write SwiftFS banks, reuses unchanged metadata/file-data
+  sectors, elides identical writes, seeds `Welcome.txt`, and publishes the
+  concrete provider from stable allocator-owned storage. A deterministic host
+  matrix covers 3,360 power cuts, 11 corruption cases, and 29 publication traces.
 - A checked EL0 file-service crossing for the mounted `/Users` provider. Its
   versioned request/result records, whole-range user-copy validation, bounded
-  per-process handle table, and policy checks support `open`, `read`, `write`,
-  `stat`, `readdir`, and `close`. Host tests cover the complete operation set;
+  per-process handle table, durable node incarnations, and policy checks support
+  `open`, `read`, `write`, `stat`, `readdir`, `close`, file/directory creation,
+  removal, and same-volume rename. Host tests cover the complete operation set;
   the four-boot QEMU smoke proves format/seed, remount, live EL0
-  open/read/write/close under preemption, and post-write remount durability.
+  open/read/write/close/mkdir/create/rename/remove under preemption, and
+  post-reboot renamed-file contents plus removed-file absence.
 - A versioned 40-byte input record, fixed-capacity FIFO with sequence gaps and
   saturating loss/corruption accounting, and allocation-free USB HID boot
   keyboard/mouse decoders. Malformed, duplicate, reserved, and rollover reports
@@ -470,9 +474,9 @@ reported `PI_SIMPLE_FB_MISSING`, so no HDMI/display claim follows.
   preemption, and load balancing;
 - an executable loader, process creation/destruction, demand paging, copy-on-
   write, signals, or a stable user system library and syscall ABI;
-- filesystem growth beyond the bounded whole-snapshot SwiftFS design, EL0
-  create/remove/rename operations, process-credential permissions, dynamic
-  mounts, a general system library, or broader user-data recovery tooling;
+- filesystem growth beyond the bounded whole-snapshot SwiftFS design,
+  process-credential permissions, dynamic mounts, a general system library,
+  or broader user-data recovery tooling;
 - SMP/IRQ-driven VirtIO input service, RP1 PCIe/xHCI and USB-host HID input,
   entropy, and additional network drivers;
 - IPv6, IPv4 fragment reassembly, multicast subscription, general

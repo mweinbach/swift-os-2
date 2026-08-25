@@ -88,15 +88,19 @@ current format has the utilization of an extent-based filesystem.
 The mounted namespace publishes the volume as `/Users`; `/System`, `/Temporary`,
 `/Devices`, and `/Volumes/<name>` have separate role and capability policies.
 The checked EL0 file service currently supports `open`, `read`, `write`,
-`stat`, restartable `readdir`, and `close`. It is not a POSIX filesystem or a
-general userspace mount service.
+`stat`, restartable `readdir`, `close`, file creation, directory creation,
+removal, and same-volume rename. New nodes receive durable incarnation-tagged
+identities, so a stale open handle cannot silently become authority over a file
+that later reuses the same on-disk node slot. It is not a POSIX filesystem or
+a general userspace mount service.
 
 ## Commit, recovery, and current optimizations
 
 A mutation builds the complete next logical snapshot in the inactive bank.
-Every live file-data block is copied and checked; metadata is encoded for every
-node slot. An inactive metadata block that already matches its exact new bytes
-is reused instead of being rewritten. The commit then:
+Every live file-data block is checked and metadata is encoded for every node
+slot. Inactive metadata and data blocks that already match their exact full
+new bytes, including data ownership/generation/checksums, are reused instead
+of being rewritten. The commit then:
 
 1. Synchronizes the complete inactive snapshot.
 2. Writes the target bank's CRC-protected superblock with the next sequence.
@@ -115,15 +119,38 @@ Counting-backed host regressions currently verify:
   It adds 32 bounded comparison reads, trading cheaper reads for less SD erase
   amplification and wear.
 - A sparse 64-slot mount performs 68 block reads instead of the previous 192.
+- Validated highest-occupied/first-free hints reduce an empty-directory
+  missing lookup from 64 metadata-block reads to one, and reduce a sparse
+  first creation from 194 block reads to 130 without trusting failed commits.
+  The incremental Pi bootstrap hands its already verified hints directly to
+  the provider; a 128-slot sparse lookup similarly falls from 128 reads to one.
+- A stable 12-block file beside a one-block modified file requires one
+  file-data write instead of the previous 13; 12 bounded comparison reads avoid
+  rewriting the unchanged neighbor.
+- An identical in-place file write with unchanged timestamp performs one
+  metadata read and one affected data-block read, with no sector writes and no
+  durability barriers. Automatically generated modification times advance only
+  for changed bytes; an explicitly forced timestamp still commits.
+- A cooperative Raspberry Pi first format reuses its preceding bounded
+  blank-media proof: it writes only four sectors instead of 35 at the default
+  node capacity, while retaining all three format durability barriers.
+- Clean VirtIO/SDHCI barriers issue no device flush; each potentially dirty
+  write epoch still requires a successful flush, including uncertain writes.
+- A deterministic power-failure matrix covers 3,360 simulated power cuts, 11
+  corruption/conflict cases, and 29 ordered publication traces. Its optimized
+  host executable runs in approximately three seconds.
+- A four-boot QEMU smoke proves real EL0 mkdir/create/write/rename/remove and
+  verifies both renamed-file contents and deletion after reboot.
 - Snapshot and publication barriers, injected read/write/synchronization
   failures, old-snapshot fallback, capacity bounds, CRC validation, and QEMU
   remount persistence remain separately covered.
 
 The implementation is optimized for bounded memory, simple recovery, and
 predictable ownership. It is not yet optimized for large frequently modified
-datasets: each mutation still recopies every live payload block, requires two
-durability barriers, and reserves a complete second data bank. Worst-case
-hierarchy validation remains quadratic in the highest occupied node slot.
+datasets: a changed file's generation still requires rewriting all of that
+file's payload blocks, a real mutation requires two durability barriers, and a
+complete second data bank remains reserved. Worst-case hierarchy validation
+remains quadratic in the highest occupied node slot.
 
 ## Future format evolution
 
@@ -134,8 +161,8 @@ renaming an external filesystem as native support:
   partition boundaries.
 - Introduce clean-room journaled or log-structured extents so unchanged file
   payload is shared across committed snapshots instead of copied each mutation.
-- Add bounded checkpoint/replay, segment reclamation, wear-aware allocation,
-  and power-failure fault injection before relying on higher utilization.
+- Add bounded checkpoint/replay, segment reclamation, and wear-aware allocation,
+  retaining power-failure fault injection before relying on higher utilization.
 - Version any incompatible on-disk representation, keep existing media
   readable, and provide an explicit, verified migration before granting writes.
 - Measure create/overwrite/remount block counts, flush counts, usable capacity,

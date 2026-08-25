@@ -94,10 +94,11 @@ The verified QEMU path now includes:
 8. a crash-consistent SwiftFS provider over a native Swift VirtIO block driver.
    QEMU formats or remounts a magic- and CRC-validated data volume, publishes
    the provider through a stable allocator-owned record, mounts it at `/Users`,
-   and exposes checked EL0 `open`, `read`, `write`, `stat`, `readdir`, and
-   `close` operations. The
-   block smoke proves blank-media format and seed, remount, EL0 read/write while
-   preemption continues, and another remount that observes the EL0 write; and
+   and exposes checked EL0 `open`, `read`, `write`, `stat`, `readdir`, `close`,
+   file/directory creation, removal, and same-volume rename. The block smoke
+   proves blank-media format and seed, remount, EL0 read/write/mkdir/create/
+   rename/remove while preemption continues, and another remount that verifies
+   both the renamed file's contents and the removed file's absence; and
 9. a versioned input ABI, loss-aware queue, USB HID boot decoders, and a real
    single-CPU QEMU VirtIO keyboard/pointer path exercised through QMP and guest-
    owned DMA. Above that transport, backend-neutral file-browser state now
@@ -139,7 +140,7 @@ This is not yet a general-purpose OS. The next layers include accelerated QEMU
 pixel evidence, richer GPU primitives and font loading, a native Pi
 V3D/HVS/HDMI path, dynamic process/thread admission, independent process address
 spaces and process migration, general kernel preemption and load balancing, an
-executable loader, broader filesystem mutation and credential policy, Pi USB-
+executable loader, scalable filesystem allocation and credential policy, Pi USB-
 host input, a user-facing surface/window protocol, networking, and a stable
 system library and syscall ABI.
 
@@ -417,10 +418,11 @@ dynamic thread admission, independent process address spaces or process
 migration, general kernel preemption, or load balancing. QEMU
 now mounts a concrete crash-consistent
 SwiftFS provider at `/Users` over VirtIO block. Its checked EL0 file service
-implements `open`, `read`, `write`, `stat`, `readdir`, and `close`; host tests
-cover the complete operation surface, while the multi-boot smoke proves live
-open/read/write/close and remount durability. This is still a bounded first
-service, not an executable loader, general POSIX layer, process-credential
+implements `open`, `read`, `write`, `stat`, `readdir`, `close`, file/directory
+creation, removal, and same-volume rename; host tests cover the complete
+operation surface, while the multi-boot smoke proves live mutation, renamed
+content persistence, and deletion across a real reboot. This is still a bounded
+first service, not an executable loader, general POSIX layer, process-credential
 model, stable application ABI, or EL0 file-manager application.
 The input core now has a fixed-width ABI, a loss-aware queue, and USB HID boot
 keyboard/mouse decoders. In single-CPU monitor mode, modern VirtIO-MMIO keyboard

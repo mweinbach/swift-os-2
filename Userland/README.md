@@ -22,6 +22,21 @@ x2 = per-thread checksum
 `Syscall.S` is the only assembly in the payload because Swift cannot express
 `svc`. It is a leaf veneer with no policy and no mutable storage.
 
+## Persistent filesystem proof
+
+When the kernel exposes the checked filesystem service, thread one first opens,
+reads, updates, and closes the seeded `/Users/Welcome.txt` file. It then creates
+`/Users/ProofFolder`, creates and writes a file inside it, renames that file to
+`Renamed.txt`, and creates/removes a separate disposable file. All operations
+use the version-one fixed-width request/result records through SVC 32; paths
+and user buffers remain in independently linked EL0 memory.
+
+`make virtio-block-swiftfs-smoke` verifies the ordered live mutation markers
+while both userspace threads remain preemptible, then boots the same VirtIO
+disk again and checks the renamed file's exact content plus the disposable
+file's absence. This is a real bounded filesystem ABI, not a general POSIX
+layer or executable-loading claim.
+
 ## Object and image contract
 
 Build the sources into objects distinct from the kernel module:
