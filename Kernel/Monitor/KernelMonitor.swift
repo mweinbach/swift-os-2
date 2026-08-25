@@ -5,6 +5,21 @@ func serviceKernelMonitorWorkOnce(_ hook: KernelMonitorServiceHook?) {
     hook?()
 }
 
+protocol KernelMonitorStartupPresentation {
+    mutating func serviceStartupTransport()
+    mutating func presentStartupFrame() -> Bool
+}
+
+@inline(__always)
+func presentKernelMonitorStartupFrame<
+    Presentation: KernelMonitorStartupPresentation
+>(_ presentation: inout Presentation) -> Bool {
+    presentation.serviceStartupTransport()
+    guard presentation.presentStartupFrame() else { return false }
+    presentation.serviceStartupTransport()
+    return true
+}
+
 #if !KERNEL_MONITOR_SERVICE_HOOK_HOST_TEST
 struct KernelMonitor {
     private static let lineStorageOffset: UInt = 7168
@@ -66,7 +81,9 @@ struct KernelMonitor {
     }
 
     mutating func start() -> Bool {
+        serviceStartupTransport()
         terminal.clear()
+        serviceStartupTransport()
         emit("SWIFTOS KERNEL MONITOR\n", color: KernelTerminal.cyan)
         switch boardKind {
         case .qemuVirt:
@@ -76,9 +93,11 @@ struct KernelMonitor {
         }
         emit("TYPE HELP FOR COMMANDS\n\n", color: KernelTerminal.muted)
         prompt()
-        guard statusIndicator?.renderInitial(on: canvas) == true,
-              display.presentFullFrame()
-        else {
+        serviceStartupTransport()
+        guard statusIndicator?.renderInitial(on: canvas) == true else {
+            return false
+        }
+        guard presentKernelMonitorStartupFrame(&self) else {
             return false
         }
         usbDebug?.requestFullFrame()
@@ -495,6 +514,18 @@ struct KernelMonitor {
     private var linePointer: UnsafeMutablePointer<UInt8>? {
         UnsafeMutableRawPointer(bitPattern: lineStorageAddress)?
             .assumingMemoryBound(to: UInt8.self)
+    }
+}
+
+extension KernelMonitor: KernelMonitorStartupPresentation {
+    @inline(__always)
+    mutating func serviceStartupTransport() {
+        serviceUSBDebug()
+    }
+
+    @inline(__always)
+    mutating func presentStartupFrame() -> Bool {
+        display.presentFullFrame()
     }
 }
 #endif
