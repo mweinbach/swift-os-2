@@ -76,7 +76,8 @@ enum NetworkBootCoordinator {
                 dhcpRetryPolicy: DHCPv4RetryPolicy(
                     initialRetryTicks: retryTicks,
                     maximumRetryTicks: maximumRetryTicks
-                )
+                ),
+                counterFrequency: counterFrequency
             ),
             startAtTicks: startTicks
         )

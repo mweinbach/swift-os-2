@@ -68,6 +68,10 @@ struct NetworkBootCoordinatorTests {
                 "ARP probe interval does not scale with the counter frequency"
             )
             expect(
+                first.stack.timing.counterFrequency == counterFrequency,
+                "DHCP lease timing did not retain the real counter frequency"
+            )
+            expect(
                 first.stack.timing.dhcpRetryPolicy
                     == DHCPv4RetryPolicy(
                         initialRetryTicks: 100,
