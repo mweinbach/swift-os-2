@@ -91,13 +91,14 @@ struct SwiftFSPersistentProviderTests {
         rejectsCapacityAndOffsetOverflow()
         boundsSparseSnapshotValidationReads()
         reusesIdenticalInactiveMetadataBlocks()
+        reusesUnchangedNeighboringFileDataBlocks()
         preventsReusedNodeIdentifiersFromAliasing()
         preservesLegacyNodeIdentifiersAcrossMigration()
         rejectsExhaustedNodeIncarnationsAndRevisions()
         publishesOnlyAfterSnapshotSynchronization()
         recoversTheOlderCommittedSnapshot()
         rejectsCorruptMediaWithoutAValidSnapshot()
-        print("SwiftFS persistent provider host tests: 14 groups passed")
+        print("SwiftFS persistent provider host tests: 15 groups passed")
     }
 
     private static func validatesLayoutAndFormattingBounds() {
@@ -571,6 +572,101 @@ struct SwiftFSPersistentProviderTests {
                 name: "recovered",
                 kind: .regularFile,
                 second: 47
+            )
+        }
+    }
+
+    private static func reusesUnchangedNeighboringFileDataBlocks() {
+        let nodeCapacity: UInt32 = 16
+        let device = formattedDevice(
+            volumeID: 35,
+            nodeCapacity: nodeCapacity,
+            blockCount: 192
+        )
+        let layout = SwiftFSLayout(
+            geometry: device.geometry,
+            nodeCapacity: nodeCapacity
+        )!
+        let stableBlockCount = 12
+        let stableBytes = [UInt8](
+            repeating: 0x5a,
+            count: stableBlockCount * layout.dataPayloadByteCountPerBlock
+        )
+        withScratch { scratch in
+            var provider = requireMounted(device, volumeID: 35, scratch: scratch)
+            let stable = create(
+                &provider,
+                parent: provider.rootNodeIdentifier,
+                name: "stable.bin",
+                kind: .regularFile,
+                second: 88
+            )
+            write(&provider, file: stable, offset: 0, bytes: stableBytes)
+            let edited = create(
+                &provider,
+                parent: provider.rootNodeIdentifier,
+                name: "edited.bin",
+                kind: .regularFile,
+                second: 89
+            )
+
+            device.events.removeAll(keepingCapacity: true)
+            let readsBeforeMutation = device.readCount
+            write(&provider, file: edited, offset: 0, bytes: [0x71])
+            var dataWrites = 0
+            for event in device.events {
+                guard case .write(let block) = event else { continue }
+                let inFirstDataBank = block >= layout.dataBank0StartBlock
+                    && block < layout.dataBank0StartBlock
+                        + layout.dataBankBlockCount
+                let inSecondDataBank = block >= layout.dataBank1StartBlock
+                    && block < layout.dataBank1StartBlock
+                        + layout.dataBankBlockCount
+                if inFirstDataBank || inSecondDataBank { dataWrites += 1 }
+            }
+            expect(
+                dataWrites == 1,
+                "unchanged neighboring file-data blocks were rewritten"
+            )
+            expect(
+                device.readCount - readsBeforeMutation == 58,
+                "unchanged-file reuse changed its bounded comparison-read budget"
+            )
+            expect(
+                read(&provider, file: stable, count: stableBytes.count)
+                    == stableBytes,
+                "neighbor data comparison changed the stable file"
+            )
+            expect(
+                read(&provider, file: edited, count: 1) == [0x71],
+                "neighbor data comparison changed the edited file"
+            )
+            print(
+                "SwiftFS neighboring-file mutation: \(dataWrites) data write "
+                    + "instead of \(stableBlockCount + 1), with "
+                    + "\(stableBlockCount) comparison reads"
+            )
+
+            device.events.removeAll(keepingCapacity: true)
+            device.failReadBlock = layout.dataBank1StartBlock
+            let replacement: [UInt8] = [0x72]
+            replacement.withUnsafeBytes {
+                expect(
+                    provider.write(node: edited, at: 0, from: $0)
+                        == .failure(.ioFailure),
+                    "failed inactive data comparison was ignored"
+                )
+            }
+            expect(
+                device.events.isEmpty,
+                "failed data comparison wrote or published a snapshot"
+            )
+            expect(provider.isAvailable, "safe failed data comparison poisoned mount")
+            device.failReadBlock = nil
+            write(&provider, file: edited, offset: 0, bytes: replacement)
+            expect(
+                read(&provider, file: edited, count: 1) == replacement,
+                "data comparison failure blocked a safe retry"
             )
         }
     }

@@ -1318,6 +1318,28 @@ private extension SwiftFSPersistentProvider {
                         ) {
                             return .failure(.provider(failure))
                         }
+                        if oldRecord.generation == record.generation {
+                            // Full target-data comparisons borrow the second
+                            // scratch block, so refresh the source-owned name
+                            // before encoding this node's metadata.
+                            switch loadNode(slot: slot, into: auxiliaryScratch) {
+                            case .node(let reloaded):
+                                guard reloaded.generation == oldRecord.generation
+                                else {
+                                    isAvailable = false
+                                    return .failure(.provider(.corrupt))
+                                }
+                                outputName = SwiftFSOnDisk.nodeName(
+                                    in: auxiliaryScratch,
+                                    record: reloaded
+                                )
+                            case .empty:
+                                isAvailable = false
+                                return .failure(.provider(.corrupt))
+                            case .failure(let failure):
+                                return .failure(.provider(failure))
+                            }
+                        }
                     }
                     packedDataBlock += blockCount
                 }
@@ -1445,6 +1467,7 @@ private extension SwiftFSPersistentProvider {
         targetBank: UInt8,
         mutation: SwiftFSSnapshotMutation
     ) -> VFSProviderFailure? {
+        let candidateCanMatch = oldRecord.generation == newRecord.generation
         var fileBlockIndex: UInt64 = 0
         while fileBlockIndex < newRecord.dataBlockCount {
             if fileBlockIndex < oldRecord.dataBlockCount {
@@ -1492,6 +1515,17 @@ private extension SwiftFSPersistentProvider {
                       bank: targetBank
                   )
             else { return .noSpace }
+            if candidateCanMatch {
+                let existing = device.readBlock(
+                    at: targetBlock,
+                    into: auxiliaryScratch
+                )
+                guard existing == .success else { return .ioFailure }
+                if Self.blocksAreEqual(ioScratch, auxiliaryScratch) {
+                    fileBlockIndex += 1
+                    continue
+                }
+            }
             let written = Self.writeBlock(
                 targetBlock,
                 from: ioScratch,
