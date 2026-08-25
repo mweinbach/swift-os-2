@@ -186,6 +186,132 @@ def test_fresh_card_discovery_ignores_unrelated_fixed_disk() -> None:
     require(fake.calls[1][-1] == "/dev/disk4", "wrong disk was validated")
 
 
+def test_ab_card_discovery_accepts_fat12_and_firmware_fat32_selectors() -> None:
+    size = 128_177_930_240
+    selector_contents = [
+        "DOS_FAT_12",
+        "Windows_FAT_12",
+        "01",
+        "1",
+        "DOS_FAT_32",
+        "Windows_FAT_32",
+        "0C",
+        "c",
+        "0x0c",
+    ]
+    for content in selector_contents:
+        record = whole_record("disk4", size, swiftos=True, ab=True)
+        record["Partitions"][0]["Content"] = content
+        fake = FakeDiskutil([record], {"disk4": disk_info("disk4", size)})
+        with darwin_platform():
+            selected = logs.discover_swiftos_card(runner=fake)
+        require(
+            selected.identifier == "disk4",
+            f"firmware-compatible selector Content {content!r} was not discovered",
+        )
+        require(
+            fake.calls[0][1:] == ("list", "-plist", "external", "physical")
+            and len(fake.calls) == 2,
+            f"selector Content {content!r} bypassed fresh whole-disk validation",
+        )
+
+    historical = whole_record("disk5", size, swiftos=True, ab=True)
+    historical["Partitions"][0]["Content"] = "Windows_FAT_32"
+    historical["Partitions"][1]["VolumeName"] = "SWIFTOS-A"
+    historical["Partitions"][2]["VolumeName"] = "SWIFTOS-B"
+    fake = FakeDiskutil([historical], {"disk5": disk_info("disk5", size)})
+    with darwin_platform():
+        selected = logs.discover_swiftos_card("/dev/rdisk5", runner=fake)
+    require(
+        selected.identifier == "disk5",
+        "historical read-only A/B payload labels lost selector compatibility",
+    )
+
+
+def test_ab_card_discovery_rejects_malformed_firmware_fat32_topologies() -> None:
+    size = 128_177_930_240
+
+    def fresh() -> dict[str, object]:
+        record = whole_record("disk4", size, swiftos=True, ab=True)
+        record["Partitions"][0]["Content"] = "Windows_FAT_32"
+        return record
+
+    cases: list[tuple[str, dict[str, object]]] = []
+
+    wrong_selector_name = fresh()
+    wrong_selector_name["Partitions"][0]["VolumeName"] = "SWIFTOS-AB"
+    cases.append(("selector without exact SWIFTOS-CTL identity", wrong_selector_name))
+
+    wrong_selector_type = fresh()
+    wrong_selector_type["Partitions"][0]["Content"] = "Apple_APFS"
+    cases.append(("selector with non-FAT advisory content", wrong_selector_type))
+
+    wrong_selector_position = fresh()
+    wrong_selector_position["Partitions"][0], \
+        wrong_selector_position["Partitions"][1] = (
+            wrong_selector_position["Partitions"][1],
+            wrong_selector_position["Partitions"][0],
+        )
+    cases.append(("selector outside MBR partition one", wrong_selector_position))
+
+    swapped_canonical_slots = fresh()
+    swapped_canonical_slots["Partitions"][1], \
+        swapped_canonical_slots["Partitions"][2] = (
+            swapped_canonical_slots["Partitions"][2],
+            swapped_canonical_slots["Partitions"][1],
+        )
+    cases.append(("canonical payloads with swapped disk identities", swapped_canonical_slots))
+
+    missing_peer = fresh()
+    missing_peer["Partitions"].pop(2)
+    cases.append(("missing canonical payload peer", missing_peer))
+
+    mixed_payload_names = fresh()
+    mixed_payload_names["Partitions"][1]["VolumeName"] = "SWIFTOS-A"
+    cases.append(("mixed historical and canonical payload names", mixed_payload_names))
+
+    reversed_historical = fresh()
+    reversed_historical["Partitions"][1]["VolumeName"] = "SWIFTOS-B"
+    reversed_historical["Partitions"][2]["VolumeName"] = "SWIFTOS-A"
+    cases.append(("reversed historical payload identities", reversed_historical))
+
+    duplicate_selector = fresh()
+    duplicate_selector["Partitions"][2]["VolumeName"] = "SWIFTOS-CTL"
+    cases.append(("duplicate selector label inside a payload", duplicate_selector))
+
+    malformed_payload_name = fresh()
+    malformed_payload_name["Partitions"][1]["VolumeName"] = ["SWIFTOS-AB"]
+    cases.append(("unhashable non-string payload label", malformed_payload_name))
+
+    foreign_child_identity = fresh()
+    foreign_child_identity["Partitions"][2]["DeviceIdentifier"] = "disk7s3"
+    cases.append(("payload belonging to a different whole disk", foreign_child_identity))
+
+    wrong_data_type = fresh()
+    wrong_data_type["Partitions"][3]["Content"] = "DOS_FAT_32"
+    cases.append(("missing type-0xDA data partition", wrong_data_type))
+
+    extra_partition = fresh()
+    extra_partition["Partitions"].append(partition(
+        "disk4s5",
+        "DOS_FAT_32",
+        volume_name="SWIFTOS-AB",
+    ))
+    cases.append(("unexpected fifth partition", extra_partition))
+
+    for description, record in cases:
+        fake = FakeDiskutil([record], {"disk4": disk_info("disk4", size)})
+        with darwin_platform():
+            expect_error(
+                lambda fake=fake: logs.discover_swiftos_card(runner=fake),
+                "no removable external disk",
+            )
+        require(
+            len(fake.calls) == 1,
+            f"{description} reached removable whole-disk validation",
+        )
+
+
 def test_ambiguous_cards_and_unrelated_selection_are_refused() -> None:
     size = 64 * 1024 * 1024
     ambiguous = FakeDiskutil(
@@ -1304,6 +1430,8 @@ def test_live_request_bounds_are_checked_before_execution() -> None:
 def main() -> int:
     tests = [
         test_fresh_card_discovery_ignores_unrelated_fixed_disk,
+        test_ab_card_discovery_accepts_fat12_and_firmware_fat32_selectors,
+        test_ab_card_discovery_rejects_malformed_firmware_fat32_topologies,
         test_ambiguous_cards_and_unrelated_selection_are_refused,
         test_geometry_and_removability_must_match_fresh_info,
         test_card_inspection_is_read_only_geometry_bounded,

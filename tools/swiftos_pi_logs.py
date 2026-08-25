@@ -46,6 +46,23 @@ LOGICAL_BLOCK_BYTES = 512
 MAXIMUM_SEQUENCE = (1 << 64) - 1
 MAXIMUM_CONSOLE_CHUNK_BYTES = 16
 LIVE_DEVICE_PATTERN = re.compile(r"/dev/cu\.usbmodem[A-Za-z0-9._-]+")
+FAT12_PARTITION_CONTENT = frozenset({
+    "dosfat12",
+    "windowsfat12",
+    "01",
+    "1",
+    "0x01",
+    "0x1",
+})
+FAT32_LBA_PARTITION_CONTENT = frozenset({
+    "dosfat32",
+    "windowsfat32",
+    "0c",
+    "c",
+    "0x0c",
+    "0xc",
+})
+SWIFTOS_DATA_PARTITION_CONTENT = frozenset({"da", "0xda"})
 
 
 class PiLogToolError(Exception):
@@ -132,58 +149,50 @@ def _has_swiftos_partition_sentinels(record: Mapping[str, Any]) -> bool:
     partitions = record.get("Partitions")
     if not isinstance(partitions, list):
         return False
-    has_legacy_boot = False
-    has_selector = False
-    has_slot_a = False
-    has_slot_b = False
-    canonical_ab_slot_count = 0
-    has_data = False
-    for partition in partitions:
-        if not isinstance(partition, dict):
-            continue
-        content = _content_key(partition.get("Content"))
-        volume = partition.get("VolumeName")
-        if volume == "SWIFTOS" and content in {
-            "dosfat32",
-            "windowsfat32",
-            "0c",
-            "c",
-        }:
-            has_legacy_boot = True
-        if volume == "SWIFTOS-CTL" and content in {
-            "dosfat12",
-            "windowsfat12",
-            "01",
-            "1",
-        }:
-            has_selector = True
-        if volume == "SWIFTOS-A" and content in {
-            "dosfat32",
-            "windowsfat32",
-            "0c",
-            "c",
-        }:
-            has_slot_a = True
-        if volume == "SWIFTOS-B" and content in {
-            "dosfat32",
-            "windowsfat32",
-            "0c",
-            "c",
-        }:
-            has_slot_b = True
-        if volume == "SWIFTOS-AB" and content in {
-            "dosfat32",
-            "windowsfat32",
-            "0c",
-            "c",
-        }:
-            canonical_ab_slot_count += 1
-        if content in {"da", "0xda"}:
-            has_data = True
-    has_ab_boot = has_selector and (
-        (has_slot_a and has_slot_b) or canonical_ab_slot_count == 2
-    )
-    return has_data and (has_legacy_boot or has_ab_boot)
+    identifier = record.get("DeviceIdentifier")
+    if not isinstance(identifier, str) or not re.fullmatch(r"disk[0-9]+", identifier):
+        return False
+    if len(partitions) not in {2, 4}:
+        return False
+    for index, partition in enumerate(partitions, start=1):
+        if (
+            not isinstance(partition, dict)
+            or partition.get("DeviceIdentifier") != f"{identifier}s{index}"
+        ):
+            return False
+
+    if len(partitions) == 2:
+        boot, data = partitions
+        return (
+            boot.get("VolumeName") == "SWIFTOS"
+            and _content_key(boot.get("Content"))
+                in FAT32_LBA_PARTITION_CONTENT
+            and _content_key(data.get("Content"))
+                in SWIFTOS_DATA_PARTITION_CONTENT
+        )
+
+    selector, slot_a, slot_b, data = partitions
+    if (
+        selector.get("VolumeName") != "SWIFTOS-CTL"
+        or _content_key(selector.get("Content"))
+            not in FAT12_PARTITION_CONTENT | FAT32_LBA_PARTITION_CONTENT
+        or _content_key(slot_a.get("Content"))
+            not in FAT32_LBA_PARTITION_CONTENT
+        or _content_key(slot_b.get("Content"))
+            not in FAT32_LBA_PARTITION_CONTENT
+        or _content_key(data.get("Content"))
+            not in SWIFTOS_DATA_PARTITION_CONTENT
+    ):
+        return False
+    first_name = slot_a.get("VolumeName")
+    second_name = slot_b.get("VolumeName")
+    if not isinstance(first_name, str) or not isinstance(second_name, str):
+        return False
+    payload_names = (first_name, second_name)
+    return payload_names in {
+        ("SWIFTOS-AB", "SWIFTOS-AB"),
+        ("SWIFTOS-A", "SWIFTOS-B"),
+    }
 
 
 def _require_bool(
