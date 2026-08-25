@@ -724,6 +724,29 @@ def test_unbounded_log_layout_is_rejected_before_arena_scan() -> None:
             "invalid layout caused a persistent-arena scan")
 
 
+def test_empty_user_data_extent_is_rejected_before_arena_scan() -> None:
+    value = fixture_bytes()
+    block = bytearray(value[16 * 512:17 * 512])
+    struct.pack_into("<Q", block, 32, 30)
+    struct.pack_into("<Q", block, 40, 32)
+    struct.pack_into("<Q", block, 48, 0)
+    struct.pack_into("<I", block, 60, zlib.crc32(block[:60]) & 0xFFFF_FFFF)
+    value[16 * 512:17 * 512] = block
+    value[17 * 512:18 * 512] = block
+    source = RecordingBytesIO(value)
+    bounded = inspector.BoundedReadOnlyMedia(source, len(value))
+    expect_media_error(
+        lambda: inspector.inspect_stream(
+            bounded,
+            geometry(len(value)),
+            source_path="empty-user-data.img",
+        ),
+        "both SwiftOS data superblocks are invalid",
+    )
+    require(len(source.read_extents) == 3,
+            "empty user-data extent caused a persistent-arena scan")
+
+
 def test_source_open_is_read_only_and_refuses_symlinks() -> None:
     with tempfile.TemporaryDirectory(prefix="swiftos-log-inspector-") as temporary:
         root = Path(temporary)
@@ -806,6 +829,7 @@ def main() -> int:
         test_single_valid_superblock_recovers_both_sides,
         test_valid_superblock_disagreement_is_rejected,
         test_unbounded_log_layout_is_rejected_before_arena_scan,
+        test_empty_user_data_extent_is_rejected_before_arena_scan,
         test_source_open_is_read_only_and_refuses_symlinks,
         test_geometry_and_whole_device_contracts,
         test_cli_outputs_json_for_explicit_regular_image,

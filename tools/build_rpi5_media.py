@@ -2628,6 +2628,7 @@ def decode_data_layout(block: bytes, expected_blocks: int) -> dict[str, int]:
         or not 2 <= log_count <= MAX_LOG_BLOCKS
         or log_count * SECTOR_SIZE > MAX_LOG_BYTES
         or user_start != log_start + log_count
+        or user_count == 0
         or user_count != total - user_start
         or features != 0
         or stored_crc != crc32(block[:60])

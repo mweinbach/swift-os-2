@@ -426,6 +426,34 @@ def set_slot_hidden_sectors(
         target.write(struct.pack("<I", hidden_sectors))
 
 
+def exhaust_user_data_extent(image: Path) -> None:
+    with image.open("r+b") as target:
+        mbr = target.read(512)
+        data_start, data_count = struct.unpack_from("<II", mbr, 502)
+        log_blocks = data_count - 2
+        require(
+            2 <= log_blocks <= media.MAX_LOG_BLOCKS
+                and log_blocks * 512 <= media.MAX_LOG_BYTES,
+            "empty-user-data fixture exceeds the bounded log arena",
+        )
+        for replica in (0, 1):
+            offset = (data_start + replica) * 512
+            target.seek(offset)
+            block = bytearray(target.read(512))
+            require(len(block) == 512, "data superblock fixture is truncated")
+            struct.pack_into("<Q", block, 32, log_blocks)
+            struct.pack_into("<Q", block, 40, data_count)
+            struct.pack_into("<Q", block, 48, 0)
+            struct.pack_into(
+                "<I",
+                block,
+                60,
+                zlib.crc32(block[:60]) & 0xFFFF_FFFF,
+            )
+            target.seek(offset)
+            target.write(block)
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(
         prefix="swiftos-rpi5-boot-verifier-"
@@ -461,6 +489,15 @@ def main() -> int:
             and report["boot_slots"]["B"]["fat32"]["hidden_sectors"]
                 == slot_b_start,
             "whole-media verifier lost location-specific BPB_HiddSec",
+        )
+
+        empty_user_data = root / "empty-user-data.img"
+        shutil.copyfile(pristine, empty_user_data)
+        exhaust_user_data_extent(empty_user_data)
+        error = verify(empty_user_data, should_succeed=False)
+        require(
+            "both SwiftOS data superblocks are invalid" in error,
+            "boot verification accepted a data layout the guest kernel rejects",
         )
 
         for configuration in ("config.txt", "RESCUE-CONFIG.txt"):
