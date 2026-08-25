@@ -4,17 +4,20 @@ struct RaspberryPiFirmwareConsoleDiscoveryTests {
         resolvesAliasedFirmwareConsoleThroughParentRanges()
         resolvesAbsoluteFirmwareConsolePath()
         fallsBackOnlyWhenFirmwareConsoleIsAbsent()
+        redirectsFirmwareGPIOConsoleToMappedDebugUART()
+        rejectsUnsafeGPIOConsoleFallbacks()
+        rejectsUnmappedFirmwareSelectedUART()
         rejectsMalformedOrUnavailableFirmwareConsoles()
         acceptsOnlyRootBoardCompatibility()
         resolvesUniqueStandardAndLegacyPhandles()
         rejectsAmbiguousOrMalformedPhandleOwners()
-        print("Raspberry Pi firmware console discovery host tests: 7 passed")
+        print("Raspberry Pi firmware console discovery host tests: 10 passed")
     }
 
     private static func resolvesAliasedFirmwareConsoleThroughParentRanges() {
         withFixture(FirmwareConsoleFixture()) { tree, address in
             let expected = DeviceResource(
-                baseAddress: 0x20_0000_1000,
+                baseAddress: 0x10_7d00_1000,
                 length: 0x200
             )
             expect(
@@ -33,7 +36,7 @@ struct RaspberryPiFirmwareConsoleDiscoveryTests {
     private static func resolvesAbsoluteFirmwareConsolePath() {
         var fixture = FirmwareConsoleFixture()
         fixture.stdout = consoleCString(
-            "/soc@2000000000/serial@1000:921600n8"
+            "/soc@107d000000/serial@1000:921600n8"
         )
         fixture.includeAliases = false
         withFixture(fixture) { tree, address in
@@ -41,7 +44,7 @@ struct RaspberryPiFirmwareConsoleDiscoveryTests {
                 tree.chosenConsole(compatibleWith: "arm,pl011")
                     == .available(
                         DeviceResource(
-                            baseAddress: 0x20_0000_1000,
+                            baseAddress: 0x10_7d00_1000,
                             length: 0x200
                         )
                     ),
@@ -49,7 +52,7 @@ struct RaspberryPiFirmwareConsoleDiscoveryTests {
             )
             expect(
                 Platform.discover(deviceTreeAddress: address)?.serial
-                    .baseAddress == 0x20_0000_1000,
+                    .baseAddress == 0x10_7d00_1000,
                 "platform rejected the absolute firmware console path"
             )
         }
@@ -98,6 +101,133 @@ struct RaspberryPiFirmwareConsoleDiscoveryTests {
         }
     }
 
+    private static func redirectsFirmwareGPIOConsoleToMappedDebugUART() {
+        var fixture = FirmwareConsoleFixture()
+        fixture.stdout = consoleCString("serial0:115200n8")
+        fixture.selectedAlias = "serial0"
+        fixture.selectedBusBase = 0x1f_0002_f000
+        fixture.selectedCompatibility = "arm,pl011-axi"
+        fixture.selectedRegisterLength = 0x100
+        fixture.includeLegacyUART = true
+
+        withFixture(fixture) { tree, address in
+            let gpioUART = DeviceResource(
+                baseAddress: 0x1f_0003_0000,
+                length: 0x100
+            )
+            expect(
+                tree.chosenConsole(compatibleWith: "arm,pl011") == .invalid,
+                "RP1 GPIO UART unexpectedly matched the BCM2712 PL011 binding"
+            )
+            expect(
+                tree.chosenConsole(compatibleWith: "arm,pl011-axi")
+                    == .available(gpioUART),
+                "firmware-selected RP1 GPIO UART did not resolve safely"
+            )
+            expect(
+                Platform.discover(deviceTreeAddress: address)?.serial
+                    .baseAddress == 0x10_7d00_1000,
+                "GPIO-header firmware console did not retain mapped UART10"
+            )
+        }
+    }
+
+    private static func rejectsUnsafeGPIOConsoleFallbacks() {
+        var valid = FirmwareConsoleFixture()
+        valid.stdout = consoleCString("serial0:115200n8")
+        valid.selectedAlias = "serial0"
+        valid.selectedBusBase = 0x1f_0002_f000
+        valid.selectedCompatibility = "arm,pl011-axi"
+        valid.selectedRegisterLength = 0x100
+        valid.includeLegacyUART = true
+
+        var fixtures: [FirmwareConsoleFixture] = []
+
+        var wrongGPIOAddress = valid
+        wrongGPIOAddress.selectedBusBase = 0x1f_0003_f000
+        fixtures.append(wrongGPIOAddress)
+
+        var shortGPIORegisters = valid
+        shortGPIORegisters.selectedRegisterLength = 0x80
+        fixtures.append(shortGPIORegisters)
+
+        var oversizedGPIORegisters = valid
+        oversizedGPIORegisters.selectedRegisterLength = 0x200
+        fixtures.append(oversizedGPIORegisters)
+
+        var disabledGPIOUART = valid
+        disabledGPIOUART.selectedStatus = "disabled"
+        fixtures.append(disabledGPIOUART)
+
+        var disabledGPIOBus = valid
+        disabledGPIOBus.busStatus = "disabled"
+        fixtures.append(disabledGPIOBus)
+
+        var danglingGPIOAlias = valid
+        danglingGPIOAlias.alias = consoleCString("/missing/serial@1000")
+        fixtures.append(danglingGPIOAlias)
+
+        var ambiguousGPIOAlias = valid
+        ambiguousGPIOAlias.duplicateAlias = true
+        fixtures.append(ambiguousGPIOAlias)
+
+        var ambiguousGPIOSelection = valid
+        ambiguousGPIOSelection.duplicateStdout = true
+        fixtures.append(ambiguousGPIOSelection)
+
+        var ambiguousGPIONode = valid
+        ambiguousGPIONode.duplicateSelectedNode = true
+        fixtures.append(ambiguousGPIONode)
+
+        var missingDebugUART = valid
+        missingDebugUART.includeLegacyUART = false
+        fixtures.append(missingDebugUART)
+
+        var disabledDebugUART = valid
+        disabledDebugUART.legacyUARTStatus = "disabled"
+        fixtures.append(disabledDebugUART)
+
+        var shortDebugRegisters = valid
+        shortDebugRegisters.legacyUARTRegisterLength = 0x100
+        fixtures.append(shortDebugRegisters)
+
+        var wrongDebugAddress = valid
+        wrongDebugAddress.legacyUARTBaseAddress = 0x10_7d00_2000
+        fixtures.append(wrongDebugAddress)
+
+        for index in fixtures.indices {
+            withFixture(fixtures[index]) { _, address in
+                expect(
+                    Platform.discover(deviceTreeAddress: address) == nil,
+                    "unsafe GPIO-header console fixture \(index) used fallback"
+                )
+            }
+        }
+    }
+
+    private static func rejectsUnmappedFirmwareSelectedUART() {
+        var fixture = FirmwareConsoleFixture()
+        fixture.selectedBusBase = 0x20_0000_0000
+        fixture.includeLegacyUART = true
+
+        withFixture(fixture) { tree, address in
+            expect(
+                tree.chosenConsole(compatibleWith: "arm,pl011")
+                    == .available(
+                        DeviceResource(
+                            baseAddress: 0x20_0000_1000,
+                            length: 0x200
+                        )
+                    ),
+                "unmapped firmware-selected PL011 fixture did not resolve"
+            )
+            expect(
+                Platform.discover(deviceTreeAddress: address) == nil,
+                "an unmapped firmware-selected PL011 was accepted or redirected"
+            )
+        }
+    }
+
     private static func rejectsMalformedOrUnavailableFirmwareConsoles() {
         var fixtures: [FirmwareConsoleFixture] = []
 
@@ -115,7 +245,7 @@ struct RaspberryPiFirmwareConsoleDiscoveryTests {
         fixtures.append(emptyOptions)
 
         var relativeAlias = FirmwareConsoleFixture()
-        relativeAlias.alias = consoleCString("soc@2000000000/serial@1000")
+        relativeAlias.alias = consoleCString("soc@107d000000/serial@1000")
         fixtures.append(relativeAlias)
 
         var duplicateAlias = FirmwareConsoleFixture()
@@ -316,7 +446,9 @@ struct RaspberryPiFirmwareConsoleDiscoveryTests {
 
 private struct FirmwareConsoleFixture {
     var stdout: [UInt8]? = consoleCString("serial10:115200n8")
-    var alias = consoleCString("/soc@2000000000/serial@1000")
+    var alias = consoleCString("/soc@107d000000/serial@1000")
+    var selectedAlias = "serial10"
+    var selectedBusBase: UInt64 = 0x10_7d00_0000
     var includeChosen = true
     var includeAliases = true
     var duplicateAlias = false
@@ -328,6 +460,9 @@ private struct FirmwareConsoleFixture {
     var selectedRegisterLength: UInt32 = 0x200
     var duplicateSelectedNode = false
     var includeLegacyUART = false
+    var legacyUARTBaseAddress: UInt64 = 0x10_7d00_1000
+    var legacyUARTRegisterLength: UInt64 = 0x200
+    var legacyUARTStatus: String?
     var rootBoardIdentity = true
     var spoofChildBoardIdentity = false
     var controllerStandardPhandle: UInt32? = 1
@@ -344,7 +479,7 @@ private func makeFirmwareConsoleFixture(
 ) -> [UInt8] {
     let names = [
         "#address-cells", "#size-cells", "compatible", "reg", "ranges",
-        "status", "stdout-path", "serial10", "interrupt-parent",
+        "status", "stdout-path", "serial10", "serial0", "interrupt-parent",
         "interrupt-controller", "#interrupt-cells", "phandle",
         "linux,phandle", "interrupts",
     ]
@@ -408,13 +543,13 @@ private func makeFirmwareConsoleFixture(
     if fixture.includeAliases {
         consoleBeginNode("aliases", into: &structure)
         consoleProperty(
-            offsets["serial10"]!,
+            offsets[fixture.selectedAlias]!,
             fixture.alias,
             into: &structure
         )
         if fixture.duplicateAlias {
             consoleProperty(
-                offsets["serial10"]!,
+                offsets[fixture.selectedAlias]!,
                 fixture.alias,
                 into: &structure
             )
@@ -422,7 +557,7 @@ private func makeFirmwareConsoleFixture(
         consoleEndNode(into: &structure)
     }
 
-    consoleBeginNode("soc@2000000000", into: &structure)
+    consoleBeginNode("soc@107d000000", into: &structure)
     consoleProperty(
         offsets["#address-cells"]!,
         consoleBE32(1),
@@ -435,7 +570,7 @@ private func makeFirmwareConsoleFixture(
     )
     consoleProperty(
         offsets["ranges"]!,
-        consoleBE32(0) + consoleBE64(0x20_0000_0000)
+        consoleBE32(0) + consoleBE64(fixture.selectedBusBase)
             + consoleBE32(0x0010_0000),
         into: &structure
     )
@@ -462,9 +597,17 @@ private func makeFirmwareConsoleFixture(
         )
         consoleProperty(
             offsets["reg"]!,
-            consoleBE64(0x10_7d00_1000) + consoleBE64(0x200),
+            consoleBE64(fixture.legacyUARTBaseAddress)
+                + consoleBE64(fixture.legacyUARTRegisterLength),
             into: &structure
         )
+        if let status = fixture.legacyUARTStatus {
+            consoleProperty(
+                offsets["status"]!,
+                consoleCString(status),
+                into: &structure
+            )
+        }
         consoleEndNode(into: &structure)
     }
 

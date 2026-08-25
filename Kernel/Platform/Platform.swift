@@ -203,6 +203,7 @@ struct PlatformGraphicsResources: Equatable {
 
 struct Platform {
     private static let raspberryPi5DebugUART: UInt64 = 0x10_7d00_1000
+    private static let raspberryPi5GPIOUART0: UInt64 = 0x1f_0003_0000
 
     let kind: BoardKind
     let serial: DeviceResource
@@ -543,17 +544,27 @@ struct Platform {
     ) -> DeviceResource? {
         switch tree.chosenConsole(compatibleWith: "arm,pl011") {
         case .available(let resource):
-            return resource.length >= 0x200 ? resource : nil
+            guard resource.baseAddress == raspberryPi5DebugUART,
+                  resource.length >= 0x200
+            else { return nil }
+            return resource
         case .invalid:
-            // A present firmware selection is authoritative. Never redirect a
-            // malformed, disabled, or incompatible console to another UART.
-            return nil
+            // Recent firmware selects the RP1 GPIO-header console when the
+            // dedicated debug cable is absent. RP1 is not bootstrap-mapped,
+            // so recognize only its exact enabled AXI UART and keep using the
+            // independently authenticated, mapped BCM2712 debug UART below.
+            guard case .available(let gpioUART) = tree.chosenConsole(
+                      compatibleWith: "arm,pl011-axi"
+                  ), gpioUART.baseAddress == raspberryPi5GPIOUART0,
+                  gpioUART.length == 0x100
+            else { return nil }
         case .absent:
             break
         }
 
-        // Older synthetic and firmware trees omit /chosen/stdout-path. Only
-        // that genuinely absent contract permits the legacy UART10 fallback.
+        // Older trees omit stdout-path, while newer firmware may explicitly
+        // select the validated GPIO console above. Neither case authorizes
+        // an arbitrary PL011: only the enabled, bootstrap-mapped UART10 does.
         var nodeIndex = 0
         while nodeIndex < 64,
               let candidate = tree.resource(
