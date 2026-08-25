@@ -287,6 +287,7 @@ struct SDHCIBlockDevice<Registers: SDHCIRegisterAccess, Board: SDCardBoardContro
     private var state: SDHCIBlockDeviceState = .cold
     private var isHighCapacity = false
     private var relativeCardAddress: UInt32 = 0
+    private var hasPendingWrites = false
     private(set) var geometry: BlockDeviceGeometry
 
     init?(
@@ -556,16 +557,7 @@ struct SDHCIBlockDevice<Registers: SDHCIRegisterAccess, Board: SDCardBoardContro
               waitForInterrupt(SDHCIBit.bufferReadReady)
         else { return faultTransfer() }
 
-        var wordIndex = 0
-        while wordIndex < 128 {
-            let value = registers.read32(at: SDHCIRegisterLayout.bufferData)
-            let byteIndex = wordIndex * 4
-            output[byteIndex] = UInt8(truncatingIfNeeded: value)
-            output[byteIndex + 1] = UInt8(truncatingIfNeeded: value >> 8)
-            output[byteIndex + 2] = UInt8(truncatingIfNeeded: value >> 16)
-            output[byteIndex + 3] = UInt8(truncatingIfNeeded: value >> 24)
-            wordIndex += 1
-        }
+        readTransferBlock(into: output)
         guard waitForInterrupt(SDHCIBit.transferComplete) else {
             return faultTransfer()
         }
@@ -586,6 +578,9 @@ struct SDHCIBlockDevice<Registers: SDHCIRegisterAccess, Board: SDCardBoardContro
         guard let argument = commandArgument(for: logicalBlock) else {
             return .invalidBlock
         }
+        // CMD24 may report an error after the card has observed or partially
+        // accepted data. Keep a conservative barrier obligation in that case.
+        hasPendingWrites = true
         beginSingleBlockTransfer(reading: false)
         guard let response = command(
                   index: 24,
@@ -606,16 +601,7 @@ struct SDHCIBlockDevice<Registers: SDHCIRegisterAccess, Board: SDCardBoardContro
               waitForInterrupt(SDHCIBit.bufferWriteReady)
         else { return faultTransfer() }
 
-        var wordIndex = 0
-        while wordIndex < 128 {
-            let byteIndex = wordIndex * 4
-            let value = UInt32(input[byteIndex])
-                | UInt32(input[byteIndex + 1]) << 8
-                | UInt32(input[byteIndex + 2]) << 16
-                | UInt32(input[byteIndex + 3]) << 24
-            registers.write32(value, at: SDHCIRegisterLayout.bufferData)
-            wordIndex += 1
-        }
+        writeTransferBlock(from: input)
         registers.synchronizePostedWrites()
         guard waitForInterrupt(SDHCIBit.transferComplete) else {
             return faultTransfer()
@@ -625,6 +611,7 @@ struct SDHCIBlockDevice<Registers: SDHCIRegisterAccess, Board: SDCardBoardContro
 
     mutating func synchronize() -> BlockDeviceIOResult {
         guard state == .ready else { return .transportFailure }
+        guard hasPendingWrites else { return .success }
         let startedAt = registers.counterValue()
         var polls: UInt64 = 0
         while polls < configuration.maximumPollCount,
@@ -636,11 +623,73 @@ struct SDHCIBlockDevice<Registers: SDHCIRegisterAccess, Board: SDCardBoardContro
                       response: .short
                   ), !responseHasCardError(status.word0)
             else { return faultTransfer() }
-            if cardIsReadyForTransfer(status.word0) { return .success }
+            if cardIsReadyForTransfer(status.word0) {
+                hasPendingWrites = false
+                return .success
+            }
             polls += 1
             registers.spinWaitHint()
         }
         return faultTransfer()
+    }
+
+    private mutating func readTransferBlock(
+        into output: UnsafeMutableRawBufferPointer
+    ) {
+        guard let destination = output.baseAddress else { return }
+        if UInt(bitPattern: destination)
+            & UInt(MemoryLayout<UInt32>.alignment - 1) == 0 {
+            let words = destination.assumingMemoryBound(to: UInt32.self)
+            var index = 0
+            while index < 128 {
+                words[index] = registers.read32(
+                    at: SDHCIRegisterLayout.bufferData
+                ).littleEndian
+                index += 1
+            }
+            return
+        }
+
+        var index = 0
+        while index < 128 {
+            let value = registers.read32(at: SDHCIRegisterLayout.bufferData)
+            let byteIndex = index * 4
+            output[byteIndex] = UInt8(truncatingIfNeeded: value)
+            output[byteIndex + 1] = UInt8(truncatingIfNeeded: value >> 8)
+            output[byteIndex + 2] = UInt8(truncatingIfNeeded: value >> 16)
+            output[byteIndex + 3] = UInt8(truncatingIfNeeded: value >> 24)
+            index += 1
+        }
+    }
+
+    private mutating func writeTransferBlock(
+        from input: UnsafeRawBufferPointer
+    ) {
+        guard let source = input.baseAddress else { return }
+        if UInt(bitPattern: source)
+            & UInt(MemoryLayout<UInt32>.alignment - 1) == 0 {
+            let words = source.assumingMemoryBound(to: UInt32.self)
+            var index = 0
+            while index < 128 {
+                registers.write32(
+                    UInt32(littleEndian: words[index]),
+                    at: SDHCIRegisterLayout.bufferData
+                )
+                index += 1
+            }
+            return
+        }
+
+        var index = 0
+        while index < 128 {
+            let byteIndex = index * 4
+            let value = UInt32(input[byteIndex])
+                | UInt32(input[byteIndex + 1]) << 8
+                | UInt32(input[byteIndex + 2]) << 16
+                | UInt32(input[byteIndex + 3]) << 24
+            registers.write32(value, at: SDHCIRegisterLayout.bufferData)
+            index += 1
+        }
     }
 
     private mutating func beginSingleBlockTransfer(reading: Bool) {

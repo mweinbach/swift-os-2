@@ -38,6 +38,7 @@ private final class TestSDHCIHardware {
     var busyErrorStatus: UInt32 = 0
     var readCompletionErrorStatus: UInt32 = 0
     var writeResponseStatus: UInt32 = 0
+    var queuedCardStatusResponses: [UInt32] = []
     var readBlock = [UInt8](repeating: 0, count: 512)
     var writtenBlock = [UInt8]()
     var dataWordIndex = 0
@@ -142,7 +143,10 @@ private final class TestSDHCIHardware {
         case 9:
             publishLongResponse(csdWords)
         case 13:
-            write32Raw(0x10, (1 << 8) | (4 << 9))
+            let status = queuedCardStatusResponses.isEmpty
+                ? (1 << 8) | (4 << 9)
+                : queuedCardStatusResponses.removeFirst()
+            write32Raw(0x10, status)
         case 55:
             write32Raw(0x10, appCommandAccepted ? 1 << 5 : 0)
         case 17:
@@ -243,6 +247,9 @@ struct SDHCIBlockDeviceTests {
         selectsBoundedVersion3ClockDivisors()
         parsesVersion1AndVersion2CSDCapacity()
         initializesAndTransfersExactlyOneBlock()
+        coalescesDurabilityBarriersWithoutLosingFailedWrites()
+        sharesDurabilityEpochsAcrossPartitionAliases()
+        transfersUnalignedBuffersWithoutTouchingSentinels()
         preservesBoundsFailuresWithoutFaultingDevice()
         boundsResetClockAndCardNegotiationStalls()
         rejectsOCRAndCSDAddressingContradictions()
@@ -252,7 +259,7 @@ struct SDHCIBlockDeviceTests {
         honorsTransferCompletePriorityAtTimeoutBoundary()
         rejectsHostAndApplicationCommandAmbiguity()
         quiescesFirmwareHostBeforeBoardPowerCycle()
-        print("SDHCI block device: 12 groups passed")
+        print("SDHCI block device: 15 groups passed")
     }
 
     private static func selectsBoundedVersion3ClockDivisors() {
@@ -340,6 +347,169 @@ struct SDHCIBlockDeviceTests {
         expect(hardware.writtenBlock == input, "PIO write bytes were reordered")
         expect(hardware.commands.last?.index == 24, "CMD24 was not issued")
         expect(device.synchronize() == .success, "CMD13 flush failed")
+    }
+
+    private static func coalescesDurabilityBarriersWithoutLosingFailedWrites() {
+        let hardware = TestSDHCIHardware()
+        var device = makeDevice(hardware: hardware, board: TestSDCardBoard())
+        expect(device.initialize() == .ready, "SD durability fixture setup")
+        let initialStatusCount = cardStatusCommandCount(hardware)
+
+        expect(device.synchronize() == .success, "clean initial SD barrier")
+        expect(
+            cardStatusCommandCount(hardware) == initialStatusCount,
+            "clean SD transport issued CMD13"
+        )
+
+        var block = [UInt8](repeating: 0x72, count: 512)
+        expect(
+            block.withUnsafeMutableBytes { device.readBlock(at: 0, into: $0) }
+                == .success,
+            "read-only SD durability epoch"
+        )
+        expect(device.synchronize() == .success, "read-only SD barrier")
+        expect(
+            cardStatusCommandCount(hardware) == initialStatusCount,
+            "read-only SD epoch issued CMD13"
+        )
+
+        expect(
+            block.withUnsafeBytes { device.writeBlock(at: 2, from: $0) }
+                == .success,
+            "first dirty SD write"
+        )
+        expect(
+            block.withUnsafeBytes { device.writeBlock(at: 3, from: $0) }
+                == .success,
+            "second dirty SD write"
+        )
+        hardware.queuedCardStatusResponses = [7 << 9, (1 << 8) | (4 << 9)]
+        expect(device.synchronize() == .success, "programming SD card did not settle")
+        expect(
+            cardStatusCommandCount(hardware) == initialStatusCount + 2,
+            "SD barrier did not wait for the exact transfer-ready state"
+        )
+        expect(device.synchronize() == .success, "duplicate clean SD barrier")
+        expect(
+            cardStatusCommandCount(hardware) == initialStatusCount + 2,
+            "duplicate clean SD barrier issued CMD13"
+        )
+
+        hardware.writeResponseStatus = 1 << 26
+        expect(
+            block.withUnsafeBytes { device.writeBlock(at: 4, from: $0) }
+                == .readOnly,
+            "recoverable rejected SD write was not reported"
+        )
+        hardware.writeResponseStatus = 0
+        expect(
+            device.synchronize() == .success,
+            "attempted rejected SD write lost its conservative barrier"
+        )
+        expect(
+            cardStatusCommandCount(hardware) == initialStatusCount + 3,
+            "attempted rejected SD write was treated as clean"
+        )
+    }
+
+    private static func sharesDurabilityEpochsAcrossPartitionAliases() {
+        let hardware = TestSDHCIHardware()
+        var device = makeDevice(hardware: hardware, board: TestSDCardBoard())
+        expect(device.initialize() == .ready, "aliased SD durability fixture setup")
+        let initialStatusCount = cardStatusCommandCount(hardware)
+
+        withUnsafeMutablePointer(to: &device) { base in
+            guard let firstRange = BlockDeviceRange(
+                      startBlock: 2,
+                      blockCount: 8,
+                      within: base.pointee.geometry.logicalBlockCount
+                  ),
+                  let secondRange = BlockDeviceRange(
+                      startBlock: 10,
+                      blockCount: 8,
+                      within: base.pointee.geometry.logicalBlockCount
+                  ),
+                  var first = BorrowedBlockDeviceRegion(
+                      borrowing: base,
+                      partitionRange: firstRange
+                  ),
+                  var second = BorrowedBlockDeviceRegion(
+                      borrowing: base,
+                      partitionRange: secondRange
+                  )
+            else { fatalError("aliased SD partition construction") }
+
+            let block = [UInt8](repeating: 0x34, count: 512)
+            expect(
+                block.withUnsafeBytes { first.writeBlock(at: 0, from: $0) }
+                    == .success,
+                "first SD alias write"
+            )
+            expect(second.synchronize() == .success, "cross-alias SD barrier")
+            expect(
+                cardStatusCommandCount(hardware) == initialStatusCount + 1,
+                "SD alias barrier did not flush shared transport"
+            )
+            expect(first.synchronize() == .success, "clean first SD alias barrier")
+            expect(
+                cardStatusCommandCount(hardware) == initialStatusCount + 1,
+                "SD aliases did not share clean durability epoch"
+            )
+
+            expect(
+                block.withUnsafeBytes { second.writeBlock(at: 0, from: $0) }
+                    == .success,
+                "second SD alias write"
+            )
+            expect(first.synchronize() == .success, "second cross-alias SD barrier")
+            expect(
+                cardStatusCommandCount(hardware) == initialStatusCount + 2,
+                "new SD alias write lost its durability barrier"
+            )
+        }
+    }
+
+    private static func transfersUnalignedBuffersWithoutTouchingSentinels() {
+        let hardware = TestSDHCIHardware()
+        var device = makeDevice(hardware: hardware, board: TestSDCardBoard())
+        expect(device.initialize() == .ready, "unaligned SD fixture setup")
+
+        var input = [UInt8](repeating: 0xe3, count: 514)
+        for index in 0..<512 {
+            input[index + 1] = UInt8(truncatingIfNeeded: index &* 11)
+        }
+        let write = input.withUnsafeBytes { bytes in
+            let sector = UnsafeRawBufferPointer(
+                start: bytes.baseAddress!.advanced(by: 1),
+                count: 512
+            )
+            return device.writeBlock(at: 7, from: sector)
+        }
+        expect(write == .success, "unaligned SD sector write")
+        expect(
+            hardware.writtenBlock == Array(input[1..<513]),
+            "unaligned SD sector write payload changed"
+        )
+
+        var output = [UInt8](repeating: 0xb8, count: 514)
+        let read = output.withUnsafeMutableBytes { bytes in
+            let sector = UnsafeMutableRawBufferPointer(
+                start: bytes.baseAddress!.advanced(by: 1),
+                count: 512
+            )
+            return device.readBlock(at: 7, into: sector)
+        }
+        expect(read == .success, "unaligned SD sector read")
+        expect(output[0] == 0xb8, "unaligned SD read changed leading guard")
+        expect(output[513] == 0xb8, "unaligned SD read changed trailing guard")
+        expect(
+            Array(output[1..<513]) == hardware.readBlock,
+            "unaligned SD sector read payload changed"
+        )
+    }
+
+    private static func cardStatusCommandCount(_ hardware: TestSDHCIHardware) -> Int {
+        hardware.commands.filter { $0.index == 13 }.count
     }
 
     private static func preservesBoundsFailuresWithoutFaultingDevice() {

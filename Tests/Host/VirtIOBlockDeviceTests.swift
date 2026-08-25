@@ -299,12 +299,15 @@ struct VirtIOBlockDeviceTests {
         rejectsTranslatedDMAWithoutAccessPlatform()
         resetsOrQuarantinesPublishedDMAStorage()
         transfersCompleteBlocksAndFlushes()
+        coalescesDurabilityBarriersWithoutLosingFailedWrites()
+        sharesDurabilityEpochsAcrossPartitionAliases()
+        transfersUnalignedBuffersWithoutTouchingSentinels()
         enforcesReadOnlyAndBufferBounds()
         rejectsInvalidInitializationContracts()
         failsClosedOnTimedOutAndMalformedCompletions()
         rejectsConfigurationMutationAfterPublication()
         mapsDeviceReportedErrors()
-        print("VirtIO block device host tests: 12 groups passed")
+        print("VirtIO block device host tests: 15 groups passed")
     }
 
     private static func discoversMMIOIdentityInRequiredOrder() {
@@ -570,6 +573,179 @@ struct VirtIOBlockDeviceTests {
             expect(hardware.notifications == 3, "request notification count")
             expect(hardware.interruptStatus == 0, "used interrupt acknowledgment")
             expect(device.teardown() == .safeToRelease, "transfer teardown")
+        }
+    }
+
+    private static func coalescesDurabilityBarriersWithoutLosingFailedWrites() {
+        withDMAStorage { storage in
+            let hardware = VirtIOBlockTestHardware()
+            hardware.offeredFeatures = VirtIOTransportFeature.version1
+                | (UInt64(1) << 9)
+            guard case .ready(var device) =
+                    VirtIOBlockDevice<VirtIOBlockTestRegisters>.initialize(
+                        registers: VirtIOBlockTestRegisters(hardware: hardware),
+                        storage: storage
+                    )
+            else { fail("durability-epoch device initialization") }
+
+            expect(device.synchronize() == .success, "clean initial barrier")
+            expect(hardware.flushCount == 0, "clean device issued a flush")
+
+            var block = [UInt8](repeating: 0x6a, count: 512)
+            expect(
+                block.withUnsafeMutableBytes {
+                    device.readBlock(at: 0, into: $0)
+                } == .success,
+                "read-only durability epoch"
+            )
+            expect(device.synchronize() == .success, "read-only barrier")
+            expect(hardware.flushCount == 0, "read-only epoch issued a flush")
+
+            expect(
+                block.withUnsafeBytes { device.writeBlock(at: 2, from: $0) }
+                    == .success,
+                "first dirty-epoch write"
+            )
+            expect(
+                block.withUnsafeBytes { device.writeBlock(at: 3, from: $0) }
+                    == .success,
+                "second dirty-epoch write"
+            )
+            expect(device.synchronize() == .success, "dirty epoch flush")
+            expect(hardware.flushCount == 1, "dirty epoch did not flush once")
+            expect(device.synchronize() == .success, "duplicate clean barrier")
+            expect(hardware.flushCount == 1, "duplicate clean barrier flushed")
+
+            expect(
+                block.withUnsafeBytes { device.writeBlock(at: 4, from: $0) }
+                    == .success,
+                "new dirty-epoch write"
+            )
+            hardware.forcedRequestStatus = 1
+            expect(
+                device.synchronize() == .transportFailure,
+                "device-reported flush failure was accepted"
+            )
+            expect(hardware.flushCount == 2, "failed flush was not dispatched")
+            hardware.forcedRequestStatus = nil
+            expect(device.synchronize() == .success, "failed flush was not retried")
+            expect(hardware.flushCount == 3, "failed flush lost its dirty epoch")
+            expect(device.synchronize() == .success, "post-retry clean barrier")
+            expect(hardware.flushCount == 3, "successful retry did not clean epoch")
+
+            hardware.forcedRequestStatus = 1
+            expect(
+                block.withUnsafeBytes { device.writeBlock(at: 5, from: $0) }
+                    == .transportFailure,
+                "device-reported write failure was accepted"
+            )
+            hardware.forcedRequestStatus = nil
+            expect(
+                device.synchronize() == .success,
+                "uncertain failed write did not receive a durability barrier"
+            )
+            expect(hardware.flushCount == 4, "failed write was not marked dirty")
+            expect(device.teardown() == .safeToRelease, "durability-epoch teardown")
+        }
+    }
+
+    private static func sharesDurabilityEpochsAcrossPartitionAliases() {
+        withDMAStorage { storage in
+            let hardware = VirtIOBlockTestHardware()
+            hardware.offeredFeatures = VirtIOTransportFeature.version1
+                | (UInt64(1) << 9)
+            guard case .ready(var device) =
+                    VirtIOBlockDevice<VirtIOBlockTestRegisters>.initialize(
+                        registers: VirtIOBlockTestRegisters(hardware: hardware),
+                        storage: storage
+                    )
+            else { fail("aliased durability device initialization") }
+
+            withUnsafeMutablePointer(to: &device) { base in
+                guard let firstRange = BlockDeviceRange(
+                          startBlock: 1,
+                          blockCount: 8,
+                          within: base.pointee.geometry.logicalBlockCount
+                      ),
+                      let secondRange = BlockDeviceRange(
+                          startBlock: 9,
+                          blockCount: 8,
+                          within: base.pointee.geometry.logicalBlockCount
+                      ),
+                      var first = BorrowedBlockDeviceRegion(
+                          borrowing: base,
+                          partitionRange: firstRange
+                      ),
+                      var second = BorrowedBlockDeviceRegion(
+                          borrowing: base,
+                          partitionRange: secondRange
+                      )
+                else { fail("aliased durability partition construction") }
+
+                let block = [UInt8](repeating: 0x4b, count: 512)
+                expect(
+                    block.withUnsafeBytes { first.writeBlock(at: 0, from: $0) }
+                        == .success,
+                    "first alias write"
+                )
+                expect(second.synchronize() == .success, "cross-alias barrier")
+                expect(hardware.flushCount == 1, "cross-alias write was not flushed")
+                expect(first.synchronize() == .success, "clean first-alias barrier")
+                expect(hardware.flushCount == 1, "aliases did not share clean epoch")
+
+                expect(
+                    block.withUnsafeBytes { second.writeBlock(at: 0, from: $0) }
+                        == .success,
+                    "second alias write"
+                )
+                expect(first.synchronize() == .success, "second cross-alias barrier")
+                expect(hardware.flushCount == 2, "new alias write lost its barrier")
+            }
+
+            expect(device.teardown() == .safeToRelease, "aliased durability teardown")
+        }
+    }
+
+    private static func transfersUnalignedBuffersWithoutTouchingSentinels() {
+        withDMAStorage { storage in
+            let hardware = VirtIOBlockTestHardware()
+            hardware.offeredFeatures = VirtIOTransportFeature.version1
+            guard case .ready(var device) =
+                    VirtIOBlockDevice<VirtIOBlockTestRegisters>.initialize(
+                        registers: VirtIOBlockTestRegisters(hardware: hardware),
+                        storage: storage
+                    )
+            else { fail("unaligned VirtIO device initialization") }
+
+            var input = [UInt8](repeating: 0xe7, count: 514)
+            for index in 0..<512 {
+                input[index + 1] = UInt8(truncatingIfNeeded: index &* 13)
+            }
+            let write = input.withUnsafeBytes { bytes in
+                let sector = UnsafeRawBufferPointer(
+                    start: bytes.baseAddress!.advanced(by: 1),
+                    count: 512
+                )
+                return device.writeBlock(at: 6, from: sector)
+            }
+            expect(write == .success, "unaligned VirtIO sector write")
+
+            var output = [UInt8](repeating: 0x9c, count: 514)
+            let read = output.withUnsafeMutableBytes { bytes in
+                let sector = UnsafeMutableRawBufferPointer(
+                    start: bytes.baseAddress!.advanced(by: 1),
+                    count: 512
+                )
+                return device.readBlock(at: 6, into: sector)
+            }
+            expect(read == .success, "unaligned VirtIO sector read")
+            expect(output[0] == 0x9c, "unaligned VirtIO read changed leading guard")
+            expect(output[513] == 0x9c, "unaligned VirtIO read changed trailing guard")
+            expect(
+                Array(output[1..<513]) == Array(input[1..<513]),
+                "unaligned VirtIO sector payload changed"
+            )
+            expect(device.teardown() == .safeToRelease, "unaligned VirtIO teardown")
         }
     }
 

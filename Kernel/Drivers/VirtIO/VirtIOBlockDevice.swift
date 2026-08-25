@@ -279,6 +279,7 @@ struct VirtIOBlockDevice<Registers: VirtIOBlockRegisterAccess>: BlockDevice {
     private var state: VirtIOBlockDeviceState
     private var availableIndex: UInt16
     private var usedIndex: UInt16
+    private var hasPendingWrites = false
 
     let geometry: BlockDeviceGeometry
     let isReadOnly: Bool
@@ -505,15 +506,12 @@ struct VirtIOBlockDevice<Registers: VirtIOBlockRegisterAccess>: BlockDevice {
             deviceWritesData: true
         )
         guard result == .success else { return result }
-        guard let bytes = output.baseAddress?.assumingMemoryBound(to: UInt8.self)
+        guard let destination = output.baseAddress,
+              let source = UnsafeRawPointer(
+                  bitPattern: UInt(storage.data.cpuPhysicalAddress)
+              )
         else { return .invalidBuffer }
-        var index = 0
-        while index < geometry.logicalBlockByteCount {
-            bytes[index] = PhysicalBytes.read8(
-                at: storage.data.cpuPhysicalAddress + UInt64(index)
-            )
-            index += 1
-        }
+        copyLogicalBlock(from: source, to: destination)
         return .success
     }
 
@@ -530,16 +528,15 @@ struct VirtIOBlockDevice<Registers: VirtIOBlockRegisterAccess>: BlockDevice {
         else {
             return .invalidBuffer
         }
-        guard let bytes = input.baseAddress?.assumingMemoryBound(to: UInt8.self)
+        guard let source = input.baseAddress,
+              let destination = UnsafeMutableRawPointer(
+                  bitPattern: UInt(storage.data.cpuPhysicalAddress)
+              )
         else { return .invalidBuffer }
-        var index = 0
-        while index < geometry.logicalBlockByteCount {
-            PhysicalBytes.write8(
-                bytes[index],
-                at: storage.data.cpuPhysicalAddress + UInt64(index)
-            )
-            index += 1
-        }
+        copyLogicalBlock(from: source, to: destination)
+        // A device-reported failure may follow a partially completed write.
+        // Preserve the barrier obligation before publishing its descriptor.
+        hasPendingWrites = true
         return submit(
             type: RequestType.write,
             logicalBlock: logicalBlock,
@@ -550,16 +547,66 @@ struct VirtIOBlockDevice<Registers: VirtIOBlockRegisterAccess>: BlockDevice {
 
     mutating func synchronize() -> BlockDeviceIOResult {
         guard state == .ready else { return .transportFailure }
+        guard hasPendingWrites else { return .success }
         // A device that omits VIRTIO_BLK_F_FLUSH promises no flush command.
         // The common BlockDevice barrier is therefore already satisfied once
         // its completed write request becomes visible.
-        guard supportsFlush else { return .success }
-        return submit(
+        guard supportsFlush else {
+            hasPendingWrites = false
+            return .success
+        }
+        let result = submit(
             type: RequestType.flush,
             logicalBlock: 0,
             includesData: false,
             deviceWritesData: false
         )
+        if result == .success { hasPendingWrites = false }
+        return result
+    }
+
+    /// The common, disjoint path can use the kernel's optimized memory copy.
+    /// Preserve memmove semantics for unusual callers borrowing the bounce
+    /// allocation itself instead of corrupting overlapping source bytes.
+    @inline(__always)
+    private func copyLogicalBlock(
+        from source: UnsafeRawPointer,
+        to destination: UnsafeMutableRawPointer
+    ) {
+        let sourceAddress = UInt(bitPattern: source)
+        let destinationAddress = UInt(bitPattern: destination)
+        let byteCount = geometry.logicalBlockByteCount
+        guard sourceAddress != destinationAddress else { return }
+
+        if destinationAddress > sourceAddress,
+           destinationAddress - sourceAddress < UInt(byteCount) {
+            var index = byteCount
+            while index > 0 {
+                index -= 1
+                destination.storeBytes(
+                    of: source.load(fromByteOffset: index, as: UInt8.self),
+                    toByteOffset: index,
+                    as: UInt8.self
+                )
+            }
+            return
+        }
+
+        if sourceAddress > destinationAddress,
+           sourceAddress - destinationAddress < UInt(byteCount) {
+            var index = 0
+            while index < byteCount {
+                destination.storeBytes(
+                    of: source.load(fromByteOffset: index, as: UInt8.self),
+                    toByteOffset: index,
+                    as: UInt8.self
+                )
+                index += 1
+            }
+            return
+        }
+
+        destination.copyMemory(from: source, byteCount: byteCount)
     }
 
     private mutating func submit(
