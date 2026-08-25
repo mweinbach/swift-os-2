@@ -177,10 +177,22 @@ struct GICv2: InterruptControllerDriver {
         guard validResource(configurationValue.distributor),
               validResource(configurationValue.cpuInterface),
               contains(
+                  configurationValue.distributor,
+                  offset: Self.enableClear,
+                  width: 4
+              ),
+              contains(
+                  configurationValue.distributor,
+                  offset: Self.pendingClear,
+                  width: 4
+              ),
+              contains(
                   configurationValue.cpuInterface,
                   offset: Self.cpuControl,
                   width: 4
-              )
+              ),
+              timerInterruptID >= 16,
+              timerInterruptID < 32
         else { return false }
         let timerBit = UInt32(1) << (timerInterruptID & 31)
         MMIO.store32(
@@ -221,8 +233,11 @@ struct GICv2: InterruptControllerDriver {
 
     private func validResource(_ resource: DeviceResource) -> Bool {
         resource.baseAddress != 0
+            && resource.baseAddress & 0x3 == 0
+            && resource.length >= 4
             && resource.baseAddress <= UInt64(UInt.max)
             && resource.length <= UInt64(UInt.max)
+            && resource.length <= UInt64.max - resource.baseAddress
     }
 
     private func contains(

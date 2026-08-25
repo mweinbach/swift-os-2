@@ -111,7 +111,8 @@ struct PerCPUInterruptInitializationTests {
         initializesAndProgramsIndependentPhysicalTimers()
         handlesPhysicalTimerCounterRolloverAndBoundedCatchUp()
         rejectsInvalidResourcesBeforeTouchingMMIO()
-        print("per-CPU interrupt initialization host tests: 5 passed")
+        rejectsUnsafeShutdownResourcesBeforeTouchingMMIO()
+        print("per-CPU interrupt initialization host tests: 6 passed")
     }
 
     private static func initializesOneGlobalDistributorAndFourLocalGICCs() {
@@ -354,6 +355,79 @@ struct PerCPUInterruptInitializationTests {
             "zero distributor base reached local setup"
         )
         expect(TestHardware.operations.isEmpty, "invalid setup touched MMIO")
+    }
+
+    private static func rejectsUnsafeShutdownResourcesBeforeTouchingMMIO() {
+        let invalidConfigurations = [
+            GICv2Configuration(
+                distributor: DeviceResource(
+                    baseAddress: UInt64(distributorBase),
+                    length: 0x184
+                ),
+                cpuInterface: DeviceResource(
+                    baseAddress: UInt64(cpuBase),
+                    length: 0x1000
+                ),
+                timerInterruptID: timerInterruptID
+            ),
+            GICv2Configuration(
+                distributor: DeviceResource(
+                    baseAddress: UInt64(distributorBase),
+                    length: 0x1000
+                ),
+                cpuInterface: DeviceResource(
+                    baseAddress: UInt64(cpuBase),
+                    length: 0x1000
+                ),
+                timerInterruptID: 12
+            ),
+            GICv2Configuration(
+                distributor: DeviceResource(
+                    baseAddress: UInt64(distributorBase) + 1,
+                    length: 0x1000
+                ),
+                cpuInterface: DeviceResource(
+                    baseAddress: UInt64(cpuBase),
+                    length: 0x1000
+                ),
+                timerInterruptID: timerInterruptID
+            ),
+            GICv2Configuration(
+                distributor: DeviceResource(
+                    baseAddress: UInt64.max - 3,
+                    length: 0x1000
+                ),
+                cpuInterface: DeviceResource(
+                    baseAddress: UInt64(cpuBase),
+                    length: 0x1000
+                ),
+                timerInterruptID: timerInterruptID
+            ),
+        ]
+
+        for (index, configuration) in invalidConfigurations.enumerated() {
+            TestHardware.reset()
+            let driver = GICv2(configuration: configuration)
+            expect(
+                !driver.shutdownCurrentProcessor(),
+                "unsafe GICv2 shutdown configuration \(index) was accepted"
+            )
+            expect(
+                TestHardware.operations.isEmpty,
+                "unsafe GICv2 shutdown configuration \(index) touched MMIO"
+            )
+        }
+
+        TestHardware.reset()
+        let misaligned = GICv2(configuration: invalidConfigurations[2])
+        expect(
+            !misaligned.initializeDistributor(),
+            "misaligned distributor base reached initialization"
+        )
+        expect(
+            TestHardware.operations.isEmpty,
+            "misaligned distributor initialization touched MMIO"
+        )
     }
 
     private static func makeDriver() -> GICv2 {
