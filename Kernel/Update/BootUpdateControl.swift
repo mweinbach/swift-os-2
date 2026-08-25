@@ -453,6 +453,7 @@ struct BootControlRecord: Equatable {
               hasMagic(block, at: base),
               readLE16(block, at: base + 8) == formatVersion,
               readLE16(block, at: base + 10) == UInt16(encodedByteCount),
+              readLE32(block, at: base + 12) == 0,
               let address = block.baseAddress?.advanced(by: base),
               readLE32(block, at: base + 156)
                 == StorageCRC32.checksum(UnsafeRawBufferPointer(

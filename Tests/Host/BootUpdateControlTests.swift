@@ -42,13 +42,14 @@ struct BootUpdateControlTests {
         rejectsInvalidOuterSuperblockAuthority()
         repairsOneTornJournalReplica()
         rejectsNonzeroJournalGarbage()
+        rejectsReservedBootControlHeaderFlags()
         rejectsAmbiguousJournalMediaIdentity()
         copiesDisjointSlotChunksDurably()
         defersBootabilityUntilPayloadCopyCompletes()
         rejectsUnsafeFAT32MetadataActivationPolicies()
         preflightsFAT32ActivationMetadataBeforeInvalidation()
         relocatesFAT32SlotMetadataDuringConvergence()
-        print("boot update control host tests: 12 groups passed")
+        print("boot update control host tests: 13 groups passed")
     }
 
     private static let oldDigest = BootImageDigest(
@@ -390,6 +391,83 @@ struct BootUpdateControlTests {
                 BootControlJournal.open(&device, scratch: scratch)
                     == .failure(.corruptRecord),
                 "nonzero record garbage was treated as an empty journal"
+            )
+        }
+    }
+
+    private static func rejectsReservedBootControlHeaderFlags() {
+        let initial = BootControlRecord.initial(
+            confirmedSlot: .a,
+            generation: 1,
+            digest: oldDigest,
+            slotBlockCount: 8,
+            mediaLayoutFingerprint: 0x5357_4142_0000_0003
+        )!
+
+        for reservedOffset in 12..<16 {
+            var device = formattedDataDevice()
+            withScratch(byteCount: 512) { scratch in
+                expect(
+                    BootControlJournal.commit(
+                        initial,
+                        to: &device,
+                        scratch: scratch
+                    ) == .committed(block: 0, sequence: 1),
+                    "reserved boot-control header fixture did not initialize"
+                )
+                device.bytes[
+                    BootControlJournal.recordOffset + reservedOffset
+                ] = 0x80
+                refreshJournalCRC(in: &device.bytes, block: 0)
+                let before = device.bytes
+
+                expect(
+                    BootControlJournal.open(&device, scratch: scratch)
+                        == .failure(.corruptRecord),
+                    "CRC-valid reserved boot-control header flag was accepted"
+                )
+                expect(
+                    BootControlJournal.commit(
+                        initial,
+                        to: &device,
+                        scratch: scratch
+                    ) == .failure(.existingJournal(.corruptRecord)),
+                    "unknown boot-control header flags gained write authority"
+                )
+                expect(
+                    device.bytes == before,
+                    "rejected boot-control compatibility flags changed media"
+                )
+            }
+        }
+
+        var recoverable = formattedDataDevice()
+        withScratch(byteCount: 512) { scratch in
+            _ = BootControlJournal.commit(
+                initial,
+                to: &recoverable,
+                scratch: scratch
+            )
+            let writing = take(initial.beginCandidateWrite(
+                to: .b,
+                generation: 2,
+                digest: newDigest,
+                blockCount: 8,
+                trialToken: 19
+            ))
+            _ = BootControlJournal.commit(
+                writing,
+                to: &recoverable,
+                scratch: scratch
+            )
+            recoverable.bytes[
+                512 + BootControlJournal.recordOffset + 12
+            ] = 1
+            refreshJournalCRC(in: &recoverable.bytes, block: 1)
+            expect(
+                BootControlJournal.open(&recoverable, scratch: scratch)
+                    == .record(initial, .oneValidReplica),
+                "unknown newer header flags displaced a valid rollback replica"
             )
         }
     }
