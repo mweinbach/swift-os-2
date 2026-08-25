@@ -943,6 +943,12 @@ struct DWC2USBDebugGadget<Registers: DWC2RegisterAccess> {
             guard byteCount <= endpointZeroRequestedByteCount,
                   byteCount <= UInt16(controlReplyBuffer.count)
             else { return fail() }
+            if endpointZeroRequestedByteCount == 0 {
+                // A request with wLength == 0 has no DATA stage regardless of
+                // bmRequestType. USB control transfers always finish such
+                // requests with a device-to-host STATUS transaction.
+                return performControlAction(.statusIn)
+            }
             endpointZeroInReplyByteCount = byteCount
             endpointZeroInQueuedByteCount = 0
             endpointZeroInNeedsZeroLengthPacket = byteCount > 0

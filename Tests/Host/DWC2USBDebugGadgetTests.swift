@@ -274,6 +274,10 @@ struct DWC2USBDebugGadgetTests {
                     bank: bank,
                     gadget: &gadget
                 )
+                completesZeroLengthDescriptorWithStatusIn(
+                    bank: bank,
+                    gadget: &gadget
+                )
                 requestFullConfigurationDescriptor(
                     bank: bank,
                     gadget: &gadget
@@ -1460,6 +1464,56 @@ struct DWC2USBDebugGadgetTests {
         )
         completeEndpointZero(bank: bank, gadget: &gadget)
         completeEndpointZeroOutStatus(bank: bank, gadget: &gadget)
+    }
+
+    private static func completesZeroLengthDescriptorWithStatusIn(
+        bank: USBDebugGadgetRegisterBank,
+        gadget: inout DWC2USBDebugGadget<USBDebugGadgetTestRegisters>
+    ) {
+        let fifoStatus = Int(
+            DWC2RegisterLayout.endpoint0TransmitFIFOStatus / 4
+        )
+        let inputTransferSize = Int(
+            DWC2RegisterLayout.inEndpointTransferSize(0)! / 4
+        )
+        let outputTransferSize = Int(
+            DWC2RegisterLayout.outEndpointTransferSize(0)! / 4
+        )
+
+        bank.words[inputTransferSize] = 0xfeed_1234
+        bank.words[fifoStatus] = 64
+        injectSetup(
+            [0x80, USBStandardRequest.getDescriptor, 0,
+             USBDescriptorType.device, 0, 0, 0, 0],
+            bank: bank,
+            gadget: &gadget
+        )
+        expect(
+            bank.words[inputTransferSize] == 0xfeed_1234,
+            "zero-length descriptor queued without an EP0 request slot"
+        )
+        expect(
+            bank.words[outputTransferSize]
+                == DWC2TransferSize.endpoint0SetupReception,
+            "no-data descriptor incorrectly waited for a STATUS OUT packet"
+        )
+
+        bank.words[fifoStatus] = 1 << 16 | 64
+        expect(
+            gadget.service() == .none,
+            "zero-length descriptor did not retry its STATUS IN packet"
+        )
+        expect(
+            bank.words[inputTransferSize]
+                == DWC2TransferSize.endpoint0In(byteCount: 0),
+            "zero-length descriptor omitted the required STATUS IN packet"
+        )
+        completeEndpointZero(bank: bank, gadget: &gadget)
+        expect(
+            bank.words[outputTransferSize]
+                == DWC2TransferSize.endpoint0SetupReception,
+            "zero-length descriptor did not rearm the next SETUP"
+        )
     }
 
     private static func requestFullConfigurationDescriptor(
