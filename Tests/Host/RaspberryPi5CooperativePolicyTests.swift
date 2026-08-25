@@ -2,11 +2,13 @@
 struct RaspberryPi5CooperativePolicyTests {
     static func main() {
         selectsExactlyOneBlockingBootstrapPerPass()
+        prioritizesBootUpdateRecoveryBeforeNetwork()
+        blocksNetworkUntilTrialProbationIsReleased()
         permitsSteadyNetworkAndOneStorageStepTogether()
         adoptsWatchdogOnlyForObservedTryBootPayload()
         suppressesWatchdogServiceUntilDurableTrialHealth()
         reportsFlushAndLossMarkersExactlyOnce()
-        print("Raspberry Pi 5 cooperative policy: 5 groups passed")
+        print("Raspberry Pi 5 cooperative policy: 7 groups passed")
     }
 
     private static func adoptsWatchdogOnlyForObservedTryBootPayload() {
@@ -59,6 +61,8 @@ struct RaspberryPi5CooperativePolicyTests {
             RaspberryPi5CooperativePolicy.action(
                 storageBootstrapResolved: false,
                 storageHasWork: true,
+                bootUpdatePending: false,
+                trialWatchdogProbationActive: false,
                 networkBootstrapDeferred: true,
                 networkHasWork: true
             ) == .storageBootstrap,
@@ -68,10 +72,80 @@ struct RaspberryPi5CooperativePolicyTests {
             RaspberryPi5CooperativePolicy.action(
                 storageBootstrapResolved: true,
                 storageHasWork: true,
+                bootUpdatePending: false,
+                trialWatchdogProbationActive: false,
                 networkBootstrapDeferred: true,
                 networkHasWork: true
             ) == .networkBootstrap,
             "recovery ran in the blocking network-bootstrap pass"
+        )
+    }
+
+    private static func prioritizesBootUpdateRecoveryBeforeNetwork() {
+        expect(
+            RaspberryPi5CooperativePolicy.action(
+                storageBootstrapResolved: true,
+                storageHasWork: true,
+                bootUpdatePending: true,
+                trialWatchdogProbationActive: false,
+                networkBootstrapDeferred: true,
+                networkHasWork: true
+            ) == .storageCritical,
+            "deferred RP1 bootstrap preempted stable A/B reconciliation"
+        )
+        expect(
+            RaspberryPi5CooperativePolicy.action(
+                storageBootstrapResolved: true,
+                storageHasWork: true,
+                bootUpdatePending: true,
+                trialWatchdogProbationActive: true,
+                networkBootstrapDeferred: true,
+                networkHasWork: true
+            ) == .storageCritical,
+            "deferred RP1 bootstrap preempted tryboot candidate health"
+        )
+    }
+
+    private static func blocksNetworkUntilTrialProbationIsReleased() {
+        var probation = RaspberryPi5WatchdogProbationPolicy(
+            isTryBootCandidate: true
+        )
+        expect(
+            RaspberryPi5CooperativePolicy.action(
+                storageBootstrapResolved: true,
+                storageHasWork: true,
+                bootUpdatePending: false,
+                trialWatchdogProbationActive: probation.isTrialProbationActive,
+                networkBootstrapDeferred: true,
+                networkHasWork: true
+            ) == .storageCritical,
+            "network consumed an unreplenishable candidate watchdog window"
+        )
+        expect(
+            RaspberryPi5CooperativePolicy.action(
+                storageBootstrapResolved: true,
+                storageHasWork: false,
+                bootUpdatePending: false,
+                trialWatchdogProbationActive: probation.isTrialProbationActive,
+                networkBootstrapDeferred: true,
+                networkHasWork: true
+            ) == .idle,
+            "failed candidate storage authorized blocking network work"
+        )
+        expect(
+            probation.releaseAfterDurableCandidateHealth(),
+            "durable candidate health did not release network quarantine"
+        )
+        expect(
+            RaspberryPi5CooperativePolicy.action(
+                storageBootstrapResolved: true,
+                storageHasWork: true,
+                bootUpdatePending: false,
+                trialWatchdogProbationActive: probation.isTrialProbationActive,
+                networkBootstrapDeferred: true,
+                networkHasWork: true
+            ) == .networkBootstrap,
+            "network remained starved after candidate health became durable"
         )
     }
 
@@ -80,6 +154,8 @@ struct RaspberryPi5CooperativePolicyTests {
             RaspberryPi5CooperativePolicy.action(
                 storageBootstrapResolved: true,
                 storageHasWork: true,
+                bootUpdatePending: false,
+                trialWatchdogProbationActive: false,
                 networkBootstrapDeferred: false,
                 networkHasWork: true
             ) == .steadyState,
@@ -89,6 +165,8 @@ struct RaspberryPi5CooperativePolicyTests {
             RaspberryPi5CooperativePolicy.action(
                 storageBootstrapResolved: true,
                 storageHasWork: false,
+                bootUpdatePending: false,
+                trialWatchdogProbationActive: false,
                 networkBootstrapDeferred: false,
                 networkHasWork: false
             ) == .idle,

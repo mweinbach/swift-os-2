@@ -1,6 +1,7 @@
 enum RaspberryPi5CooperativeAction: UInt8, Equatable {
     case idle
     case storageBootstrap
+    case storageCritical
     case networkBootstrap
     case steadyState
 }
@@ -9,11 +10,22 @@ enum RaspberryPi5CooperativePolicy {
     static func action(
         storageBootstrapResolved: Bool,
         storageHasWork: Bool,
+        bootUpdatePending: Bool,
+        trialWatchdogProbationActive: Bool,
         networkBootstrapDeferred: Bool,
         networkHasWork: Bool
     ) -> RaspberryPi5CooperativeAction {
         if storageHasWork, !storageBootstrapResolved {
             return .storageBootstrap
+        }
+        if storageHasWork, bootUpdatePending {
+            return .storageCritical
+        }
+        if trialWatchdogProbationActive {
+            // PHY training and DHCP each have a twelve-second synchronous
+            // budget. Neither may consume a candidate's unreplenishable
+            // fifteen-second watchdog window before its health is durable.
+            return storageHasWork ? .storageCritical : .idle
         }
         if networkBootstrapDeferred { return .networkBootstrap }
         if storageHasWork || networkHasWork { return .steadyState }

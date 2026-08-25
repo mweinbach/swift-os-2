@@ -89,6 +89,10 @@ enum RaspberryPi5StorageRuntime {
         faulted || activeService?.signedVolumeBootstrapResolved == true
     }
 
+    static var bootUpdatePending: Bool {
+        bootUpdateState == .pending
+    }
+
     static var hasCooperativeWork: Bool {
         !faulted && (
             activeService != nil
@@ -130,8 +134,9 @@ enum RaspberryPi5StorageRuntime {
     }
 
     /// Runs only SD initialization, MBR selection, or signed-superblock open.
-    /// Recovery scanning is deliberately reserved until network bootstrap has
-    /// had its one blocking pass.
+    /// A/B reconciliation runs after the signed volume is available and before
+    /// potentially blocking network bootstrap; ordinary log recovery follows
+    /// once the critical media state and network observation are resolved.
     static func serviceBootstrapOnce() {
         if var gate = deferredActivation {
             guard gate.poll(nowTicks: AArch64.counterValue) else {
@@ -894,8 +899,10 @@ enum RaspberryPi5StorageRuntime {
 }
 
 /// One physical-board cooperative hook. USB remains first in KernelMonitor;
-/// storage validates signed media, then RP1 receives its single potentially
-/// blocking bootstrap pass, after which light network polling can coexist with
+/// storage validates signed media and resolves critical A/B reconciliation
+/// before RP1 receives its single potentially blocking bootstrap pass. During
+/// one-shot watchdog probation, network bootstrap remains deferred until exact
+/// candidate health is durable; light network polling can later coexist with
 /// one storage recovery/append operation.
 enum RaspberryPi5CooperativeRuntime {
     static func scheduleActivation(
@@ -937,6 +944,9 @@ enum RaspberryPi5CooperativeRuntime {
             storageBootstrapResolved:
                 RaspberryPi5StorageRuntime.signedVolumeBootstrapResolved,
             storageHasWork: RaspberryPi5StorageRuntime.hasCooperativeWork,
+            bootUpdatePending: RaspberryPi5StorageRuntime.bootUpdatePending,
+            trialWatchdogProbationActive:
+                RaspberryPi5WatchdogRuntime.isTrialProbationActive,
             networkBootstrapDeferred:
                 RP1GEMNetworkRuntime.hasDeferredBootstrap,
             networkHasWork: RP1GEMNetworkRuntime.hasCooperativeWork
@@ -945,6 +955,9 @@ enum RaspberryPi5CooperativeRuntime {
         case .storageBootstrap:
             RP1GEMNetworkRuntime.advanceDeferredGateWithoutStarting()
             RaspberryPi5StorageRuntime.serviceBootstrapOnce()
+        case .storageCritical:
+            RP1GEMNetworkRuntime.advanceDeferredGateWithoutStarting()
+            RaspberryPi5StorageRuntime.serviceRecoveryOrFlushOnce()
         case .networkBootstrap:
             RP1GEMNetworkRuntime.serviceOnce()
         case .steadyState:
