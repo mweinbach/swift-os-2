@@ -352,9 +352,12 @@ The exact artifacts, card geometry, markers, and unproven boundaries are in the
 The later [first v2 A/B-media attempt](hardware-evidence/2026-07-21-pi5-8gb-95959db-v2-empty.md)
 left the returned card's persistent-log arena empty. Subsequent source changes
 restored canonical per-slot FAT32 hidden-sector values and limited watchdog
-arming to candidate boots, but neither correction constitutes a successful
-physical v2 boot. Legacy-v1 hardware evidence must not be transferred to the
-new media layout.
+arming to candidate boots. A [newer corrected revision-3 attempt](hardware-evidence/2026-08-25-pi5-8gb-11003ca-v2-empty.md)
+also advertised the firmware-compatible `0x0c` selector hint and independently
+passed FAT12 filesystem verification, but still produced zero persistent boot
+epochs, USB devices, and observable Ethernet clients. These corrections do not
+constitute a successful physical v2 boot. Legacy-v1 hardware evidence must not
+be transferred to the new media layout.
 
 The newest boot reached a DWC2 bus reset and high-speed enumeration-done, then
 faulted on a valid eight-byte EP0 setup packet before descriptor/configuration
