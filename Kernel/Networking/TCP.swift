@@ -562,7 +562,10 @@ enum TCPConnectionPhase: UInt8, Equatable {
     case timeWait
 }
 
-enum TCPConnectionFailure: Equatable {
+// A raw discriminant prevents Swift from synthesizing the implicit Hashable
+// witness used for uninhabited-payload enums. That witness seeds Hasher with
+// arc4random_buf, which does not exist in the freestanding guest.
+enum TCPConnectionFailure: UInt8, Equatable {
     case retransmissionLimitExceeded
     case connectionReset
 }
