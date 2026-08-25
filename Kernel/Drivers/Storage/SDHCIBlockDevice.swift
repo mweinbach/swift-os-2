@@ -251,6 +251,8 @@ private enum SDHCIBit {
     static let resetCommand: UInt8 = 1 << 1
     static let resetData: UInt8 = 1 << 2
     static let voltage3V3: UInt32 = 1 << 24
+    /// OCR windows 3.2-3.3 V and 3.3-3.4 V overlap the fixed 3.3-V rail.
+    static let operatingVoltage3V3: UInt32 = 0x0030_0000
     static let readyForData: UInt32 = 1 << 8
     static let cardStateMask: UInt32 = 0xf << 9
     static let transferState: UInt32 = 4 << 9
@@ -422,12 +424,12 @@ struct SDHCIBlockDevice<Registers: SDHCIRegisterAccess, Board: SDCardBoardContro
             else { return failInitialization(command: 55) }
             guard let conditions = command(
                       index: 41,
-                      argument: 0x40ff_8000,
+                      argument: (1 << 30) | SDHCIBit.operatingVoltage3V3,
                       response: .shortWithoutCRC
                   )
             else { return failInitialization(command: 41) }
             if conditions.word0 & (1 << 31) != 0 {
-                guard conditions.word0 & 0x00ff_8000 != 0 else {
+                guard conditions.word0 & SDHCIBit.operatingVoltage3V3 != 0 else {
                     state = .faulted
                     return .unsupportedCard
                 }

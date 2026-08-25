@@ -245,11 +245,12 @@ struct SDHCIBlockDeviceTests {
         preservesBoundsFailuresWithoutFaultingDevice()
         boundsResetClockAndCardNegotiationStalls()
         rejectsOCRAndCSDAddressingContradictions()
+        restrictsOCRNegotiationToTheFixedThreeVoltRail()
         consumesBusyCompletionAndErrors()
         honorsTransferCompletePriorityAtTimeoutBoundary()
         rejectsHostAndApplicationCommandAmbiguity()
         quiescesFirmwareHostBeforeBoardPowerCycle()
-        print("SDHCI block device: 10 groups passed")
+        print("SDHCI block device: 11 groups passed")
     }
 
     private static func selectsBoundedVersion3ClockDivisors() {
@@ -430,6 +431,41 @@ struct SDHCIBlockDeviceTests {
             !mismatchHardware.commands.map(\.index).contains(24),
             "mismatched card reached CMD24"
         )
+    }
+
+    private static func restrictsOCRNegotiationToTheFixedThreeVoltRail() {
+        let compatible = TestSDHCIHardware()
+        compatible.operatingConditionsVoltage = 0x0030_0000
+        var compatibleDevice = makeDevice(
+            hardware: compatible,
+            board: TestSDCardBoard()
+        )
+        expect(
+            compatibleDevice.initialize() == .ready,
+            "card advertising the fixed 3.3-V OCR window was rejected"
+        )
+        expect(
+            compatible.commands.first { $0.index == 41 }?.argument
+                == 0x4030_0000,
+            "ACMD41 advertised voltages the fixed 3.3-V rail cannot supply"
+        )
+
+        for unsupportedVoltage in [UInt32(0x0000_8000), UInt32(0x0080_0000)] {
+            let incompatible = TestSDHCIHardware()
+            incompatible.operatingConditionsVoltage = unsupportedVoltage
+            var incompatibleDevice = makeDevice(
+                hardware: incompatible,
+                board: TestSDCardBoard()
+            )
+            expect(
+                incompatibleDevice.initialize() == .unsupportedCard,
+                "card without a 3.3-V OCR window reached data mode"
+            )
+            expect(
+                !incompatible.commands.map(\.index).contains(24),
+                "voltage-incompatible card reached CMD24"
+            )
+        }
     }
 
     private static func consumesBusyCompletionAndErrors() {
