@@ -359,6 +359,13 @@ epochs, USB devices, and observable Ethernet clients. These corrections do not
 constitute a successful physical v2 boot. Legacy-v1 hardware evidence must not
 be transferred to the new media layout.
 
+That failed artifact also omitted the firmware-auto-applied
+`overlays/bcm2712d0.dtbo` stepping overlay required by newer Pi 5 boards. New
+payload packages require and hash the overlay from the exact pinned firmware
+revision. Its effect on this particular board remains physically unverified;
+the current four-file factory rescue cannot authenticate it, so D0 rescue
+fallback remains unsupported until a versioned rescue-format upgrade.
+
 The newest boot reached a DWC2 bus reset and high-speed enumeration-done, then
 faulted on a valid eight-byte EP0 setup packet before descriptor/configuration
 completion. It stopped RP1 Ethernet on divergent normal/SET-alias SYS-clock

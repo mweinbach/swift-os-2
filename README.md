@@ -290,7 +290,12 @@ implicit Pi SPI EEPROM updates, enables DWC2 peripheral mode for USB-C
 debugging, and asks Pi firmware to select an HDMI mode from EDID and retain a
 32-bit boot framebuffer. It also pins the expanded DTB to a bounded 48 MiB
 window, outside both the reserved restart destination and the high-memory
-upload workspace. The kernel discovers and maps
+upload workspace. Each payload also includes the pinned
+`overlays/bcm2712d0.dtbo` stepping overlay that newer Pi 5 firmware can require
+before it hands control to any kernel; firmware applies it without an explicit
+`dtoverlay` setting. The older four-file partition-one rescue manifest does not
+cover this stepping overlay, so D0 rescue fallback remains unsupported pending
+a versioned rescue-format upgrade. The kernel discovers and maps
 the translated DWC2 and firmware-mailbox resources, powers the USB domain,
 initializes DWC2 in bounded polled device mode, and exposes a CDC ACM diagnostic
 display stream. It can mirror a firmware framebuffer or use a kernel-owned

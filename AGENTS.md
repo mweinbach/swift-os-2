@@ -42,7 +42,10 @@ link against Darwin or any Apple framework.
   firmware boot identity, never by volume label. Each slot's primary and backup
   FAT32 boot sectors must record that slot's actual partition start in
   `BPB_HiddSec`; those four-byte fields are the intentional raw-byte difference
-  between otherwise equivalent fresh slots. New media images use v2.
+  between otherwise equivalent fresh slots. Both payload slots must include
+  the pinned, hash-verified `overlays/bcm2712d0.dtbo` stepping overlay that
+  newer Pi 5 EEPROM firmware can apply before kernel handoff, together with
+  `overlays/dwc2.dtbo`. New media images use v2.
   Copying files cannot turn a v1 card into v2.
 - Treat first-time media initialization, v1-to-v2 migration, and routine v2
   slot updates as three different operations. Writing
@@ -78,8 +81,12 @@ link against Darwin or any Apple framework.
   selector to the prior confirmed slot. Preserve the partition-one factory
   rescue (`config.txt`, `kernel8.img`, canonical `bcm2712-rpi-5-b.dtb`, and
   `overlays/dwc2.dtbo`) throughout routine updates. It currently reuses the
-  full release kernel, DTB, and pinned USB-C overlay; a future media revision
-  should pin a smaller rescue-specific build. Physical Pi tryboot,
+  full release kernel, DTB, and pinned USB-C overlay. Its four-file v2 rescue
+  manifest cannot authenticate the newer required BCM2712 D0 stepping overlay;
+  D0 rescue fallback remains unsupported until a future versioned rescue
+  manifest can validate it without weakening selector write authority. A
+  future media revision should also pin a smaller rescue-specific build.
+  Physical Pi tryboot,
   watchdog rollback, rescue fallback, and microSD power-cut behavior remain
   unverified, so never describe this design as unbrickable.
   Tryboot watchdog probation begins after the required initial adoption/service

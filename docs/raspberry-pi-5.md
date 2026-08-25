@@ -45,6 +45,7 @@ The payload file set is:
 | `config.txt` | Selects the 64-bit image and debug handoff. |
 | `kernel8.img` | Raw SwiftOS AArch64 Image with a 4 KiB-page header. |
 | `bcm2712-rpi-5-b.dtb` | Source hardware description, patched by firmware at boot. |
+| `overlays/bcm2712d0.dtbo` | Pinned BCM2712 D0 stepping overlay automatically required by newer Pi 5 firmware. |
 | `overlays/dwc2.dtbo` | Official firmware overlay selecting the USB-C DWC2 controller. |
 | `BOOT-MANIFEST.txt` | Human-readable, explicitly unverified manifest. |
 | `BUILD-METADATA.txt` | Input hashes, SwiftOS revision/dirty state, and firmware-repository revision. |
@@ -65,6 +66,17 @@ authority is restricted to
 `autoboot.txt`'s single 512-byte cluster at partition-relative block 15; it
 cannot express a write to the MBR, selector metadata, rescue files, either
 payload slot, logs, or SwiftFS.
+
+Newer Raspberry Pi 5 boards may require the firmware-auto-applied
+`overlays/bcm2712d0.dtbo` before any kernel or UART output starts. A Raspberry
+Pi engineer identified this exact missing-file failure and the reporter
+[confirmed that restoring the overlay restored boot](https://forums.raspberrypi.com/viewtopic.php?t=399116).
+Both FAT32 payload slots include the non-empty, SHA-256-verified overlay from
+the same pinned firmware revision as the DTB and DWC2 overlay. The existing
+192-byte, four-file selector rescue manifest cannot authenticate a fifth rescue
+file. Consequently the immutable FAT12 rescue intentionally retains its
+existing four-file contract, and rescue fallback on a board requiring the D0
+overlay remains unsupported until a versioned rescue format validates it.
 
 New images advertise this FAT12 selector with MBR partition type `0x0c`, the
 firmware-compatible FAT LBA hint demonstrated by an actual Raspberry Pi 5
@@ -93,10 +105,11 @@ The firmware normally prefers `kernel_2712.img` on BCM2712 and falls back to
 mapping contract. The AArch64 Image header declares the 4 KiB page-size encoding,
 and the board linker aligns executable and mapping storage to 4 KiB.
 
-The DTB and DWC2 overlay come from `boot/bcm2712-rpi-5-b.dtb` and
+The DTB, BCM2712 D0 stepping overlay, and DWC2 overlay come from
+`boot/bcm2712-rpi-5-b.dtb`, `boot/overlays/bcm2712d0.dtbo`, and
 `boot/overlays/dwc2.dtbo` in a caller-supplied, pinned
 checkout of [raspberrypi/firmware](https://github.com/raspberrypi/firmware).
-The packager verifies both files against that Git revision, records their
+The packager verifies all three files against that Git revision, records their
 individual hashes, and refuses to overwrite a non-empty directory. That value
 identifies the `raspberrypi/firmware` file set, not the board's EEPROM bootloader
 revision; physical evidence must record the EEPROM build separately. Given
