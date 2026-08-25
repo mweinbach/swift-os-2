@@ -596,7 +596,10 @@ struct SDHCIBlockDevice<Registers: SDHCIRegisterAccess, Board: SDCardBoardContro
               )
         else { return faultTransfer() }
         if response.word0 & SDHCIBit.writeProtectViolation != 0 {
-            _ = recoverCommandAndDataLines()
+            guard recoverCommandAndDataLines() else {
+                state = .faulted
+                return .transportFailure
+            }
             return .readOnly
         }
         guard !responseHasCardError(response.word0),

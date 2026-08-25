@@ -37,6 +37,7 @@ private final class TestSDHCIHardware {
     var busyTransferCompletes = true
     var busyErrorStatus: UInt32 = 0
     var readCompletionErrorStatus: UInt32 = 0
+    var writeResponseStatus: UInt32 = 0
     var readBlock = [UInt8](repeating: 0, count: 512)
     var writtenBlock = [UInt8]()
     var dataWordIndex = 0
@@ -148,7 +149,7 @@ private final class TestSDHCIHardware {
             write32Raw(0x10, 0)
             dataWordIndex = 0
         case 24:
-            write32Raw(0x10, 0)
+            write32Raw(0x10, writeResponseStatus)
             writtenBlock.removeAll(keepingCapacity: true)
         default:
             write32Raw(0x10, 0)
@@ -246,11 +247,12 @@ struct SDHCIBlockDeviceTests {
         boundsResetClockAndCardNegotiationStalls()
         rejectsOCRAndCSDAddressingContradictions()
         restrictsOCRNegotiationToTheFixedThreeVoltRail()
+        quarantinesWriteProtectionWhenLineRecoveryFails()
         consumesBusyCompletionAndErrors()
         honorsTransferCompletePriorityAtTimeoutBoundary()
         rejectsHostAndApplicationCommandAmbiguity()
         quiescesFirmwareHostBeforeBoardPowerCycle()
-        print("SDHCI block device: 11 groups passed")
+        print("SDHCI block device: 12 groups passed")
     }
 
     private static func selectsBoundedVersion3ClockDivisors() {
@@ -466,6 +468,57 @@ struct SDHCIBlockDeviceTests {
                 "voltage-incompatible card reached CMD24"
             )
         }
+    }
+
+    private static func quarantinesWriteProtectionWhenLineRecoveryFails() {
+        let healthy = TestSDHCIHardware()
+        var healthyDevice = makeDevice(
+            hardware: healthy,
+            board: TestSDCardBoard()
+        )
+        expect(healthyDevice.initialize() == .ready, "read-only fixture setup")
+        healthy.writeResponseStatus = 1 << 26
+        let input = [UInt8](repeating: 0xa5, count: 512)
+        expect(
+            input.withUnsafeBytes {
+                healthyDevice.writeBlock(at: 1, from: $0)
+            } == .readOnly,
+            "recoverable write protection did not preserve read-only status"
+        )
+        var output = [UInt8](repeating: 0, count: 512)
+        expect(
+            output.withUnsafeMutableBytes {
+                healthyDevice.readBlock(at: 1, into: $0)
+            } == .success,
+            "successful protected-write recovery poisoned later reads"
+        )
+
+        let stuck = TestSDHCIHardware()
+        var stuckDevice = makeDevice(
+            hardware: stuck,
+            board: TestSDCardBoard(),
+            maximumPollCount: 8
+        )
+        expect(stuckDevice.initialize() == .ready, "stuck-reset fixture setup")
+        stuck.writeResponseStatus = 1 << 26
+        stuck.resetStuck = true
+        expect(
+            input.withUnsafeBytes {
+                stuckDevice.writeBlock(at: 1, from: $0)
+            } == .transportFailure,
+            "failed command/data reset was misreported as safe write protection"
+        )
+        let commandCount = stuck.commands.count
+        expect(
+            output.withUnsafeMutableBytes {
+                stuckDevice.readBlock(at: 1, into: $0)
+            } == .transportFailure,
+            "unrecoverable protected write left the SD transport usable"
+        )
+        expect(
+            stuck.commands.count == commandCount,
+            "quarantined SD transport issued another card command"
+        )
     }
 
     private static func consumesBusyCompletionAndErrors() {
