@@ -103,11 +103,13 @@ python3 tools/swiftos_pi_logs.py show \
 `show --json` re-emits the bounded, recognized-format report. Saved captures
 must be regular, non-symlink files with the supported format and bounded size.
 
-A regular packaged image can be examined without `diskutil` or privilege:
+A regular packaged image can be examined without `diskutil` or privilege. Use
+the exact revision-labeled release directory printed by `make rpi5-package`:
 
 ```sh
+RPI5_RELEASE_DIR=.build/raspberry-pi-5/releases/rpi5-REVISION-RANDOM
 python3 tools/swiftos_pi_logs.py card \
-  --image .build/raspberry-pi-5/swiftos-rpi5-media.img \
+  --image "$RPI5_RELEASE_DIR/swiftos-rpi5-media.img" \
   --summary-only
 ```
 

@@ -230,6 +230,14 @@ make rpi5-inspect
 RPI5_FIRMWARE=/path/to/pinned/raspberrypi-firmware make rpi5-package
 ```
 
+Every packaging invocation creates a fresh revision-labeled directory under
+`.build/raspberry-pi-5/releases/` and prints its exact location. The directory
+contains the pinned `boot/` files, `swiftos-rpi5-media.img`, and separate JSON
+reports proving complete media inspection and trusted-manifest verification of
+both A/B payloads. Existing release artifacts are preserved; use the newly
+printed path instead of assuming an older image in `.build/raspberry-pi-5/` is
+compatible with the current kernel.
+
 `rpi5-inspect` validates the Image header, link addresses, BCM2712 high-MMIO
 bootstrap descriptor, architecture, and unresolved-symbol contract. Packaging
 first probes the pinned firmware DTB for the exact UART10, GICv2, PSCI, CPU,
