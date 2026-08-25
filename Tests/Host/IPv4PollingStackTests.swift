@@ -20,9 +20,10 @@ struct IPv4PollingStackTests {
         preservesDeadlinesAndNeighborAgeAcrossCounterWrap()
         rejectsSpoofedDHCPEnvelopesAndAcceptsRelays()
         rejectsForeignDHCPServersAndUnsolicitedARP()
+        rejectsInvalidARPClaimsAndReplyEnvelopes()
         answersICMPEchoRequests()
         deliversInboundUDPAndRejectsInvalidBounds()
-        print("IPv4 polling stack: 9 groups passed")
+        print("IPv4 polling stack: 10 groups passed")
     }
 
     private static func drivesDHCPDiscoverOfferRequestAndAck() {
@@ -854,6 +855,126 @@ struct IPv4PollingStackTests {
         }
         expect(stack.neighbors.count == 0,
                "unsolicited ARP reply populated the neighbor cache")
+    }
+
+    private static func rejectsInvalidARPClaimsAndReplyEnvelopes() {
+        let localAddress = IPv4Address(10, 7, 0, 10)
+        let peerAddress = IPv4Address(10, 7, 0, 20)
+        var stack = staticallyConfiguredStack(address: localAddress)
+        var link = FakeNetworkLink(macAddress: localMAC)
+        var receive = [UInt8](repeating: 0, count: 1_514)
+        var transmit = [UInt8](repeating: 0, count: 1_514)
+
+        link.inboundFrame = makeARPFrame(
+            operation: .request,
+            senderHardwareAddress: peerMAC,
+            senderProtocolAddress: localAddress,
+            targetHardwareAddress: .zero,
+            targetProtocolAddress: localAddress,
+            ethernetDestination: .broadcast
+        )
+        guard case .packetIgnored = poll(
+            &stack,
+            link: &link,
+            nowTicks: 1,
+            receive: &receive,
+            transmit: &transmit
+        ) else {
+            fail("ARP request claiming the local IPv4 address was trusted")
+        }
+        expect(stack.neighbors.count == 0,
+               "local-address ARP conflict poisoned the neighbor cache")
+
+        link.inboundFrame = makeARPFrame(
+            operation: .request,
+            senderHardwareAddress: peerMAC,
+            senderProtocolAddress: IPv4Address(203, 0, 113, 7),
+            targetHardwareAddress: .zero,
+            targetProtocolAddress: localAddress,
+            ethernetDestination: .broadcast
+        )
+        guard case .packetIgnored = poll(
+            &stack,
+            link: &link,
+            nowTicks: 2,
+            receive: &receive,
+            transmit: &transmit
+        ) else {
+            fail("off-subnet ARP sender was trusted as a local neighbor")
+        }
+        expect(stack.neighbors.count == 0,
+               "off-subnet ARP claim poisoned the neighbor cache")
+
+        link.inboundFrame = makeARPFrame(
+            operation: .request,
+            senderHardwareAddress: peerMAC,
+            senderProtocolAddress: peerAddress,
+            targetHardwareAddress: routerMAC,
+            targetProtocolAddress: localAddress,
+            ethernetDestination: .broadcast
+        )
+        guard case .packetIgnored = poll(
+            &stack,
+            link: &link,
+            nowTicks: 3,
+            receive: &receive,
+            transmit: &transmit
+        ) else {
+            fail("ARP request addressed to another target MAC was trusted")
+        }
+        expect(stack.neighbors.count == 0,
+               "foreign-target ARP request poisoned the neighbor cache")
+
+        expect(
+            sendUDP(
+                &stack,
+                link: &link,
+                destinationAddress: peerAddress,
+                sourcePort: 1_000,
+                destinationPort: 2_000,
+                payload: [1],
+                nowTicks: 4,
+                transmit: &transmit
+            ) == .arpRequestSent(target: peerAddress),
+            "ARP reply-envelope regression could not arm its probe"
+        )
+        link.inboundFrame = makeARPFrame(
+            operation: .reply,
+            senderHardwareAddress: peerMAC,
+            senderProtocolAddress: peerAddress,
+            targetHardwareAddress: localMAC,
+            targetProtocolAddress: localAddress,
+            ethernetDestination: .broadcast
+        )
+        guard case .packetIgnored = poll(
+            &stack,
+            link: &link,
+            nowTicks: 5,
+            receive: &receive,
+            transmit: &transmit
+        ) else {
+            fail("broadcast ARP reply satisfied a unicast neighbor probe")
+        }
+        expect(stack.neighbors.count == 0,
+               "broadcast ARP reply poisoned the neighbor cache")
+
+        link.inboundFrame = makeARPFrame(
+            operation: .reply,
+            senderHardwareAddress: peerMAC,
+            senderProtocolAddress: peerAddress,
+            targetHardwareAddress: localMAC,
+            targetProtocolAddress: localAddress,
+            ethernetDestination: localMAC
+        )
+        guard case .arpNeighborLearned(let learnedAddress) = poll(
+            &stack,
+            link: &link,
+            nowTicks: 6,
+            receive: &receive,
+            transmit: &transmit
+        ), learnedAddress == peerAddress else {
+            fail("valid unicast ARP reply was rejected after envelope checks")
+        }
     }
 
     private static func answersICMPEchoRequests() {

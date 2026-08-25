@@ -18,6 +18,18 @@ struct IPv4NetworkConfiguration: Equatable {
         (other.rawValue & subnetMask.rawValue)
             == (address.rawValue & subnetMask.rawValue)
     }
+
+    func isUsableNeighbor(_ other: IPv4Address) -> Bool {
+        guard other != address, isOnLocalSubnet(other) else { return false }
+        let hostMask = ~subnetMask.rawValue
+        if hostMask > 1 {
+            let hostIdentifier = other.rawValue & hostMask
+            guard hostIdentifier != 0, hostIdentifier != hostMask else {
+                return false
+            }
+        }
+        return true
+    }
 }
 
 struct ARPNeighborEntry: Equatable {
@@ -616,10 +628,34 @@ struct IPv4PollingStack {
             return .malformedProtocolPacket
         }
 
+        guard let configuration = networkConfiguration,
+              packet.targetProtocolAddress == configuration.address
+        else {
+            return .packetIgnored
+        }
+        if packet.operation == .reply {
+            guard frame.destination == hardwareAddress else {
+                return .packetIgnored
+            }
+        } else {
+            guard frame.destination == hardwareAddress
+                    || frame.destination.isBroadcast,
+                  packet.targetHardwareAddress.isZero
+                    || packet.targetHardwareAddress == hardwareAddress
+            else {
+                return .packetIgnored
+            }
+        }
+        if !packet.senderProtocolAddress.isUnspecified {
+            guard Self.isUsableUnicast(packet.senderProtocolAddress),
+                  configuration.isUsableNeighbor(packet.senderProtocolAddress)
+            else {
+                return .packetIgnored
+            }
+        }
+
         let canLearn = Self.isUsableUnicast(packet.senderProtocolAddress)
-        let configuration = networkConfiguration
-        let targetsUs = configuration != nil
-            && packet.targetProtocolAddress == configuration?.address
+        let targetsUs = packet.targetProtocolAddress == configuration.address
         let replyTargetsUs = packet.operation == .reply
             && targetsUs
             && packet.targetHardwareAddress == hardwareAddress
@@ -640,7 +676,6 @@ struct IPv4PollingStack {
         }
 
         guard packet.operation == .request,
-              let configuration,
               packet.targetProtocolAddress == configuration.address
         else {
             return learned
