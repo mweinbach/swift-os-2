@@ -187,6 +187,7 @@ struct DWC2USBDebugGadget<Registers: DWC2RegisterAccess> {
     private var endpointZeroStagedByteCount: UInt16 = 0
     private var endpointZeroExpectedOutByteCount: UInt16 = 0
     private var endpointZeroPendingDisplayOpenState: Bool?
+    private var endpointZeroPendingConfigurationReset = false
     private var displayEndpointOpen = false
     private var displaySessionResetPending = false
     private var endpointTwoInFlight: EndpointTwoInFlight = .none
@@ -833,6 +834,7 @@ struct DWC2USBDebugGadget<Registers: DWC2RegisterAccess> {
             let reply = controlReplyBuffer
             let action = controlEndpoint.handle(setup, reply: reply)
             stageDisplayOpenState(setup: setup, action: action)
+            stageConfigurationReset(setup: setup, action: action)
             return performControlAction(action)
 
         case .outDataReceived:
@@ -1021,6 +1023,7 @@ struct DWC2USBDebugGadget<Registers: DWC2RegisterAccess> {
         case .statusIn:
             let pendingDisplayOpenState =
                 endpointZeroPendingDisplayOpenState
+            let resetsConfiguration = endpointZeroPendingConfigurationReset
             let commit = controlEndpoint.completeStatusStage(succeeded: true)
             if case .deviceAddress(let address) = commit {
                 controller.setDeviceAddress(address)
@@ -1028,7 +1031,10 @@ struct DWC2USBDebugGadget<Registers: DWC2RegisterAccess> {
             resetEndpointZeroTransaction()
             commitDisplayOpenState(pendingDisplayOpenState)
             guard controller.armEndpoint0ForSetup() else { return fail() }
-            guard let configurationEvent = synchronizeConfiguration() else {
+            guard let configurationEvent = synchronizeConfiguration(
+                      resettingExisting: resetsConfiguration
+                  )
+            else {
                 return nil
             }
             guard synchronizeEndpointHalts() else { return fail() }
@@ -1147,6 +1153,7 @@ struct DWC2USBDebugGadget<Registers: DWC2RegisterAccess> {
         endpointZeroRequestedByteCount = 0
         endpointZeroExpectedOutByteCount = 0
         endpointZeroPendingDisplayOpenState = nil
+        endpointZeroPendingConfigurationReset = false
         resetEndpointZeroInState()
         resetEndpointZeroReceiveState()
     }
@@ -1191,6 +1198,19 @@ struct DWC2USBDebugGadget<Registers: DWC2RegisterAccess> {
             setup.value & 1 != 0
     }
 
+    private mutating func stageConfigurationReset(
+        setup: USBSetupPacket,
+        action: USBControlAction
+    ) {
+        guard setup.requestType.kind == .standard,
+              setup.request == USBStandardRequest.setConfiguration,
+              case .statusIn = action,
+              controller.state == .configured,
+              setup.valueLow == controlEndpoint.configurationValue
+        else { return }
+        endpointZeroPendingConfigurationReset = true
+    }
+
     private mutating func commitDisplayOpenState(_ isOpen: Bool?) {
         guard let isOpen else { return }
         let wasOpen = displayEndpointOpen
@@ -1207,11 +1227,21 @@ struct DWC2USBDebugGadget<Registers: DWC2RegisterAccess> {
         }
     }
 
-    private mutating func synchronizeConfiguration() -> USBDebugGadgetEvent? {
+    private mutating func synchronizeConfiguration(
+        resettingExisting: Bool
+    ) -> USBDebugGadgetEvent? {
         if controlEndpoint.state == .configured {
-            guard controller.state != .configured else {
-                state = .configured
-                return USBDebugGadgetEvent.none
+            if controller.state == .configured {
+                guard resettingExisting else {
+                    state = .configured
+                    return USBDebugGadgetEvent.none
+                }
+                // Reapplying the active configuration is a host-requested
+                // reset, not an idempotent state query. Quiesce the existing
+                // data endpoints before reusing their shared FIFO storage.
+                guard controller.deconfigureCompositeEndpoints() else {
+                    return fail()
+                }
             }
             guard controller.configureCompositeEndpoints(),
                   controller.armOutTransfer(

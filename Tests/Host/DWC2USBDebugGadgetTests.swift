@@ -6,6 +6,7 @@ private final class USBDebugGadgetRegisterBank {
     var receiveStatuses = [UInt32]()
     var nextReceiveStatus = 0
     var endpointTwoTransmitWords = [UInt32]()
+    var transmitFIFOFlushCount = 0
 
     init() {
         words[Int(DWC2RegisterLayout.coreIdentifier / 4)] = 0x4f54_280a
@@ -145,6 +146,9 @@ private struct USBDebugGadgetTestRegisters: DWC2RegisterAccess {
                    | DWC2CoreBits.transmitFIFOFlush
                    | DWC2CoreBits.receiveFIFOFlush
            ) != 0 {
+            if value & DWC2CoreBits.transmitFIFOFlush != 0 {
+                bank.transmitFIFOFlushCount += 1
+            }
             bank.words[index] = DWC2CoreBits.ahbIdle
             if value & DWC2CoreBits.receiveFIFOFlush != 0 {
                 bank.words[Int(DWC2RegisterLayout.interruptStatus / 4)]
@@ -316,6 +320,10 @@ struct DWC2USBDebugGadgetTests {
                 )
                 expect(gadget.state == .configured, "wrong gadget state")
                 setLineCoding(bank: bank, gadget: &gadget)
+                resetsReappliedUSBConfiguration(
+                    bank: bank,
+                    gadget: &gadget
+                )
                 exerciseCommittedKernelUpdate(
                     bank: bank,
                     gadget: &gadget
@@ -619,6 +627,67 @@ struct DWC2USBDebugGadgetTests {
                 }
             }
         }
+    }
+
+    private static func resetsReappliedUSBConfiguration(
+        bank: USBDebugGadgetRegisterBank,
+        gadget: inout DWC2USBDebugGadget<USBDebugGadgetTestRegisters>
+    ) {
+        let endpointControls = [
+            DWC2RegisterLayout.inEndpointControl(1)!,
+            DWC2RegisterLayout.inEndpointControl(2)!,
+            DWC2RegisterLayout.outEndpointControl(2)!,
+            DWC2RegisterLayout.inEndpointControl(3)!,
+            DWC2RegisterLayout.outEndpointControl(3)!,
+        ]
+        for control in endpointControls {
+            bank.words[Int(control / 4)] &= ~DWC2CoreBits.setData0PID
+        }
+
+        let displayInput = Int(
+            DWC2RegisterLayout.inEndpointControl(3)! / 4
+        )
+        bank.words[displayInput] |= DWC2CoreBits.endpointEnable
+        let flushesBeforeSetup = bank.transmitFIFOFlushCount
+        injectSetup(
+            [0x00, USBStandardRequest.setConfiguration,
+             USBDebugDeviceIdentity.configurationValue, 0, 0, 0, 0, 0],
+            bank: bank,
+            gadget: &gadget
+        )
+        expect(
+            bank.transmitFIFOFlushCount == flushesBeforeSetup,
+            "SET_CONFIGURATION reset active endpoints before STATUS completion"
+        )
+
+        bank.injectInCompletion(0)
+        expect(
+            gadget.service() == .configured,
+            "reapplied SET_CONFIGURATION did not rebuild configured endpoints"
+        )
+        expect(
+            bank.transmitFIFOFlushCount == flushesBeforeSetup + 1,
+            "reapplied SET_CONFIGURATION did not drain stale endpoint FIFOs"
+        )
+        for control in endpointControls {
+            expect(
+                bank.words[Int(control / 4)] & DWC2CoreBits.setData0PID != 0,
+                "reapplied SET_CONFIGURATION did not reset every endpoint PID"
+            )
+            expect(
+                bank.words[Int(control / 4)] & DWC2CoreBits.endpointStall == 0,
+                "reapplied SET_CONFIGURATION preserved an endpoint halt"
+            )
+        }
+        expect(
+            bank.words[Int(DWC2RegisterLayout.outEndpointControl(2)! / 4)]
+                & DWC2CoreBits.endpointEnable != 0
+                && bank.words[
+                    Int(DWC2RegisterLayout.outEndpointControl(3)! / 4)
+                ] & DWC2CoreBits.endpointEnable != 0,
+            "configuration reset did not rearm both bulk OUT endpoints"
+        )
+        expect(gadget.state == .configured, "configuration reset lost state")
     }
 
     private static func exerciseSDBGStatus(
