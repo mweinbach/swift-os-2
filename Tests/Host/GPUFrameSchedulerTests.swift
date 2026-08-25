@@ -5,12 +5,13 @@ struct GPUFrameSchedulerTests {
         validatesIndependentTripleBufferResources()
         ordersAndCoalescesFrameRequests()
         pipelinesThreeFramesWithoutEarlyReuse()
+        waitsForRenderAndPresentationBeforeReusingImages()
         ordersRetirementsByFrameIDAfterSlotReuse()
         sharesOneQueueTimelineSafely()
         abandonsOnlyCPUOwnedFrames()
         quarantinesSlotsAcrossFailureAndReset()
         preservesValueSemantics()
-        print("GPU frame scheduler host tests: 9 groups passed")
+        print("GPU frame scheduler host tests: 10 groups passed")
     }
 
     private static func validatesOpaqueHandlesAndMemoryBindings() {
@@ -347,6 +348,49 @@ struct GPUFrameSchedulerTests {
         expect(scheduler.availableSlotCount == 3, "shared queue retirement")
     }
 
+    private static func waitsForRenderAndPresentationBeforeReusingImages() {
+        var scheduler = requireScheduler()
+        let first = requestAndAcquire(&scheduler, requestID: 1)
+        expect(
+            scheduler.submit(first, signaling: fence(queueID: 1, value: 10))
+                == .transitioned,
+            "cross-queue render submit"
+        )
+        expect(
+            scheduler.beginPresentation(
+                first,
+                signaling: fence(queueID: 2, value: 20)
+            ) == .transitioned,
+            "cross-queue presentation submit"
+        )
+        expectAdvanced(
+            scheduler.completeFence(frameFence(epoch: 1, queueID: 2, value: 20)),
+            retiredCount: 0,
+            "presentation completion released outstanding render ownership"
+        )
+        expect(
+            scheduler.availableSlotCount == 2,
+            "unfinished render slot became available"
+        )
+
+        let second = requestAndAcquire(&scheduler, requestID: 2)
+        expect(second.slot != first.slot, "in-flight render memory was reused")
+        expectAdvanced(
+            scheduler.completeFence(frameFence(epoch: 1, queueID: 1, value: 9)),
+            retiredCount: 0,
+            "earlier render completion released the current image"
+        )
+        let retired = requireAdvanced(
+            scheduler.completeFence(frameFence(epoch: 1, queueID: 1, value: 10))
+        )
+        expect(retired.count == 1, "final render completion did not retire image")
+        expect(
+            retired.retirement(at: 0)?.identity == first.identity,
+            "wrong cross-queue image was retired"
+        )
+        expect(scheduler.availableSlotCount == 2, "completed render slot not freed")
+    }
+
     private static func ordersRetirementsByFrameIDAfterSlotReuse() {
         var scheduler = requireScheduler()
         let first = requestAndAcquire(&scheduler, requestID: 1)
@@ -390,6 +434,11 @@ struct GPUFrameSchedulerTests {
             "reuse-order third present"
         )
         expectAdvanced(
+            scheduler.completeFence(frameFence(epoch: 1, queueID: 1, value: 3)),
+            retiredCount: 0,
+            "reuse-order render completion released unpresented images"
+        )
+        expectAdvanced(
             scheduler.completeFence(frameFence(epoch: 1, queueID: 2, value: 1)),
             retiredCount: 1,
             "reuse-order first completion"
@@ -408,6 +457,11 @@ struct GPUFrameSchedulerTests {
                 signaling: fence(queueID: 2, value: 4)
             ) == .transitioned,
             "reuse-order fourth present"
+        )
+        expectAdvanced(
+            scheduler.completeFence(frameFence(epoch: 1, queueID: 1, value: 4)),
+            retiredCount: 0,
+            "reuse-order final render completion released unpresented images"
         )
 
         let retired = requireAdvanced(
@@ -530,6 +584,11 @@ struct GPUFrameSchedulerTests {
         expect(
             scheduler.completeFence(oldCompletion) == .rejected(.staleEpoch),
             "stale completion retired new frame"
+        )
+        expectAdvanced(
+            scheduler.completeFence(frameFence(epoch: 2, queueID: 1, value: 1)),
+            retiredCount: 0,
+            "post-reset render completed before presentation"
         )
         expectAdvanced(
             scheduler.completeFence(frameFence(epoch: 2, queueID: 2, value: 1)),

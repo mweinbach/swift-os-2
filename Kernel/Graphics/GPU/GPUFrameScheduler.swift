@@ -321,9 +321,9 @@ enum GPUFrameResetResult: Equatable {
 /// Allocation-free triple-buffer ownership and fence state machine.
 ///
 /// Rendering and presentation may be pipelined, but a submitted image is never
-/// returned to the compositor until its presentation fence completes. On a
-/// device failure every slot remains quarantined until the backend explicitly
-/// confirms quiescence by resetting the scheduler.
+/// returned to the compositor until both its render and presentation fences
+/// complete. On a device failure every slot remains quarantined until the
+/// backend explicitly confirms quiescence by resetting the scheduler.
 struct GPUTripleBufferFrameScheduler {
     let renderQueue: GPUQueueID
     let presentationQueue: GPUQueueID
@@ -775,9 +775,17 @@ struct GPUTripleBufferFrameScheduler {
         at slot: GPUFrameSlotID,
         into batch: inout GPUFrameRetirementBatch
     ) {
-        guard case .presenting(let identity, _, let fence) = state(at: slot),
-              fence.epoch == currentEpoch,
-              fence.point.value <= completedFenceWatermark(for: fence.point.queue)
+        guard case .presenting(
+                  let identity,
+                  let renderFence,
+                  let presentationFence
+              ) = state(at: slot),
+              renderFence.epoch == currentEpoch,
+              presentationFence.epoch == currentEpoch,
+              renderFence.point.value
+                <= completedFenceWatermark(for: renderFence.point.queue),
+              presentationFence.point.value
+                <= completedFenceWatermark(for: presentationFence.point.queue)
         else {
             return
         }
