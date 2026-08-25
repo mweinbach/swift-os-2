@@ -4,11 +4,12 @@ struct AcceleratedFileManagerInteractionTests {
         pointerRoutingSelectsVisibleRows()
         scaledPointerMotionRetainsSubpixelRemainders()
         keyboardNavigationAndTypeaheadAreDeterministic()
+        keyboardStateTracksReleasesWhileWindowIsUnfocused()
         animationAndInvalidationRemainPaced()
         directoryLoadingRestartsAndCopiesBorrowedNames()
         directoryCapacityProducesATruncatedPage()
         exactDirectoryCapacityIsNotTruncated()
-        print("Accelerated file-manager interaction: 7 groups passed")
+        print("Accelerated file-manager interaction: 8 groups passed")
     }
 
     private static func scaledPointerMotionRetainsSubpixelRemainders() {
@@ -95,6 +96,68 @@ struct AcceleratedFileManagerInteractionTests {
                 "repeated printable key changed typeahead selection"
             )
             state.accept(key(usage: 0x0a, pressed: false, timestamp: 14))
+        }
+    }
+
+    private static func keyboardStateTracksReleasesWhileWindowIsUnfocused() {
+        withState { state in
+            append(&state, name: "Alpha", id: 1, kind: .regularFile)
+            append(&state, name: "Beta", id: 2, kind: .regularFile)
+            let keyboard = InputDeviceID(rawValue: 7)
+            let control = KeyboardModifierMask.leftControl
+            state.accept(
+                .keyboardModifiers(
+                    timestampTicks: 1,
+                    deviceID: keyboard,
+                    changed: control,
+                    current: control
+                )
+            )
+
+            state.accept(
+                .pointerMotion(
+                    timestampTicks: 2,
+                    deviceID: InputDeviceID(rawValue: 2),
+                    deltaX: -399,
+                    deltaY: -299
+                )
+            )
+            state.accept(pointerButton(pressed: true, timestamp: 3))
+            state.accept(pointerButton(pressed: false, timestamp: 4))
+            expect(
+                state.router.focusedWindowID == nil,
+                "desktop click did not remove file-manager focus"
+            )
+
+            state.accept(
+                .keyboardModifiers(
+                    timestampTicks: 5,
+                    deviceID: keyboard,
+                    changed: control,
+                    current: .none
+                )
+            )
+            state.accept(
+                .pointerMotion(
+                    timestampTicks: 6,
+                    deviceID: InputDeviceID(rawValue: 2),
+                    deltaX: 99,
+                    deltaY: 89
+                )
+            )
+            state.accept(pointerButton(pressed: true, timestamp: 7))
+            state.accept(pointerButton(pressed: false, timestamp: 8))
+            expect(
+                state.router.focusedWindowID
+                    == AcceleratedFileManagerInteractionState.windowID,
+                "window click did not restore file-manager focus"
+            )
+
+            state.accept(key(usage: 0x05, pressed: true, timestamp: 9))
+            expect(
+                state.browser.selectedItem?.identifier.localValue == 2,
+                "modifier released while unfocused remained stuck after refocus"
+            )
         }
     }
 

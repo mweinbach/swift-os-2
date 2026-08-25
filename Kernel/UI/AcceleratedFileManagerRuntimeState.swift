@@ -162,7 +162,10 @@ struct AcceleratedFileManagerInteractionState {
             if browser.scroll(byRows: rows) { needsPresentation = true }
             updateHoverAndCursor()
         case .keyboard:
-            guard input.target?.window == Self.windowID else { return }
+            guard input.target?.window == Self.windowID else {
+                synchronizeUnfocusedKeyboard(input.event)
+                return
+            }
             handleKeyboard(input.event)
         }
     }
@@ -269,6 +272,14 @@ struct AcceleratedFileManagerInteractionState {
         case .deleteForward, .submit, .tab, .command:
             break
         }
+    }
+
+    private mutating func synchronizeUnfocusedKeyboard(_ event: InputEvent) {
+        // Keep the already-owned device's pressed-key and modifier state
+        // current without delivering actions to a window lacking focus.
+        guard var composer = keyboardComposer else { return }
+        _ = composer.process(event)
+        keyboardComposer = composer
     }
 
     private mutating func selectTypeaheadPrefix() {
