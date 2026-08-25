@@ -6,9 +6,10 @@ struct PersistentLogStoreTests {
         persistsAndBoundsKernelLogRecords()
         recoversFromTornRecordsAndOneBadSuperblock()
         roundTripsStructuredKernelEvents()
+        rejectsInvalidStructuredKernelEvents()
         matchesTheVolatileRingRecordABI()
         recoversIncrementallyWithinCallerBlockBudgets()
-        print("persistent log store host tests: 7 groups passed")
+        print("persistent log store host tests: 8 groups passed")
     }
 
     private static func boundsTheLogArenaByBytesForLargeBlocks() {
@@ -177,6 +178,59 @@ struct PersistentLogStoreTests {
             expect(
                 store.appendKernelLogEntry(entry) == .appended(sequence: 1),
                 "structured kernel event append failed"
+            )
+        }
+    }
+
+    private static func rejectsInvalidStructuredKernelEvents() {
+        let event = KernelLogEvent(
+            timestampTicks: 1,
+            level: .info,
+            subsystem: .boot,
+            eventCode: 2
+        )
+        let zeroSequence = KernelLogEntry(sequence: 0, event: event)
+        var bytes = [UInt8](
+            repeating: 0,
+            count: PersistentKernelLogCodec.payloadByteCount
+        )
+        bytes.withUnsafeMutableBytes { output in
+            expect(
+                !PersistentKernelLogCodec.encode(zeroSequence, into: output),
+                "persistent codec encoded the reserved zero kernel sequence"
+            )
+            expect(
+                PersistentKernelLogCodec.encode(
+                    KernelLogEntry(sequence: 1, event: event),
+                    into: output
+                ),
+                "valid kernel event fixture was rejected"
+            )
+        }
+
+        var zeroPayload = bytes
+        for index in 0..<8 { zeroPayload[index] = 0 }
+        zeroPayload.withUnsafeBytes { input in
+            expect(
+                PersistentKernelLogCodec.decode(input) == nil,
+                "persistent codec decoded the reserved zero kernel sequence"
+            )
+        }
+
+        let oversized = bytes + [0]
+        oversized.withUnsafeBytes { input in
+            expect(
+                PersistentKernelLogCodec.decode(input) == nil,
+                "persistent codec accepted a noncanonical payload size"
+            )
+        }
+
+        let device = formattedDevice(blockCount: 12, logBlocks: 3)
+        withScratch { scratch in
+            var store = openStore(device, scratch: scratch)
+            expect(
+                store.appendKernelLogEntry(zeroSequence) == .encoderRejected,
+                "reserved zero kernel sequence reached persistent media"
             )
         }
     }

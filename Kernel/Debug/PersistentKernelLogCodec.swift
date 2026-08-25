@@ -8,7 +8,9 @@ enum PersistentKernelLogCodec {
         _ entry: KernelLogEntry,
         into output: UnsafeMutableRawBufferPointer
     ) -> Bool {
-        guard output.count >= payloadByteCount else { return false }
+        guard entry.sequence != 0,
+              output.count >= payloadByteCount
+        else { return false }
         writeLE64(entry.sequence, into: output, at: 0)
         writeLE64(entry.event.timestampTicks, into: output, at: 8)
         output[16] = entry.event.level.rawValue
@@ -23,7 +25,8 @@ enum PersistentKernelLogCodec {
     }
 
     static func decode(_ input: UnsafeRawBufferPointer) -> KernelLogEntry? {
-        guard input.count >= payloadByteCount,
+        guard input.count == payloadByteCount,
+              readLE64(input, at: 0) != 0,
               input[17] == 0,
               let level = KernelLogLevel(rawValue: input[16])
         else { return nil }

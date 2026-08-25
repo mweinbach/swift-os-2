@@ -2841,7 +2841,9 @@ def decode_kernel_log_payload(payload: bytes) -> dict[str, object] | None:
         "flags": flags,
         "argument0": argument0,
         "argument1": argument1,
-        "codec_valid": reserved == 0 and level in KERNEL_LOG_LEVEL_NAMES,
+        "codec_valid": (
+            sequence != 0 and reserved == 0 and level in KERNEL_LOG_LEVEL_NAMES
+        ),
     }
 
 

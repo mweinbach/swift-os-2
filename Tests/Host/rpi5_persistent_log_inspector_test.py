@@ -340,6 +340,24 @@ def test_valid_capture_is_partition_bounded() -> None:
             "inspector scanned unrelated FAT32 content")
 
 
+def test_zero_kernel_sequences_cannot_forge_console_or_boot_evidence() -> None:
+    console = media.decode_kernel_log_payload(
+        console_payload(0, b"BOOT", is_first=True, is_last=True)
+    )
+    require(console is not None, "zero-sequence console fixture did not decode")
+    require(console["codec_valid"] is False,
+            "reserved zero kernel sequence was reported as valid")
+    require(media.decode_console_chunk(console) is None,
+            "zero kernel sequence forged canonical console evidence")
+
+    epoch = media.decode_kernel_log_payload(boot_epoch_payload(sequence=0))
+    require(epoch is not None, "zero-sequence boot fixture did not decode")
+    require(epoch["codec_valid"] is False,
+            "zero-sequence boot epoch was reported as valid")
+    require(media.decode_boot_epoch(epoch) is None,
+            "zero kernel sequence forged a persistent boot epoch")
+
+
 def test_console_chunks_reconstruct_split_crlf_marker() -> None:
     value, data_start = blank_fixture_bytes(4)
     chunks = [
@@ -819,6 +837,7 @@ def test_cli_outputs_json_for_explicit_regular_image() -> None:
 def main() -> int:
     tests = [
         test_valid_capture_is_partition_bounded,
+        test_zero_kernel_sequences_cannot_forge_console_or_boot_evidence,
         test_console_chunks_reconstruct_split_crlf_marker,
         test_structured_boot_epoch_precedes_console_capture,
         test_empty_arena_is_not_claimed_as_complete_console,
