@@ -36,6 +36,14 @@ REQUIRED_AB_RELEASE_ASSETS = frozenset({
 })
 
 
+def is_forbidden_eeprom_update_path(path: str) -> bool:
+    name = Path(path).name.casefold()
+    return name == "recovery.bin" or (
+        name.startswith("pieeprom")
+        and Path(name).suffix in {".bin", ".sig", ".upd"}
+    )
+
+
 def require_boot_manifest_assets(
     result: dict[str, object],
     *,
@@ -60,7 +68,7 @@ def require_boot_manifest_assets(
             )
     forbidden = sorted(
         path for path in required_files
-        if media.is_forbidden_eeprom_update_name(Path(path).name)
+        if is_forbidden_eeprom_update_path(path)
     )
     if forbidden:
         raise media.MediaError(
