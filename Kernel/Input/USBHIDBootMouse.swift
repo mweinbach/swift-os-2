@@ -36,6 +36,21 @@ struct USBHIDBootMouseStateMachine {
             : 0
 
         var summary = InputEmissionSummary()
+        // A report samples button state and pointer displacement together.
+        // Publish its new position first so click hit testing and release
+        // capture both observe the position belonging to this report.
+        if deltaX != 0 || deltaY != 0 {
+            emit(
+                .pointerMotion(
+                    timestampTicks: timestampTicks,
+                    deviceID: deviceID,
+                    deltaX: deltaX,
+                    deltaY: deltaY
+                ),
+                into: &sink,
+                summary: &summary
+            )
+        }
         let changedButtons = currentButtons ^ buttons
         var bit = 0
         while bit < 8 {
@@ -53,18 +68,6 @@ struct USBHIDBootMouseStateMachine {
                 )
             }
             bit += 1
-        }
-        if deltaX != 0 || deltaY != 0 {
-            emit(
-                .pointerMotion(
-                    timestampTicks: timestampTicks,
-                    deviceID: deviceID,
-                    deltaX: deltaX,
-                    deltaY: deltaY
-                ),
-                into: &sink,
-                summary: &summary
-            )
         }
         if verticalWheel != 0 {
             emit(

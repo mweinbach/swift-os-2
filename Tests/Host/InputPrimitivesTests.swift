@@ -9,8 +9,9 @@ struct InputPrimitivesTests {
         keyboardRejectsRolloverAndMalformedReportsAtomically()
         keyboardAccountsForQueueOverflowAndDisconnects()
         mouseEmitsButtonsSignedMotionAndWheel()
+        mouseMovesBeforeSimultaneousButtonTransitions()
         mouseRejectsMalformedReportsAndReleasesOnDisconnect()
-        print("input primitives host tests: 9 groups passed")
+        print("input primitives host tests: 10 groups passed")
     }
 
     private static func wireABIHasStableEncodingAndValidation() {
@@ -514,9 +515,9 @@ struct InputPrimitivesTests {
             ) == .accepted(summary(attempted: 5, enqueued: 5)),
             "initial mouse summary"
         )
-        expectButton(sink.events[0], button: 1, pressed: true)
-        expectButton(sink.events[1], button: 3, pressed: true)
-        expectMotion(sink.events[2], deltaX: -2, deltaY: 127)
+        expectMotion(sink.events[0], deltaX: -2, deltaY: 127)
+        expectButton(sink.events[1], button: 1, pressed: true)
+        expectButton(sink.events[2], button: 3, pressed: true)
         expectScroll(sink.events[3], vertical: -1, horizontal: 0)
         expect(sink.events[4].kind == .synchronization, "mouse sync")
         expect(mouse.currentButtons == 0b0000_0101, "mouse button state")
@@ -540,12 +541,45 @@ struct InputPrimitivesTests {
             ) == .accepted(summary(attempted: 6, enqueued: 6)),
             "mouse transition summary"
         )
-        expectButton(sink.events[5], button: 1, pressed: false)
-        expectButton(sink.events[6], button: 2, pressed: true)
-        expectButton(sink.events[7], button: 3, pressed: false)
-        expectMotion(sink.events[8], deltaX: -128, deltaY: 0)
+        expectMotion(sink.events[5], deltaX: -128, deltaY: 0)
+        expectButton(sink.events[6], button: 1, pressed: false)
+        expectButton(sink.events[7], button: 2, pressed: true)
+        expectButton(sink.events[8], button: 3, pressed: false)
         expectScroll(sink.events[9], vertical: 1, horizontal: 0)
         expect(sink.events[10].kind == .synchronization, "mouse transition sync")
+    }
+
+    private static func mouseMovesBeforeSimultaneousButtonTransitions() {
+        var mouse = USBHIDBootMouseStateMachine(
+            deviceID: InputDeviceID(rawValue: 12)
+        )
+        var sink = CollectingInputSink()
+        expect(
+            mouseReport(
+                &mouse,
+                [0b0000_0001, 5, 0xfe],
+                timestampTicks: 50,
+                into: &sink
+            ) == .accepted(summary(attempted: 3, enqueued: 3)),
+            "moving mouse press emission summary"
+        )
+        expectMotion(sink.events[0], deltaX: 5, deltaY: -2)
+        expectButton(sink.events[1], button: 1, pressed: true)
+        expect(sink.events[2].kind == .synchronization, "moving mouse press sync")
+
+        expect(
+            mouseReport(
+                &mouse,
+                [0, 0xff, 3],
+                timestampTicks: 51,
+                into: &sink
+            ) == .accepted(summary(attempted: 3, enqueued: 3)),
+            "moving mouse release emission summary"
+        )
+        expectMotion(sink.events[3], deltaX: -1, deltaY: 3)
+        expectButton(sink.events[4], button: 1, pressed: false)
+        expect(sink.events[5].kind == .synchronization, "moving mouse release sync")
+        expect(mouse.currentButtons == 0, "moving release retained button state")
     }
 
     private static func mouseRejectsMalformedReportsAndReleasesOnDisconnect() {
