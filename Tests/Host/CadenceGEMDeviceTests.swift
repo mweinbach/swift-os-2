@@ -589,6 +589,23 @@ struct CadenceGEMDeviceTests {
             expect(fixture.hardware.spinCount == 4, "link polling was not bounded")
         }
         do {
+            let fixture = GEMFixture(maximumPollCount: 100)
+            fixture.board.linkStatus = .faulted
+            var device = fixture.makeDevice()
+            expect(
+                device.initialize() == .linkModeUnavailable,
+                "a persistent RP1 wrapper fault was retried as missing PHY link"
+            )
+            expect(
+                fixture.hardware.spinCount == 0,
+                "a known RP1 bus fault consumed the watchdog's autonegotiation window"
+            )
+            expect(
+                device.linkState == .faulted,
+                "a faulted RP1 wrapper left GEM eligible for later DMA"
+            )
+        }
+        do {
             let fixture = GEMFixture(
                 maximumPollCount: 100,
                 maximumWaitTicks: 3

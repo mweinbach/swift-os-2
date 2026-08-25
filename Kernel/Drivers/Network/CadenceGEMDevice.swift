@@ -520,9 +520,13 @@ struct CadenceGEMNetworkDevice<
             else {
                 return failInitialization(.mdioTimedOut)
             }
+            let boardLinkStatus = board.currentLinkStatus()
+            if boardLinkStatus == .faulted {
+                return failInitialization(.linkModeUnavailable)
+            }
             if status & Clause22.autonegotiationComplete != 0,
                status & Clause22.linkUp != 0,
-               case let .up(mode) = board.currentLinkStatus() {
+               case let .up(mode) = boardLinkStatus {
                 resolvedMode = mode
                 break
             }
