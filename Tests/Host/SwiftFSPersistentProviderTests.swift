@@ -92,13 +92,14 @@ struct SwiftFSPersistentProviderTests {
         boundsSparseSnapshotValidationReads()
         reusesIdenticalInactiveMetadataBlocks()
         reusesUnchangedNeighboringFileDataBlocks()
+        elidesIdenticalWritesWithoutWeakeningMutationSemantics()
         preventsReusedNodeIdentifiersFromAliasing()
         preservesLegacyNodeIdentifiersAcrossMigration()
         rejectsExhaustedNodeIncarnationsAndRevisions()
         publishesOnlyAfterSnapshotSynchronization()
         recoversTheOlderCommittedSnapshot()
         rejectsCorruptMediaWithoutAValidSnapshot()
-        print("SwiftFS persistent provider host tests: 15 groups passed")
+        print("SwiftFS persistent provider host tests: 16 groups passed")
     }
 
     private static func validatesLayoutAndFormattingBounds() {
@@ -668,6 +669,123 @@ struct SwiftFSPersistentProviderTests {
                 read(&provider, file: edited, count: 1) == replacement,
                 "data comparison failure blocked a safe retry"
             )
+        }
+    }
+
+    private static func elidesIdenticalWritesWithoutWeakeningMutationSemantics() {
+        let nodeCapacity: UInt32 = 12
+        let device = formattedDevice(
+            volumeID: 36,
+            nodeCapacity: nodeCapacity,
+            blockCount: 128
+        )
+        let layout = SwiftFSLayout(
+            geometry: device.geometry,
+            nodeCapacity: nodeCapacity
+        )!
+        let originalBytes = [UInt8](
+            repeating: 0x44,
+            count: 8 * layout.dataPayloadByteCountPerBlock
+        )
+        withScratch { scratch in
+            var provider = requireMounted(device, volumeID: 36, scratch: scratch)
+            let file = create(
+                &provider,
+                parent: provider.rootNodeIdentifier,
+                name: "unchanged.bin",
+                kind: .regularFile,
+                second: 90
+            )
+            write(&provider, file: file, offset: 0, bytes: originalBytes)
+            let originalMetadata = requireMetadata(&provider, file)
+            device.events.removeAll(keepingCapacity: true)
+            let readsBeforeNoOp = device.readCount
+            var unchangedByte: UInt8 = 0x44
+            withUnsafeBytes(of: &unchangedByte) {
+                expect(
+                    provider.write(node: file, at: 7, from: $0)
+                        == .transferred(byteCount: 1),
+                    "identical in-place write was rejected"
+                )
+            }
+            expect(
+                device.events.isEmpty,
+                "identical in-place write rewrote or synchronized media"
+            )
+            expect(
+                device.readCount - readsBeforeNoOp == 2,
+                "identical in-place write exceeded one metadata and one data read"
+            )
+            expect(
+                requireMetadata(&provider, file) == originalMetadata,
+                "identical in-place write changed metadata"
+            )
+
+            device.events.removeAll(keepingCapacity: true)
+            withUnsafeBytes(of: &unchangedByte) {
+                expect(
+                    provider.write(
+                        node: file,
+                        at: 7,
+                        from: $0,
+                        modifiedAt: originalMetadata.modifiedAt
+                    ) == .transferred(byteCount: 1),
+                    "identical unchanged timestamp write was rejected"
+                )
+            }
+            expect(
+                device.events.isEmpty,
+                "identical unchanged timestamp triggered a snapshot commit"
+            )
+
+            device.events.removeAll(keepingCapacity: true)
+            device.failReadBlock = layout.dataBank0StartBlock
+            withUnsafeBytes(of: &unchangedByte) {
+                expect(
+                    provider.write(node: file, at: 7, from: $0)
+                        == .failure(.ioFailure),
+                    "failed existing-data comparison was ignored"
+                )
+            }
+            expect(
+                device.events.isEmpty,
+                "failed existing-data comparison wrote or synchronized media"
+            )
+            expect(provider.isAvailable, "safe read failure poisoned the mount")
+            device.failReadBlock = nil
+
+            let empty: [UInt8] = []
+            empty.withUnsafeBytes {
+                expect(
+                    provider.write(node: file, at: UInt64.max, from: $0)
+                        == .transferred(byteCount: 0),
+                    "zero-byte write semantics changed"
+                )
+            }
+            expect(device.events.isEmpty, "zero-byte write modified media")
+
+            withUnsafeBytes(of: &unchangedByte) {
+                expect(
+                    provider.write(
+                        node: file,
+                        at: 7,
+                        from: $0,
+                        modifiedAt: timestamp(91)
+                    ) == .transferred(byteCount: 1),
+                    "explicit modified timestamp was not committed"
+                )
+            }
+            expect(!device.events.isEmpty, "explicit timestamp update was elided")
+            let changedMetadata = requireMetadata(&provider, file)
+            expect(
+                changedMetadata.modifiedAt == timestamp(91),
+                "explicit timestamp update was discarded"
+            )
+            expect(
+                changedMetadata.generation == originalMetadata.generation + 1,
+                "explicit timestamp update did not advance generation"
+            )
+            print("SwiftFS identical in-place write: zero writes and zero barriers")
         }
     }
 

@@ -547,6 +547,21 @@ struct SwiftFSPersistentProvider<Device: BlockDevice>: VFSNodeProvider {
         ), blocks <= layout.dataBankBlockCount else {
             return .failure(.noSpace)
         }
+        if newByteCount <= record.byteCount,
+           modifiedAt == nil || modifiedAt == record.modifiedAt {
+            switch existingDataMatches(
+                record: record,
+                offset: offset,
+                input: input
+            ) {
+            case .some(true):
+                return .transferred(byteCount: input.count)
+            case .some(false):
+                break
+            case .none:
+                return .failure(currentReadFailure())
+            }
+        }
         let result = commit(
             .write(
                 slot: slot,
@@ -1216,6 +1231,42 @@ private extension SwiftFSPersistentProvider {
         ) else {
             isAvailable = false
             return false
+        }
+        return true
+    }
+
+    mutating func existingDataMatches(
+        record: SwiftFSNodeRecord,
+        offset: UInt64,
+        input: UnsafeRawBufferPointer
+    ) -> Bool? {
+        guard let inputBase = input.baseAddress else { return false }
+        let payloadCapacity = UInt64(layout.dataPayloadByteCountPerBlock)
+        var inputOffset = 0
+        while inputOffset < input.count {
+            let fileOffset = offset + UInt64(inputOffset)
+            let fileBlockIndex = fileOffset / payloadCapacity
+            guard readDataBlock(
+                record: record,
+                fileBlockIndex: fileBlockIndex,
+                into: ioScratch
+            ) else { return nil }
+
+            let blockOffset = Int(fileOffset % payloadCapacity)
+            let available = layout.dataPayloadByteCountPerBlock - blockOffset
+            let remaining = input.count - inputOffset
+            let compared = available < remaining ? available : remaining
+            var index = 0
+            while index < compared {
+                guard ioScratch[
+                    SwiftFSOnDisk.dataHeaderByteCount + blockOffset + index
+                ] == inputBase.load(
+                    fromByteOffset: inputOffset + index,
+                    as: UInt8.self
+                ) else { return false }
+                index += 1
+            }
+            inputOffset += compared
         }
         return true
     }
