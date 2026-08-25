@@ -76,15 +76,17 @@ enum RaspberryPi5SwiftFSStoragePolicy {
         )
     }
 
-    /// A pending filesystem bootstrap owns one cooperative storage pass. Log
-    /// recovery/appends resume on the following pass, so two aliases of the SD
-    /// transport are never entered concurrently by this runtime.
+    /// A/B recovery always excludes every other SD alias. Once it resolves,
+    /// pending filesystem bootstrap and persistent-log work alternate complete
+    /// cooperative passes so a long mount cannot starve early boot evidence.
+    /// Each action still owns the physical transport exclusively for its pass.
     static func steadyStateAction(
         bootUpdatePending: Bool,
-        userFileSystemBootstrapPending: Bool
+        userFileSystemBootstrapPending: Bool,
+        persistentLogTurn: Bool = false
     ) -> RaspberryPi5SteadyStorageAction {
         if bootUpdatePending { return .serviceBootUpdate }
-        return userFileSystemBootstrapPending
+        return userFileSystemBootstrapPending && !persistentLogTurn
             ? .bootstrapUserFileSystem : .servicePersistentLog
     }
 

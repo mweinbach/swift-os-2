@@ -51,8 +51,9 @@ struct RaspberryPi5SwiftFSStoragePolicyTests {
         derivesDisjointAbsoluteRegions()
         rejectsInvalidOrUndersizedLayouts()
         serializesFilesystemBootstrapBeforeLogService()
+        alternatesFilesystemBootstrapWithPersistentLogService()
         borrowedRegionsAliasOneStableTransport()
-        print("raspberry pi 5 swiftfs storage policy: 4 groups passed")
+        print("raspberry pi 5 swiftfs storage policy: 5 groups passed")
     }
 
     private static func derivesDisjointAbsoluteRegions() {
@@ -196,6 +197,76 @@ struct RaspberryPi5SwiftFSStoragePolicyTests {
                 userFileSystemBootstrapPending: false
             ) == .servicePersistentLog,
             "log service did not resume after filesystem bootstrap"
+        )
+    }
+
+    private static func alternatesFilesystemBootstrapWithPersistentLogService() {
+        expect(
+            RaspberryPi5SwiftFSStoragePolicy.steadyStateAction(
+                bootUpdatePending: true,
+                userFileSystemBootstrapPending: true,
+                persistentLogTurn: true
+            ) == .serviceBootUpdate,
+            "persistent-log fairness bypassed exclusive A/B reconciliation"
+        )
+        expect(
+            RaspberryPi5SwiftFSStoragePolicy.steadyStateAction(
+                bootUpdatePending: true,
+                userFileSystemBootstrapPending: false,
+                persistentLogTurn: true
+            ) == .serviceBootUpdate,
+            "persistent-log fairness bypassed pending A/B journal recovery"
+        )
+        expect(
+            RaspberryPi5SwiftFSStoragePolicy.steadyStateAction(
+                bootUpdatePending: false,
+                userFileSystemBootstrapPending: true,
+                persistentLogTurn: false
+            ) == .bootstrapUserFileSystem,
+            "filesystem bootstrap lost its initial exclusive storage pass"
+        )
+        expect(
+            RaspberryPi5SwiftFSStoragePolicy.steadyStateAction(
+                bootUpdatePending: false,
+                userFileSystemBootstrapPending: true,
+                persistentLogTurn: true
+            ) == .servicePersistentLog,
+            "long filesystem bootstrap starved persistent boot diagnostics"
+        )
+        expect(
+            RaspberryPi5SwiftFSStoragePolicy.steadyStateAction(
+                bootUpdatePending: false,
+                userFileSystemBootstrapPending: false,
+                persistentLogTurn: false
+            ) == .servicePersistentLog,
+            "idle filesystem bootstrap stole a persistent-log service pass"
+        )
+
+        var persistentLogTurn = false
+        var bootstrapPasses = 0
+        var logPasses = 0
+        var pass = 0
+        while pass < 4_096 {
+            let action = RaspberryPi5SwiftFSStoragePolicy.steadyStateAction(
+                bootUpdatePending: false,
+                userFileSystemBootstrapPending: true,
+                persistentLogTurn: persistentLogTurn
+            )
+            switch action {
+            case .bootstrapUserFileSystem:
+                bootstrapPasses += 1
+                persistentLogTurn = true
+            case .servicePersistentLog:
+                logPasses += 1
+                persistentLogTurn = false
+            case .serviceBootUpdate:
+                fatalError("unexpected A/B mutation during fair storage service")
+            }
+            pass += 1
+        }
+        expect(
+            bootstrapPasses == 2_048 && logPasses == 2_048,
+            "a prolonged filesystem bootstrap prevented bounded log progress"
         )
     }
 

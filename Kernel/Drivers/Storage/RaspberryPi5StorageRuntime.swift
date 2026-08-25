@@ -61,6 +61,7 @@ enum RaspberryPi5StorageRuntime {
         RaspberryPi5UserFileSystemBootstrap?
     private nonisolated(unsafe) static var userFileSystemBootstrapResolved =
         false
+    private nonisolated(unsafe) static var persistentLogTurn = false
     private nonisolated(unsafe) static var bootUpdatePort:
         RaspberryPi5PhysicalABUpdatePort?
     private nonisolated(unsafe) static var bootUpdateExecutor =
@@ -167,19 +168,22 @@ enum RaspberryPi5StorageRuntime {
         let action = RaspberryPi5SwiftFSStoragePolicy.steadyStateAction(
             bootUpdatePending: bootUpdateState == .pending,
             userFileSystemBootstrapPending:
-                pendingUserFileSystemBootstrap != nil
+                pendingUserFileSystemBootstrap != nil,
+            persistentLogTurn: persistentLogTurn
         )
         if action == .serviceBootUpdate {
             serviceBootUpdateOnce()
             return
         }
         if action == .bootstrapUserFileSystem {
+            persistentLogTurn = true
             serviceUserFileSystemBootstrapOnce()
             return
         }
         guard var service = activeService,
               service.signedVolumeBootstrapResolved
         else { return }
+        persistentLogTurn = false
         let event = service.serviceOnce(
             allowRecovery: true,
             maximumRecoveryBlockCount: 1,
