@@ -27,6 +27,11 @@ SECTOR_SIZE = 512
 ALIGNMENT_SECTORS = 2_048
 FAT12_TYPE = 0x01
 FAT32_LBA_TYPE = 0x0C
+# Pi EEPROM boot traces publish FAT12 selector volumes under the firmware-
+# recognized FAT32 LBA MBR type. The BPB and filesystem remain genuine FAT12;
+# retain the original MBR type for backward compatibility with older media.
+FAT12_SELECTOR_MBR_TYPE = FAT32_LBA_TYPE
+FAT12_SELECTOR_READABLE_MBR_TYPES = (FAT12_TYPE, FAT12_SELECTOR_MBR_TYPE)
 SWIFTOS_DATA_TYPE = 0xDA
 DATA_MAGIC = b"SWOSDATA"
 DATA_VERSION = 1
@@ -1909,7 +1914,7 @@ def build_image(
             struct.pack_into("<I", mbr, 440, 0x5357_4F53)
             mbr[446:462] = mbr_partition_entry(
                 bootable=True,
-                partition_type=FAT12_TYPE,
+                partition_type=FAT12_SELECTOR_MBR_TYPE,
                 start=SELECTOR_START_SECTOR,
                 count=SELECTOR_SECTORS,
             )
@@ -2014,7 +2019,7 @@ def build_image(
         "logical_block_count": total_sectors,
         "selector": {
             "index": 1,
-            "type": FAT12_TYPE,
+            "type": FAT12_SELECTOR_MBR_TYPE,
             "start_block": SELECTOR_START_SECTOR,
             "block_count": SELECTOR_SECTORS,
             "default_slot": "A",
@@ -3322,7 +3327,7 @@ def classify_media_layout(
         selector, slot_a, slot_b, data = entries
         if (
             selector["index"] != 1
-            or selector["type"] != FAT12_TYPE
+            or selector["type"] not in FAT12_SELECTOR_READABLE_MBR_TYPES
             or not selector["bootable"]
             or int(selector["start_block"]) != SELECTOR_START_SECTOR
             or int(selector["block_count"]) != SELECTOR_SECTORS

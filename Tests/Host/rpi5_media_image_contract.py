@@ -240,6 +240,9 @@ def convert_to_revision_two(
     shutil.copyfile(source, destination)
     install_revision_two_selector(destination, selector, package)
     with destination.open("r+b") as target:
+        # Historical revision-two cards also used the original FAT12 MBR ID.
+        target.seek(450)
+        target.write(bytes([0x01]))
         for slot_start, _ in (slot_a, slot_b):
             for relative_block in (0, 6):
                 target.seek((slot_start + relative_block) * 512 + 28)
@@ -392,8 +395,8 @@ def read_mbr(
     with image.open("rb") as source:
         mbr = source.read(512)
     require(mbr[510:512] == b"\x55\xaa", "MBR signature changed")
-    require(mbr[446] == 0x80 and mbr[450] == 0x01,
-            "FAT12 selector type or boot flag changed")
+    require(mbr[446] == 0x80 and mbr[450] == 0x0C,
+            "firmware-compatible FAT12 selector MBR type or boot flag changed")
     require(mbr[462] == 0 and mbr[466] == 0x0C,
             "slot A partition type or boot flag changed")
     require(mbr[478] == 0 and mbr[482] == 0x0C,
@@ -939,6 +942,8 @@ def main() -> int:
         report = inspect(first)
         require(report["format"] == "swiftos-rpi5-media-v2",
                 "media format did not advance")
+        require(report["selector"]["partition"]["type"] == 0x0C,
+                "FAT12 selector lost its firmware-compatible MBR type")
         require(report["selector"]["default_slot"] == "A",
                 "fresh selector does not default to A")
         require(report["selector"]["policy_valid"] is True,
@@ -1079,6 +1084,29 @@ def main() -> int:
         require(initial["media_layout_fingerprint"]
                 == "0x5357414200000003",
                 "fresh boot-control layout fingerprint changed")
+
+        historical_selector = root / "revision-three-fat12-mbr.img"
+        shutil.copyfile(first, historical_selector)
+        with historical_selector.open("r+b") as target:
+            target.seek(450)
+            target.write(bytes([0x01]))
+        historical_report = inspect(historical_selector)
+        require(
+            historical_report["selector"]["partition"]["type"] == 0x01
+                and historical_report["media_layout"]["revision"] == 3
+                and historical_report["boot_control_journal"]["newest"]
+                    ["media_layout_fingerprint"] == "0x5357414200000003",
+            "historical revision-three FAT12 MBR media lost read compatibility",
+        )
+        with historical_selector.open("r+b") as target:
+            target.seek(450)
+            target.write(bytes([0x0E]))
+        selector_type_error = inspect(historical_selector, should_succeed=False)
+        require(
+            "SwiftOS A/B MBR layout is invalid" in selector_type_error,
+            "an unsupported selector MBR partition type was accepted",
+        )
+
         require(report["data_superblock_status"] == "healthy",
                 "fresh superblocks are not healthy")
         layout = report["data_volume"]

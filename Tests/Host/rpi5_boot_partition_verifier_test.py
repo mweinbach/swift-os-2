@@ -117,6 +117,12 @@ def set_media_layout_fingerprint(image: Path, fingerprint: int) -> None:
             target.write(record)
 
 
+def set_selector_partition_type(image: Path, partition_type: int) -> None:
+    with image.open("r+b") as target:
+        target.seek(450)
+        target.write(bytes([partition_type]))
+
+
 def fat_geometry(image: Path, boot_start: int) -> tuple[int, int, int, int]:
     with image.open("rb") as source:
         source.seek(boot_start * 512)
@@ -563,6 +569,31 @@ def main() -> int:
         require(report["selected_slots"] == ["A", "B"],
                 "whole-media verification did not cover both slots")
         require(
+            report["selector_partition"]["type"]
+                == media.FAT12_SELECTOR_MBR_TYPE,
+            "boot verifier lost the firmware-compatible FAT12 selector MBR type",
+        )
+
+        historical_selector = root / "revision-three-fat12-mbr.img"
+        shutil.copyfile(pristine, historical_selector)
+        set_selector_partition_type(historical_selector, media.FAT12_TYPE)
+        historical_report = verify(
+            historical_selector,
+            expected_manifest=package / "SHA256SUMS",
+        )
+        require(
+            historical_report["selector_partition"]["type"] == media.FAT12_TYPE
+                and historical_report["selected_slots"] == ["A", "B"],
+            "historical revision-three FAT12 MBR media lost boot verification",
+        )
+        set_selector_partition_type(historical_selector, 0x0E)
+        selector_type_error = verify(historical_selector, should_succeed=False)
+        require(
+            "SwiftOS A/B MBR layout is invalid" in selector_type_error,
+            "boot verifier accepted an unsupported selector MBR type",
+        )
+
+        require(
             report["boot_slots"]["A"]["manifest"]["matched_expected_copy"]
             and report["boot_slots"]["B"]["manifest"]["matched_expected_copy"],
             "trusted manifest was not checked against both slots",
@@ -824,7 +855,7 @@ def main() -> int:
             "boot verifier did not explicitly refuse legacy A/B media",
         )
 
-    print("Raspberry Pi 5 boot partition verifier: 18 groups passed")
+    print("Raspberry Pi 5 boot partition verifier: 19 groups passed")
     return 0
 
 

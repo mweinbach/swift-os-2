@@ -367,7 +367,8 @@ def inspect_stream(
         if name in valid_outer_names
     )
     looks_like_ab = (
-        len(entries) == 4 and entries[0]["type"] == media.FAT12_TYPE
+        len(entries) == 4
+        and entries[0]["type"] in media.FAT12_SELECTOR_READABLE_MBR_TYPES
     )
     candidate_control = (
         media.inspect_boot_control_journal(

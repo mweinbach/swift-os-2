@@ -139,7 +139,11 @@ def blank_fixture_bytes(log_blocks: int) -> tuple[bytearray, int]:
     return result, data_start
 
 
-def ab_fixture_bytes(fingerprint: int) -> bytearray:
+def ab_fixture_bytes(
+    fingerprint: int,
+    *,
+    selector_type: int = media.FAT12_SELECTOR_MBR_TYPE,
+) -> bytearray:
     selector_start = 1
     selector_blocks = 2_047
     slot_blocks = 8
@@ -149,7 +153,7 @@ def ab_fixture_bytes(fingerprint: int) -> bytearray:
     data_blocks = 32
     result = bytearray((data_start + data_blocks) * 512)
     selector = bytearray(partition_entry(
-        media.FAT12_TYPE,
+        selector_type,
         selector_start,
         selector_blocks,
     ))
@@ -493,7 +497,8 @@ def test_empty_arena_is_not_claimed_as_complete_console() -> None:
 
 def test_ab_layout_fingerprints_are_explicit_in_log_captures() -> None:
     legacy, _ = inspect_bytes(ab_fixture_bytes(
-        media.AB_MEDIA_LAYOUT_FINGERPRINT_REVISION_2
+        media.AB_MEDIA_LAYOUT_FINGERPRINT_REVISION_2,
+        selector_type=media.FAT12_TYPE,
     ))
     require(legacy["media_layout"] == {
         "revision": 2,
@@ -522,22 +527,33 @@ def test_ab_layout_fingerprints_are_explicit_in_log_captures() -> None:
         "current media layout compatibility changed",
     )
 
+    historical_current, _ = inspect_bytes(ab_fixture_bytes(
+        media.AB_MEDIA_LAYOUT_FINGERPRINT_REVISION_3,
+        selector_type=media.FAT12_TYPE,
+    ))
+    require(
+        historical_current["media_layout"]["revision"] == 3
+            and historical_current["media_layout"]["compatibility"] == "current",
+        "historical revision-three FAT12 MBR logs lost read compatibility",
+    )
+
     expect_media_error(
         lambda: inspect_bytes(ab_fixture_bytes(0x5357_4142_0000_0004)),
         "unsupported SwiftOS A/B media layout fingerprint",
     )
 
     malformed_selector = ab_fixture_bytes(0x5357_4142_0000_0004)
-    malformed_selector[450] = media.FAT32_LBA_TYPE
+    malformed_selector[450] = 0x0E
     expect_media_error(
         lambda: inspect_bytes(malformed_selector),
         "unsupported SwiftOS A/B media layout fingerprint",
     )
 
     salvageable = ab_fixture_bytes(
-        media.AB_MEDIA_LAYOUT_FINGERPRINT_REVISION_2
+        media.AB_MEDIA_LAYOUT_FINGERPRINT_REVISION_2,
+        selector_type=media.FAT12_TYPE,
     )
-    salvageable[450] = media.FAT32_LBA_TYPE
+    salvageable[450] = 0x0E
     salvaged, _ = inspect_bytes(salvageable)
     require(
         salvaged["media_layout"]["compatibility"] == "legacy-read-only",
@@ -571,6 +587,36 @@ def test_ab_layout_fingerprints_are_explicit_in_log_captures() -> None:
         lambda: inspect_bytes(mixed_geometry),
         "boot-control replicas disagree on media identity",
     )
+
+
+def test_ab_selector_types_require_a_valid_boot_control_journal() -> None:
+    for selector_type in media.FAT12_SELECTOR_READABLE_MBR_TYPES:
+        missing = ab_fixture_bytes(
+            media.AB_MEDIA_LAYOUT_FINGERPRINT_REVISION_3,
+            selector_type=selector_type,
+        )
+        data_start = struct.unpack_from("<I", missing, 502)[0]
+        for replica in (0, 1):
+            start = (data_start + replica) * 512 + media.BOOT_CONTROL_OFFSET
+            missing[start:start + media.BOOT_CONTROL_BYTES] = bytes(
+                media.BOOT_CONTROL_BYTES
+            )
+        expect_media_error(
+            lambda: inspect_bytes(missing),
+            "A/B media has no initial boot-control state",
+        )
+
+        corrupt = ab_fixture_bytes(
+            media.AB_MEDIA_LAYOUT_FINGERPRINT_REVISION_3,
+            selector_type=selector_type,
+        )
+        for replica in (0, 1):
+            start = (data_start + replica) * 512 + media.BOOT_CONTROL_OFFSET
+            corrupt[start] ^= 0x80
+        expect_media_error(
+            lambda: inspect_bytes(corrupt),
+            "SwiftOS A/B boot-control record is corrupt",
+        )
 
 
 def test_sequence_gaps_and_kernel_epochs_are_explicit() -> None:
@@ -842,6 +888,7 @@ def main() -> int:
         test_structured_boot_epoch_precedes_console_capture,
         test_empty_arena_is_not_claimed_as_complete_console,
         test_ab_layout_fingerprints_are_explicit_in_log_captures,
+        test_ab_selector_types_require_a_valid_boot_control_journal,
         test_sequence_gaps_and_kernel_epochs_are_explicit,
         test_kernel_epoch_boundary_is_not_one_complete_stream,
         test_mbr_and_partition_refusals,
