@@ -53,6 +53,14 @@ EL0_FILE_SEQUENCE = [
     b"SWIFTOS:EL0_FILE_IO_PROVEN",
 ]
 
+EL0_MUTATION_SEQUENCE = [
+    b"SWIFTOS:EL0_SWIFTFS_MKDIR_OK",
+    b"SWIFTOS:EL0_SWIFTFS_CREATE_OK",
+    b"SWIFTOS:EL0_SWIFTFS_RENAME_OK",
+    b"SWIFTOS:EL0_SWIFTFS_REMOVE_OK",
+    b"SWIFTOS:EL0_FILE_MUTATION_PROVEN",
+]
+
 EL0_SCHEDULER_SEQUENCE = [
     b"SWIFTOS:EL0_OK",
     b"SWIFTOS:THREADS_OK",
@@ -67,6 +75,7 @@ PERSISTED_WRITE_BOOT = [
     b"SWIFTOS:SWIFTFS_REMOUNTED",
     b"SWIFTOS:SWIFTFS_DATA_OK",
     b"SWIFTOS:EL0_SWIFTFS_WRITE_PERSISTED",
+    b"SWIFTOS:EL0_SWIFTFS_CREATE_PERSISTED",
     b"SWIFTOS:SWIFTFS_READY",
     b"SWIFTOS:READY",
 ]
@@ -201,6 +210,7 @@ def main() -> int:
             # causal sequence without imposing the old CPU0-only global order.
             validate(el0, EL0_BOOT_PREFIX, "EL0 boot prefix")
             validate(el0, EL0_FILE_SEQUENCE, "EL0 filesystem sequence")
+            validate(el0, EL0_MUTATION_SEQUENCE, "EL0 filesystem mutation sequence")
             validate(el0, EL0_SCHEDULER_SEQUENCE, "EL0 scheduler sequence")
             for processor_id in range(2):
                 for suffix in (b"ONLINE", b"REPORT", b"TIMER_IRQ"):
@@ -232,8 +242,8 @@ def main() -> int:
 
     print(
         "VirtIO block/SwiftFS smoke: blank format, durable seed, and "
-        "second-boot remount, EL0 read/write, post-write remount, and "
-        "cross-CPU migration passed"
+        "second-boot remount, EL0 read/write/create/mkdir/rename/remove, "
+        "post-mutation file and data remount, and cross-CPU migration passed"
     )
     return 0
 

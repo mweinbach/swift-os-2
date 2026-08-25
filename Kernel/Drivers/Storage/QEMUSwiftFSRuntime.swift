@@ -180,6 +180,9 @@ enum QEMUSwiftFSRuntime {
         console.write("SWIFTOS:SWIFTFS_DATA_OK\n")
         if welcomeState == .writtenByEL0 {
             console.write("SWIFTOS:EL0_SWIFTFS_WRITE_PERSISTED\n")
+            if verifyEL0CreatedFile(provider: providerPointer, scratch: scratch) {
+                console.write("SWIFTOS:EL0_SWIFTFS_CREATE_PERSISTED\n")
+            }
         }
         console.write("SWIFTOS:SWIFTFS_READY\n")
     }
@@ -198,6 +201,11 @@ private extension QEMUSwiftFSRuntime {
         "Welcome to SwiftOS. This file survived a real block-device reboot.\n"
     static let el0WelcomeContents: StaticString =
         "Written to SwiftOS. This file survived a real block-device reboot.\n"
+    static let el0ProofDirectory: StaticString = "ProofFolder"
+    static let el0ProofFile: StaticString = "Renamed.txt"
+    static let el0DisposableFile: StaticString = "Disposable.txt"
+    static let el0ProofContents: StaticString =
+        "A SwiftOS EL0-created file survived a real block-device reboot.\n"
 
     enum WelcomeFileState: Equatable {
         case seeded
@@ -409,6 +417,65 @@ private extension QEMUSwiftFSRuntime {
                     matches($0) ? .writtenByEL0 : nil
                 }
             }
+        }
+    }
+
+    static func verifyEL0CreatedFile(
+        provider: UnsafeMutablePointer<QEMUUserFileSystemProvider>,
+        scratch: UnsafeMutableRawBufferPointer
+    ) -> Bool {
+        guard scratch.count >= 2_048 + 512,
+              let outputBase = scratch.baseAddress?.advanced(by: 2_048),
+              let directory = lookupChild(
+                  provider: provider,
+                  parent: provider.pointee.rootNodeIdentifier,
+                  name: el0ProofDirectory
+              ), directory.kind == .directory,
+              let file = lookupChild(
+                  provider: provider,
+                  parent: directory.identifier,
+                  name: el0ProofFile
+              ), file.kind == .regularFile,
+              lookupChild(
+                  provider: provider,
+                  parent: provider.pointee.rootNodeIdentifier,
+                  name: el0DisposableFile
+              ) == nil
+        else { return false }
+
+        let output = UnsafeMutableRawBufferPointer(start: outputBase, count: 512)
+        guard case .transferred(let byteCount) = provider.pointee.read(
+                  node: file.identifier,
+                  at: 0,
+                  into: output
+              )
+        else { return false }
+
+        return el0ProofContents.withUTF8Buffer { expected in
+            guard byteCount == expected.count else { return false }
+            var index = 0
+            while index < expected.count {
+                if output[index] != expected[index] { return false }
+                index += 1
+            }
+            return true
+        }
+    }
+
+    static func lookupChild(
+        provider: UnsafeMutablePointer<QEMUUserFileSystemProvider>,
+        parent: VFSNodeIdentifier,
+        name: StaticString
+    ) -> VFSNodeMetadata? {
+        name.withUTF8Buffer { bytes in
+            guard case .name(let component) = VFSNameValidator.validate(
+                      UnsafeRawBufferPointer(bytes)
+                  ), case .node(let metadata) = provider.pointee.lookup(
+                      parent: parent,
+                      name: component
+                  )
+            else { return nil }
+            return metadata
         }
     }
 }

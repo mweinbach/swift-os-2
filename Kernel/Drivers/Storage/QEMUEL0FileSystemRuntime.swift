@@ -16,6 +16,10 @@ private nonisolated(unsafe) var qemuEL0FileSystemSawOpen = false
 private nonisolated(unsafe) var qemuEL0FileSystemSawRead = false
 private nonisolated(unsafe) var qemuEL0FileSystemSawWrite = false
 private nonisolated(unsafe) var qemuEL0FileSystemSawClose = false
+private nonisolated(unsafe) var qemuEL0FileSystemSawCreateDirectory = false
+private nonisolated(unsafe) var qemuEL0FileSystemSawCreateFile = false
+private nonisolated(unsafe) var qemuEL0FileSystemSawRename = false
+private nonisolated(unsafe) var qemuEL0FileSystemSawRemove = false
 private nonisolated(unsafe) var qemuEL0FileSystemLockWord: UInt32 = 0
 
 /// Binds the already mounted `/Users` provider to process one. Everything in
@@ -264,6 +268,23 @@ private extension QEMUEL0FileSystemRuntime {
             qemuEL0FileSystemSawClose = true
             qemuEL0FileSystemConsole?.write("SWIFTOS:EL0_SWIFTFS_CLOSE_OK\n")
             qemuEL0FileSystemConsole?.write("SWIFTOS:EL0_FILE_IO_PROVEN\n")
+        case .createDirectory where qemuEL0FileSystemSawClose
+            && !qemuEL0FileSystemSawCreateDirectory:
+            qemuEL0FileSystemSawCreateDirectory = true
+            qemuEL0FileSystemConsole?.write("SWIFTOS:EL0_SWIFTFS_MKDIR_OK\n")
+        case .createFile where qemuEL0FileSystemSawCreateDirectory
+            && !qemuEL0FileSystemSawCreateFile:
+            qemuEL0FileSystemSawCreateFile = true
+            qemuEL0FileSystemConsole?.write("SWIFTOS:EL0_SWIFTFS_CREATE_OK\n")
+        case .rename where qemuEL0FileSystemSawCreateFile
+            && !qemuEL0FileSystemSawRename:
+            qemuEL0FileSystemSawRename = true
+            qemuEL0FileSystemConsole?.write("SWIFTOS:EL0_SWIFTFS_RENAME_OK\n")
+        case .remove where qemuEL0FileSystemSawRename
+            && !qemuEL0FileSystemSawRemove:
+            qemuEL0FileSystemSawRemove = true
+            qemuEL0FileSystemConsole?.write("SWIFTOS:EL0_SWIFTFS_REMOVE_OK\n")
+            qemuEL0FileSystemConsole?.write("SWIFTOS:EL0_FILE_MUTATION_PROVEN\n")
         default:
             break
         }

@@ -196,10 +196,106 @@ private func provePersistentFileService() -> Bool {
         argument0: handle
     )
     var closeResult = FileSystemResultWords()
-    return submitFileSystemRequest(
+    guard submitFileSystemRequest(
         &closeRequest,
         result: &closeResult
-    ) == 0 && closeResult.isSuccessful
+    ) == 0, closeResult.isSuccessful else { return false }
+
+    return proveMutableFileService()
+}
+
+@inline(never)
+private func submitPathMutation(
+    _ operation: UInt16,
+    path: StaticString,
+    returnsMetadata: Bool
+) -> Bool {
+    path.withUTF8Buffer { bytes in
+        var request = FileSystemRequestWords(
+            operation: operation,
+            argument0: UInt64(UInt(bitPattern: bytes.baseAddress!)),
+            argument1: UInt64(bytes.count)
+        )
+        var result = FileSystemResultWords()
+        return submitFileSystemRequest(&request, result: &result) == 0
+            && result.isSuccessful
+            && result.payload == (returnsMetadata ? 3 : 0)
+    }
+}
+
+@inline(never)
+private func proveMutableFileService() -> Bool {
+    let directory: StaticString = "/Users/ProofFolder"
+    let createdPath: StaticString = "/Users/ProofFolder/Created.txt"
+    let renamedPath: StaticString = "/Users/ProofFolder/Renamed.txt"
+    let disposablePath: StaticString = "/Users/Disposable.txt"
+    let contents: StaticString =
+        "A SwiftOS EL0-created file survived a real block-device reboot.\n"
+
+    guard submitPathMutation(8, path: directory, returnsMetadata: true),
+          submitPathMutation(7, path: createdPath, returnsMetadata: true)
+    else { return false }
+
+    var handle: UInt64 = 0
+    let opened = createdPath.withUTF8Buffer { path -> Bool in
+        var request = FileSystemRequestWords(
+            operation: 1,
+            requestedAccess: 3,
+            argument0: UInt64(UInt(bitPattern: path.baseAddress!)),
+            argument1: UInt64(path.count)
+        )
+        var result = FileSystemResultWords()
+        guard submitFileSystemRequest(&request, result: &result) == 0,
+              result.isSuccessful,
+              result.payload == 1,
+              result.value0 != 0
+        else { return false }
+        handle = result.value0
+        return true
+    }
+    guard opened else { return false }
+
+    let written = contents.withUTF8Buffer { bytes -> Bool in
+        var request = FileSystemRequestWords(
+            operation: 3,
+            argument0: handle,
+            argument1: 0,
+            argument2: UInt64(UInt(bitPattern: bytes.baseAddress!)),
+            argument3: UInt64(bytes.count)
+        )
+        var result = FileSystemResultWords()
+        return submitFileSystemRequest(&request, result: &result) == 0
+            && result.isSuccessful
+            && result.payload == 2
+            && result.value0 == UInt64(bytes.count)
+    }
+    guard written else { return false }
+
+    var closeRequest = FileSystemRequestWords(operation: 6, argument0: handle)
+    var closeResult = FileSystemResultWords()
+    guard submitFileSystemRequest(&closeRequest, result: &closeResult) == 0,
+          closeResult.isSuccessful
+    else { return false }
+
+    let renamed = createdPath.withUTF8Buffer { source -> Bool in
+        renamedPath.withUTF8Buffer { destination -> Bool in
+            var request = FileSystemRequestWords(
+                operation: 10,
+                argument0: UInt64(UInt(bitPattern: source.baseAddress!)),
+                argument1: UInt64(source.count),
+                argument2: UInt64(UInt(bitPattern: destination.baseAddress!)),
+                argument3: UInt64(destination.count)
+            )
+            var result = FileSystemResultWords()
+            return submitFileSystemRequest(&request, result: &result) == 0
+                && result.isSuccessful
+                && result.payload == 0
+        }
+    }
+    guard renamed,
+          submitPathMutation(7, path: disposablePath, returnsMetadata: true)
+    else { return false }
+    return submitPathMutation(9, path: disposablePath, returnsMetadata: false)
 }
 
 // Keeping the mutation behind an inout boundary makes the automatic state an
