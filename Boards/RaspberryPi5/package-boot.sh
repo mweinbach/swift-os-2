@@ -31,6 +31,7 @@ FIRMWARE_CHECKOUT=$2
 OUTPUT_DIRECTORY=$3
 SCRIPT_DIRECTORY=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 FIRMWARE_DTB="$FIRMWARE_CHECKOUT/boot/bcm2712-rpi-5-b.dtb"
+FIRMWARE_BCM2712D0_OVERLAY="$FIRMWARE_CHECKOUT/boot/overlays/bcm2712d0.dtbo"
 FIRMWARE_DWC2_OVERLAY="$FIRMWARE_CHECKOUT/boot/overlays/dwc2.dtbo"
 SWIFTOS_REPOSITORY=$(git -C "$SCRIPT_DIRECTORY" rev-parse --show-toplevel 2>/dev/null) || \
     fail "board files must be inside the SwiftOS Git checkout"
@@ -38,6 +39,9 @@ SWIFTOS_REPOSITORY=$(git -C "$SCRIPT_DIRECTORY" rev-parse --show-toplevel 2>/dev
 [ -f "$KERNEL_IMAGE" ] || fail "kernel image not found: $KERNEL_IMAGE"
 [ -s "$KERNEL_IMAGE" ] || fail "kernel image is empty: $KERNEL_IMAGE"
 [ -f "$FIRMWARE_DTB" ] || fail "Pi 5 DTB not found: $FIRMWARE_DTB"
+[ -f "$FIRMWARE_BCM2712D0_OVERLAY" ] || \
+    fail "BCM2712 D0 overlay not found: $FIRMWARE_BCM2712D0_OVERLAY"
+[ -s "$FIRMWARE_BCM2712D0_OVERLAY" ] || fail "BCM2712 D0 overlay is empty"
 [ -f "$FIRMWARE_DWC2_OVERLAY" ] || \
     fail "DWC2 overlay not found: $FIRMWARE_DWC2_OVERLAY"
 [ -s "$FIRMWARE_DWC2_OVERLAY" ] || fail "DWC2 overlay is empty"
@@ -76,11 +80,17 @@ git -C "$FIRMWARE_CHECKOUT" cat-file -e \
     "$FIRMWARE_REVISION:boot/bcm2712-rpi-5-b.dtb" 2>/dev/null || \
     fail "firmware revision does not contain the Pi 5 DTB"
 git -C "$FIRMWARE_CHECKOUT" cat-file -e \
+    "$FIRMWARE_REVISION:boot/overlays/bcm2712d0.dtbo" 2>/dev/null || \
+    fail "firmware revision does not contain the BCM2712 D0 overlay"
+git -C "$FIRMWARE_CHECKOUT" cat-file -e \
     "$FIRMWARE_REVISION:boot/overlays/dwc2.dtbo" 2>/dev/null || \
     fail "firmware revision does not contain the DWC2 overlay"
 git -C "$FIRMWARE_CHECKOUT" diff --quiet HEAD -- \
     boot/bcm2712-rpi-5-b.dtb || \
     fail "Pi 5 DTB differs from the recorded firmware revision"
+git -C "$FIRMWARE_CHECKOUT" diff --quiet HEAD -- \
+    boot/overlays/bcm2712d0.dtbo || \
+    fail "BCM2712 D0 overlay differs from the recorded firmware revision"
 git -C "$FIRMWARE_CHECKOUT" diff --quiet HEAD -- \
     boot/overlays/dwc2.dtbo || \
     fail "DWC2 overlay differs from the recorded firmware revision"
@@ -112,6 +122,11 @@ DTB_MAGIC_BYTES=$(dd if="$FIRMWARE_DTB" bs=1 count=4 2>/dev/null | \
 [ "$DTB_MAGIC_BYTES" = "d00dfeed" ] || \
     fail "firmware input is not a flattened Device Tree blob"
 
+BCM2712D0_OVERLAY_MAGIC_BYTES=$(dd if="$FIRMWARE_BCM2712D0_OVERLAY" bs=1 count=4 2>/dev/null | \
+    od -An -tx1 -v | tr -d ' \n')
+[ "$BCM2712D0_OVERLAY_MAGIC_BYTES" = "d00dfeed" ] || \
+    fail "firmware BCM2712 D0 input is not a flattened Device Tree overlay"
+
 OVERLAY_MAGIC_BYTES=$(dd if="$FIRMWARE_DWC2_OVERLAY" bs=1 count=4 2>/dev/null | \
     od -An -tx1 -v | tr -d ' \n')
 [ "$OVERLAY_MAGIC_BYTES" = "d00dfeed" ] || \
@@ -123,6 +138,7 @@ cp "$SCRIPT_DIRECTORY/rescue-config.txt" \
     "$OUTPUT_DIRECTORY/RESCUE-CONFIG.txt"
 cp "$KERNEL_IMAGE" "$OUTPUT_DIRECTORY/kernel8.img"
 cp "$FIRMWARE_DTB" "$OUTPUT_DIRECTORY/bcm2712-rpi-5-b.dtb"
+cp "$FIRMWARE_BCM2712D0_OVERLAY" "$OUTPUT_DIRECTORY/overlays/bcm2712d0.dtbo"
 cp "$FIRMWARE_DWC2_OVERLAY" "$OUTPUT_DIRECTORY/overlays/dwc2.dtbo"
 cp "$SCRIPT_DIRECTORY/boot-manifest.txt" "$OUTPUT_DIRECTORY/BOOT-MANIFEST.txt"
 cp "$SCRIPT_DIRECTORY/media-layout.txt" "$OUTPUT_DIRECTORY/MEDIA-LAYOUT.txt"
@@ -131,12 +147,14 @@ chmod 0644 \
     "$OUTPUT_DIRECTORY/RESCUE-CONFIG.txt" \
     "$OUTPUT_DIRECTORY/kernel8.img" \
     "$OUTPUT_DIRECTORY/bcm2712-rpi-5-b.dtb" \
+    "$OUTPUT_DIRECTORY/overlays/bcm2712d0.dtbo" \
     "$OUTPUT_DIRECTORY/overlays/dwc2.dtbo" \
     "$OUTPUT_DIRECTORY/BOOT-MANIFEST.txt" \
     "$OUTPUT_DIRECTORY/MEDIA-LAYOUT.txt"
 
 KERNEL_SHA256=$(sha256_file "$OUTPUT_DIRECTORY/kernel8.img")
 DTB_SHA256=$(sha256_file "$OUTPUT_DIRECTORY/bcm2712-rpi-5-b.dtb")
+BCM2712D0_OVERLAY_SHA256=$(sha256_file "$OUTPUT_DIRECTORY/overlays/bcm2712d0.dtbo")
 DWC2_OVERLAY_SHA256=$(sha256_file "$OUTPUT_DIRECTORY/overlays/dwc2.dtbo")
 MEDIA_LAYOUT_SHA256=$(sha256_file "$OUTPUT_DIRECTORY/MEDIA-LAYOUT.txt")
 RESCUE_CONFIG_SHA256=$(sha256_file "$OUTPUT_DIRECTORY/RESCUE-CONFIG.txt")
@@ -151,6 +169,7 @@ RESCUE_CONFIG_SHA256=$(sha256_file "$OUTPUT_DIRECTORY/RESCUE-CONFIG.txt")
     echo "firmware_repository_revision=$FIRMWARE_REVISION"
     echo "kernel_sha256=$KERNEL_SHA256"
     echo "dtb_sha256=$DTB_SHA256"
+    echo "bcm2712d0_overlay_sha256=$BCM2712D0_OVERLAY_SHA256"
     echo "dwc2_overlay_sha256=$DWC2_OVERLAY_SHA256"
     echo "media_layout_sha256=$MEDIA_LAYOUT_SHA256"
     echo "rescue_config_sha256=$RESCUE_CONFIG_SHA256"
@@ -166,6 +185,7 @@ chmod 0644 "$OUTPUT_DIRECTORY/BUILD-METADATA.txt"
         bcm2712-rpi-5-b.dtb \
         config.txt \
         kernel8.img \
+        overlays/bcm2712d0.dtbo \
         overlays/dwc2.dtbo
     do
         printf '%s  %s\n' \

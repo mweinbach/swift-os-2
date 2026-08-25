@@ -42,9 +42,11 @@ def write_image(path: Path) -> None:
 
 def make_firmware_checkout(path: Path) -> tuple[Path, Path, str]:
     dtb = path / "boot/bcm2712-rpi-5-b.dtb"
+    d0_overlay = path / "boot/overlays/bcm2712d0.dtbo"
     overlay = path / "boot/overlays/dwc2.dtbo"
     overlay.parent.mkdir(parents=True)
     dtb.write_bytes(b"\xd0\x0d\xfe\xed" + bytes(60))
+    d0_overlay.write_bytes(b"\xd0\x0d\xfe\xed" + b"swiftos-bcm2712d0-fixture")
     overlay.write_bytes(b"\xd0\x0d\xfe\xed" + b"swiftos-dwc2-fixture")
 
     commands = [
@@ -58,7 +60,13 @@ def make_firmware_checkout(path: Path) -> tuple[Path, Path, str]:
             "origin",
             "https://github.com/raspberrypi/firmware.git",
         ),
-        ("git", "add", "boot/bcm2712-rpi-5-b.dtb", "boot/overlays/dwc2.dtbo"),
+        (
+            "git",
+            "add",
+            "boot/bcm2712-rpi-5-b.dtb",
+            "boot/overlays/bcm2712d0.dtbo",
+            "boot/overlays/dwc2.dtbo",
+        ),
         ("git", "commit", "-q", "-m", "Pin firmware fixtures"),
     ]
     for command in commands:
@@ -74,6 +82,7 @@ def validate_successful_package(
     overlay: Path,
     revision: str,
 ) -> None:
+    d0_overlay = overlay.parent / "bcm2712d0.dtbo"
     expected_files = [
         "BOOT-MANIFEST.txt",
         "BUILD-METADATA.txt",
@@ -83,6 +92,7 @@ def validate_successful_package(
         "bcm2712-rpi-5-b.dtb",
         "config.txt",
         "kernel8.img",
+        "overlays/bcm2712d0.dtbo",
         "overlays/dwc2.dtbo",
     ]
     actual_files = sorted(
@@ -93,6 +103,9 @@ def validate_successful_package(
     require(actual_files == sorted(expected_files), "packaged file set changed")
     require((output / "bcm2712-rpi-5-b.dtb").read_bytes() == dtb.read_bytes(),
             "packaged DTB differs from pinned input")
+    require((output / "overlays/bcm2712d0.dtbo").read_bytes()
+            == d0_overlay.read_bytes(),
+            "packaged BCM2712 D0 overlay differs from pinned input")
     require((output / "overlays/dwc2.dtbo").read_bytes() == overlay.read_bytes(),
             "packaged DWC2 overlay differs from pinned input")
 
@@ -157,6 +170,8 @@ def validate_successful_package(
     require(metadata["firmware_repository_revision"] == revision,
             "firmware revision was not recorded")
     require(metadata["dtb_sha256"] == sha256(dtb), "DTB hash mismatch")
+    require(metadata["bcm2712d0_overlay_sha256"] == sha256(d0_overlay),
+            "BCM2712 D0 overlay hash mismatch")
     require(metadata["dwc2_overlay_sha256"] == sha256(overlay),
             "DWC2 overlay hash mismatch")
     require(metadata["media_layout_sha256"] == sha256(
@@ -175,6 +190,7 @@ def validate_successful_package(
         "bcm2712-rpi-5-b.dtb",
         "config.txt",
         "kernel8.img",
+        "overlays/bcm2712d0.dtbo",
         "overlays/dwc2.dtbo",
     ]
     checksum_files: list[str] = []
@@ -201,6 +217,38 @@ def main() -> int:
         require(result.returncode == 0, f"valid package failed: {result.stdout}")
         validate_successful_package(output, dtb, overlay, revision)
 
+        d0_overlay = overlay.parent / "bcm2712d0.dtbo"
+        pinned_d0_bytes = d0_overlay.read_bytes()
+
+        d0_overlay.unlink()
+        missing_d0_result = run(
+            str(PACKAGER), str(kernel), str(firmware), str(root / "missing-d0"),
+        )
+        require(missing_d0_result.returncode != 0,
+                "packager accepted firmware without the BCM2712 D0 overlay")
+        require("BCM2712 D0 overlay not found" in missing_d0_result.stdout,
+                "missing D0 overlay did not identify the required firmware file")
+
+        d0_overlay.write_bytes(b"")
+        empty_d0_result = run(
+            str(PACKAGER), str(kernel), str(firmware), str(root / "empty-d0"),
+        )
+        require(empty_d0_result.returncode != 0,
+                "packager accepted an empty BCM2712 D0 overlay")
+        require("BCM2712 D0 overlay is empty" in empty_d0_result.stdout,
+                "empty D0 overlay did not identify the required firmware file")
+
+        d0_overlay.write_bytes(pinned_d0_bytes + b"dirty")
+        dirty_d0_result = run(
+            str(PACKAGER), str(kernel), str(firmware), str(root / "dirty-d0"),
+        )
+        require(dirty_d0_result.returncode != 0,
+                "packager accepted a modified BCM2712 D0 overlay")
+        require("BCM2712 D0 overlay differs from the recorded firmware revision"
+                in dirty_d0_result.stdout,
+                "dirty D0 overlay did not identify its provenance gate")
+        d0_overlay.write_bytes(pinned_d0_bytes)
+
         overlay.write_bytes(overlay.read_bytes() + b"dirty")
         dirty_output = root / "dirty-package"
         dirty_result = run(
@@ -214,6 +262,48 @@ def main() -> int:
         require("DWC2 overlay differs from the recorded firmware revision"
                 in dirty_result.stdout,
                 "dirty-overlay failure did not identify its provenance gate")
+        overlay.write_bytes(overlay.read_bytes()[:-len(b"dirty")])
+
+        d0_overlay.write_bytes(b"not-an-fdt-overlay")
+        corrupt_commit = run(
+            "git", "add", "boot/overlays/bcm2712d0.dtbo", cwd=firmware,
+        )
+        require(corrupt_commit.returncode == 0,
+                f"could not stage corrupt firmware fixture: {corrupt_commit.stdout}")
+        corrupt_commit = run(
+            "git", "commit", "-q", "-m", "Pin malformed D0 overlay",
+            cwd=firmware,
+        )
+        require(corrupt_commit.returncode == 0,
+                f"could not commit corrupt firmware fixture: {corrupt_commit.stdout}")
+        corrupt_d0_result = run(
+            str(PACKAGER), str(kernel), str(firmware), str(root / "corrupt-d0"),
+        )
+        require(corrupt_d0_result.returncode != 0,
+                "packager accepted a malformed pinned BCM2712 D0 overlay")
+        require("firmware BCM2712 D0 input is not a flattened Device Tree overlay"
+                in corrupt_d0_result.stdout,
+                "corrupt pinned D0 overlay did not identify its FDT magic gate")
+
+        unpin_result = run(
+            "git", "rm", "--cached", "boot/overlays/bcm2712d0.dtbo", cwd=firmware,
+        )
+        require(unpin_result.returncode == 0,
+                f"could not unpin D0 firmware fixture: {unpin_result.stdout}")
+        unpin_result = run(
+            "git", "commit", "-q", "-m", "Unpin D0 overlay", cwd=firmware,
+        )
+        require(unpin_result.returncode == 0,
+                f"could not commit unpinned firmware fixture: {unpin_result.stdout}")
+        d0_overlay.write_bytes(pinned_d0_bytes)
+        unpinned_d0_result = run(
+            str(PACKAGER), str(kernel), str(firmware), str(root / "unpinned-d0"),
+        )
+        require(unpinned_d0_result.returncode != 0,
+                "packager accepted an unpinned BCM2712 D0 overlay")
+        require("firmware revision does not contain the BCM2712 D0 overlay"
+                in unpinned_d0_result.stdout,
+                "unpinned D0 overlay did not identify its revision provenance")
 
     print("Raspberry Pi 5 package contract: passed")
     return 0
