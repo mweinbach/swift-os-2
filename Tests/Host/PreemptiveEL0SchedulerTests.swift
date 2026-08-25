@@ -4,8 +4,9 @@ struct PreemptiveEL0SchedulerTests {
         synthesizesEL0tContextsAndRotatesFullRegisterImages()
         attributesReportsToProcessorOwnershipAndRejectsSpoofing()
         migratesCompleteContextsAcrossFourProcessors()
+        doesNotClaimPreemptionWithoutADifferentRunnableThread()
         rejectsInvalidCapacitiesAndOverlappingContexts()
-        print("preemptive EL0 scheduler host tests: 4 passed")
+        print("preemptive EL0 scheduler host tests: 5 passed")
     }
 
     private static func
@@ -393,6 +394,47 @@ struct PreemptiveEL0SchedulerTests {
             ) == nil,
             "fewer threads than processors were accepted"
         )
+    }
+
+    private static func doesNotClaimPreemptionWithoutADifferentRunnableThread() {
+        withScheduler(processorCount: 2, threadCount: 2) {
+            scheduler, liveFrames in
+            let cpu0 = frame(at: 0, in: liveFrames)
+            let cpu1 = frame(at: 1, in: liveFrames)
+            expect(scheduler.installInitialContext(on: 0, in: cpu0),
+                   "single CPU0 thread was not leased")
+            expect(scheduler.installInitialContext(on: 1, in: cpu1),
+                   "single CPU1 thread was not leased")
+
+            setReport(cpu0, threadIdentifier: 11, sequence: 1, checksum: 0x1111)
+            expect(
+                scheduler.handleReportSystemCall(on: 0, frame: cpu0)
+                    == .reportAccepted,
+                "CPU0 thread report"
+            )
+            setReport(cpu1, threadIdentifier: 22, sequence: 1, checksum: 0x2222)
+            expect(
+                scheduler.handleReportSystemCall(on: 1, frame: cpu1)
+                    == .reportAccepted,
+                "CPU1 thread report"
+            )
+            expect(scheduler.handleTimerInterrupt(on: 0, frame: cpu0),
+                   "CPU0 timer interrupted its sole runnable thread")
+            expect(scheduler.handleTimerInterrupt(on: 1, frame: cpu1),
+                   "CPU1 timer interrupted its sole runnable thread")
+
+            let evidence = scheduler.evidence
+            expect(evidence.timerInterruptCount == 2,
+                   "same-thread timer interrupts were not recorded")
+            expect(evidence.involuntarySwitchCount == 0,
+                   "same-thread timer interrupts manufactured context switches")
+            expect(!evidence.demonstratesPreemptiveMultithreading,
+                   "same-thread timer interrupts falsely proved preemption")
+            expect(scheduler.activeThreadIdentifier(on: 0) == 11,
+                   "CPU0 changed its exclusive thread")
+            expect(scheduler.activeThreadIdentifier(on: 1) == 22,
+                   "CPU1 changed its exclusive thread")
+        }
     }
 
     private static func setReport(

@@ -110,7 +110,8 @@ struct RunQueue {
               contextAddress != 0,
               contextAddress & 0xf == 0,
               threadCount < threads.count,
-              index(of: identifier) == nil
+              index(of: identifier) == nil,
+              !containsContext(at: contextAddress)
         else {
             return false
         }
@@ -148,6 +149,14 @@ struct RunQueue {
         guard let next = nextReadyIndex(after: current, on: processor) else {
             threads[current].state = .running
             return nil
+        }
+        if next == current {
+            threads[current].state = .running
+            return SchedulingDecision(
+                previousThreadIdentifier: threads[current].identifier,
+                nextThreadIdentifier: threads[current].identifier,
+                nextContextAddress: threads[current].contextAddress
+            )
         }
         return select(next, replacing: current, on: processor)
     }
@@ -256,6 +265,15 @@ struct RunQueue {
             index += 1
         }
         return nil
+    }
+
+    private func containsContext(at address: UInt64) -> Bool {
+        var index = 0
+        while index < threadCount {
+            if threads[index].contextAddress == address { return true }
+            index += 1
+        }
+        return false
     }
 
     private func validProcessor(_ processor: Int) -> Bool {

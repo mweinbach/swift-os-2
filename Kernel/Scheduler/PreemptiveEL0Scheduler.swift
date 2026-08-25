@@ -322,7 +322,9 @@ struct PreemptiveEL0Scheduler {
             return false
         }
 
-        involuntarySwitches &+= 1
+        if decision.previousThreadIdentifier != decision.nextThreadIdentifier {
+            involuntarySwitches &+= 1
+        }
         return true
     }
 

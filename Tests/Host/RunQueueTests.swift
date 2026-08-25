@@ -4,8 +4,9 @@ struct RunQueueTests {
         rotatesThreadsAndPreservesProcessIdentity()
         observesAffinityAcrossFourProcessors()
         blocksWakesAndExitsThreads()
+        preservesExclusiveContextOwnershipWithoutFalseSwitches()
         rejectsInvalidThreadsAndCapacityOverflow()
-        print("run queue host tests: 4 passed")
+        print("run queue host tests: 5 passed")
     }
 
     private static func rotatesThreadsAndPreservesProcessIdentity() {
@@ -76,6 +77,59 @@ struct RunQueueTests {
                    "exiting did not hand off")
             expect(queue.thread(identifier: 1)?.state == .exited,
                    "thread was not marked exited")
+        }
+    }
+
+    private static func preservesExclusiveContextOwnershipWithoutFalseSwitches() {
+        withQueue(threadCapacity: 2, processorCount: 2) { queue in
+            expect(
+                queue.add(
+                    identifier: 1,
+                    processIdentifier: 7,
+                    affinityMask: 0b11,
+                    contextAddress: 0x1000
+                ),
+                "first exclusive context was rejected"
+            )
+            expect(
+                !queue.add(
+                    identifier: 2,
+                    processIdentifier: 7,
+                    affinityMask: 0b11,
+                    contextAddress: 0x1000
+                ),
+                "two threads were allowed to share one live context"
+            )
+            expect(
+                queue.add(
+                    identifier: 2,
+                    processIdentifier: 7,
+                    affinityMask: 0b11,
+                    contextAddress: 0x2000
+                ),
+                "second exclusive context was rejected"
+            )
+            expect(queue.begin(on: 0)?.nextThreadIdentifier == 1,
+                   "CPU0 did not own thread 1")
+            expect(queue.begin(on: 1)?.nextThreadIdentifier == 2,
+                   "CPU1 did not own thread 2")
+            let originalSwitchCount = queue.thread(identifier: 1)?.switchCount
+            expect(
+                queue.preempt(on: 0) == SchedulingDecision(
+                    previousThreadIdentifier: 1,
+                    nextThreadIdentifier: 1,
+                    nextContextAddress: 0x1000
+                ),
+                "ownerless preemption did not retain the current lease"
+            )
+            expect(
+                queue.thread(identifier: 1)?.switchCount == originalSwitchCount,
+                "preempting one sole runnable thread manufactured a switch"
+            )
+            expect(queue.currentThread(on: 0)?.identifier == 1,
+                   "CPU0 lost its sole runnable thread")
+            expect(queue.currentThread(on: 1)?.identifier == 2,
+                   "CPU0 preemption stole CPU1's live context")
         }
     }
 
