@@ -355,16 +355,19 @@ restored canonical per-slot FAT32 hidden-sector values and limited watchdog
 arming to candidate boots. A [newer corrected revision-3 attempt](hardware-evidence/2026-08-25-pi5-8gb-11003ca-v2-empty.md)
 also advertised the firmware-compatible `0x0c` selector hint and independently
 passed FAT12 filesystem verification, but still produced zero persistent boot
-epochs, USB devices, and observable Ethernet clients. These corrections do not
-constitute a successful physical v2 boot. Legacy-v1 hardware evidence must not
-be transferred to the new media layout.
+epochs, USB devices, and observable Ethernet clients. A [subsequent attempt
+with the pinned BCM2712 D0 overlay installed in both payloads](hardware-evidence/2026-08-25-pi5-8gb-6580df4-v2-empty.md)
+also returned healthy superblocks and journal replicas but zero durable boot
+epochs. These corrections do not constitute a successful physical v2 boot.
+Legacy-v1 hardware evidence must not be transferred to the new media layout.
 
 That failed artifact also omitted the firmware-auto-applied
 `overlays/bcm2712d0.dtbo` stepping overlay required by newer Pi 5 boards. New
 payload packages require and hash the overlay from the exact pinned firmware
-revision. Its effect on this particular board remains physically unverified;
-the current four-file factory rescue cannot authenticate it, so D0 rescue
-fallback remains unsupported until a versioned rescue-format upgrade.
+revision. Installing it did not restore durable boot evidence on this board,
+which previously booted legacy media without it. The current four-file factory
+rescue cannot authenticate the overlay, so D0 rescue fallback remains
+unsupported until a versioned rescue-format upgrade.
 
 The newest boot reached a DWC2 bus reset and high-speed enumeration-done, then
 faulted on a valid eight-byte EP0 setup packet before descriptor/configuration
@@ -427,7 +430,10 @@ to the shared synchronous block contract. After the local HDMI/USB observation
 window, it initializes the card in bounded PIO mode, accepts only an
 unambiguous MBR plus duplicate magic- and CRC-validated `SWOSDATA` superblocks,
 incrementally recovers the 2 MiB log arena, and durably appends at most one
-retained 48-byte kernel event per cooperative pass. It never rewrites an
+retained 48-byte kernel event per cooperative pass. Mandatory A/B reconciliation
+and tryboot candidate health retain first priority; the current boot epoch must
+then reach a synchronized log append before potentially blocking RP1 network
+bootstrap starts. It never rewrites an
 ambiguous MBR or data-volume layout; once those validate, the disjoint user
 subrange may be opened or formatted as blank SwiftFS. Discovery, magic/CRC,
 bounds, or transport failure drops the relevant write authority. Four

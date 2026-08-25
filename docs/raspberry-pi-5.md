@@ -12,7 +12,10 @@
 > attempt](hardware-evidence/2026-07-21-pi5-8gb-95959db-v2-empty.md) and a
 > [2026-08-25 attempt with corrected hidden sectors and firmware partition
 > hint](hardware-evidence/2026-08-25-pi5-8gb-11003ca-v2-empty.md) left no
-> durable boot epoch, so physical v2 boot, rollback, and rescue remain unproven.
+> durable boot epoch. A [subsequent attempt with the pinned BCM2712 D0 overlay
+> present in both payloads](hardware-evidence/2026-08-25-pi5-8gb-6580df4-v2-empty.md)
+> remained empty as well; physical v2 boot, rollback, and rescue remain
+> unproven.
 > No general hardware-support claim is permitted until the validation gate
 > below passes.
 
@@ -455,9 +458,14 @@ DTB address, and counter frequency. The inspector reports these under
 `boot_epoch_markers` and describes an unused arena explicitly as
 `capture_summary.status = "empty"`; an empty console stream is never labelled
 complete. The epoch and console records become durable only after the SD/log
-service recovers the arena and drains the retained ring. An empty arena means
-the boot never reached that crossing; use second-stage UART10 firmware output,
-kernel UART10 output, or HDMI evidence for the earlier failure.
+service recovers the arena and drains the retained ring. After mandatory A/B
+journal recovery and candidate-health handling, current kernels must durably
+flush the current boot epoch before starting potentially blocking RP1 Ethernet
+work; earlier kernels performed those steps in the opposite order. An empty
+arena proves only that the boot never reached its first synchronized append,
+not that firmware rejected the card or never entered the kernel. Use
+second-stage UART10 firmware output, kernel UART10 output, or HDMI evidence for
+failures before that durability boundary.
 If the card never received a complete SwiftOS media initialization, no
 recognized type-`0xda` partition with valid magic and CRC fields exists and
 there are no persistent SwiftOS logs to inspect, regardless of how recently
