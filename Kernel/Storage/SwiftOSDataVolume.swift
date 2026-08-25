@@ -79,13 +79,14 @@ enum SwiftOSDataVolumeOpenResult: Equatable {
     case failure(SwiftOSDataVolumeOpenFailure)
 }
 
-/// Signed on-disk container for the SwiftOS data partition.
+/// Integrity-checked on-disk container for the SwiftOS data partition.
 ///
 /// Blocks zero and one hold identical, CRC-protected immutable superblocks.
-/// The bounded kernel-log arena follows them. Remaining blocks belong to the
-/// future user filesystem and are intentionally outside the log writer's
-/// authority. EL0 will reach that arena through VFS syscalls, never raw block
-/// mappings or shared kernel state.
+/// The bounded kernel-log arena follows them. Remaining blocks hold the
+/// separately mounted user filesystem and are intentionally outside the log
+/// writer's authority. EL0 reaches that arena through VFS syscalls, never raw
+/// block mappings or shared kernel state. CRCs detect accidental corruption;
+/// they do not authenticate the media.
 enum SwiftOSDataVolume {
     static let formatVersion: UInt16 = 1
     static let headerByteCount = 64
@@ -103,8 +104,8 @@ enum SwiftOSDataVolume {
             return .invalidScratch
         }
 
-        // Formatting owns only this bounded arena. The future user filesystem
-        // may already contain data and must never be erased by log setup.
+        // Formatting owns only this bounded arena. The mounted user-filesystem
+        // extent may already contain data and must never be erased by log setup.
         zero(scratch, byteCount: layout.logicalBlockByteCount)
         var block = layout.kernelLogStartBlock
         let logEnd = layout.kernelLogStartBlock + layout.kernelLogBlockCount
@@ -114,6 +115,10 @@ enum SwiftOSDataVolume {
                 return .writeFailed(block: block, result: result)
             }
             block += 1
+        }
+        let arenaSynchronized = device.synchronize()
+        guard arenaSynchronized == .success else {
+            return .synchronizeFailed(arenaSynchronized)
         }
 
         encode(layout, into: scratch)
@@ -451,7 +456,11 @@ struct PersistentLogStore<Device: BlockDevice> {
         sequence: UInt64,
         into output: UnsafeMutableRawBufferPointer
     ) -> PersistentLogReadResult {
-        guard sequence != 0 else { return .notFound }
+        guard sequence != 0,
+              let newestSequence,
+              sequence <= newestSequence,
+              newestSequence - sequence < volumeLayout.kernelLogBlockCount
+        else { return .notFound }
         let slot = (sequence - 1) % volumeLayout.kernelLogBlockCount
         let block = volumeLayout.kernelLogStartBlock + slot
         let result = device.readBlock(at: block, into: scratch)

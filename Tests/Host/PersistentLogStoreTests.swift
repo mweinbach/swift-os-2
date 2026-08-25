@@ -1,15 +1,61 @@
+private enum PersistentLogTestDeviceEvent: Equatable {
+    case write(UInt64)
+    case synchronize
+}
+
+private final class CountingPersistentLogBlockDevice: BlockDevice {
+    let base: MemoryBlockDevice
+    var readCount = 0
+    var synchronizationCount = 0
+    var failSynchronizationNumber: Int?
+    var events: [PersistentLogTestDeviceEvent] = []
+
+    var geometry: BlockDeviceGeometry { base.geometry }
+
+    init(blockCount: UInt64) {
+        base = MemoryBlockDevice(blockCount: blockCount)
+    }
+
+    func readBlock(
+        at logicalBlock: UInt64,
+        into output: UnsafeMutableRawBufferPointer
+    ) -> BlockDeviceIOResult {
+        readCount += 1
+        return base.readBlock(at: logicalBlock, into: output)
+    }
+
+    func writeBlock(
+        at logicalBlock: UInt64,
+        from input: UnsafeRawBufferPointer
+    ) -> BlockDeviceIOResult {
+        events.append(.write(logicalBlock))
+        return base.writeBlock(at: logicalBlock, from: input)
+    }
+
+    func synchronize() -> BlockDeviceIOResult {
+        synchronizationCount += 1
+        events.append(.synchronize)
+        if synchronizationCount == failSynchronizationNumber {
+            return .transportFailure
+        }
+        return base.synchronize()
+    }
+}
+
 @main
 struct PersistentLogStoreTests {
     static func main() {
         formatsAndSeparatesTheDataVolume()
+        publishesDataVolumeOnlyAfterDurableLogInitialization()
         boundsTheLogArenaByBytesForLargeBlocks()
         persistsAndBoundsKernelLogRecords()
+        rejectsOutOfWindowReadsWithoutTouchingMedia()
         recoversFromTornRecordsAndOneBadSuperblock()
         roundTripsStructuredKernelEvents()
         rejectsInvalidStructuredKernelEvents()
         matchesTheVolatileRingRecordABI()
         recoversIncrementallyWithinCallerBlockBudgets()
-        print("persistent log store host tests: 8 groups passed")
+        print("persistent log store host tests: 10 groups passed")
     }
 
     private static func boundsTheLogArenaByBytesForLargeBlocks() {
@@ -68,6 +114,46 @@ struct PersistentLogStoreTests {
         }
     }
 
+    private static func publishesDataVolumeOnlyAfterDurableLogInitialization() {
+        let device = CountingPersistentLogBlockDevice(blockCount: 16)
+        withScratch { scratch in
+            var formatter = device
+            guard case .formatted = SwiftOSDataVolume.initializeEmpty(
+                &formatter,
+                kernelLogBlockCount: 3,
+                scratch: scratch
+            ) else { fail("ordered data-volume initialization failed") }
+        }
+        expect(
+            device.events == [
+                .write(2), .write(3), .write(4), .synchronize,
+                .write(0), .write(1), .synchronize,
+            ],
+            "data-volume superblocks preceded the durable empty log arena"
+        )
+
+        let interrupted = CountingPersistentLogBlockDevice(blockCount: 16)
+        interrupted.base.bytes[0] = 0x5a
+        interrupted.base.bytes[512] = 0xa5
+        interrupted.failSynchronizationNumber = 1
+        withScratch { scratch in
+            var formatter = interrupted
+            expect(
+                SwiftOSDataVolume.initializeEmpty(
+                    &formatter,
+                    kernelLogBlockCount: 3,
+                    scratch: scratch
+                ) == .synchronizeFailed(.transportFailure),
+                "undurable log initialization was reported as formatted"
+            )
+        }
+        expect(
+            interrupted.base.bytes[0] == 0x5a
+                && interrupted.base.bytes[512] == 0xa5,
+            "failed arena durability published a data-volume superblock"
+        )
+    }
+
     private static func persistsAndBoundsKernelLogRecords() {
         let device = formattedDevice(blockCount: 16, logBlocks: 2)
         withScratch { scratch in
@@ -110,6 +196,97 @@ struct PersistentLogStoreTests {
 
             let reopened = openStore(device, scratch: scratch)
             expect(reopened.newestSequence == 3, "recovery head changed")
+        }
+    }
+
+    private static func rejectsOutOfWindowReadsWithoutTouchingMedia() {
+        let device = CountingPersistentLogBlockDevice(blockCount: 16)
+        withScratch { scratch in
+            var formatter = device
+            guard case .formatted = SwiftOSDataVolume.initializeEmpty(
+                &formatter,
+                kernelLogBlockCount: 2,
+                scratch: scratch
+            ) else { fail("bounded log-read fixture formatting failed") }
+
+            guard case .store(var store) = PersistentLogStore.open(
+                device: device,
+                scratch: scratch
+            ) else { fail("bounded log-read fixture did not mount") }
+            var output = [UInt8](repeating: 0, count: 8)
+            var readsBeforeProbe = device.readCount
+            output.withUnsafeMutableBytes {
+                expect(
+                    store.read(sequence: 1, into: $0) == .notFound,
+                    "empty persistent log exposed a record"
+                )
+            }
+            expect(
+                device.readCount == readsBeforeProbe,
+                "empty persistent-log lookup touched media"
+            )
+
+            expect(
+                append([1], timestamp: 1, to: &store)
+                    == .appended(sequence: 1),
+                "first bounded log append failed"
+            )
+            expect(
+                append([2], timestamp: 2, to: &store)
+                    == .appended(sequence: 2),
+                "second bounded log append failed"
+            )
+            expect(
+                append([3], timestamp: 3, to: &store)
+                    == .appended(sequence: 3),
+                "wrapped bounded log append failed"
+            )
+
+            readsBeforeProbe = device.readCount
+            output.withUnsafeMutableBytes {
+                expect(
+                    store.read(sequence: 1, into: $0) == .notFound,
+                    "expired persistent-log sequence remained visible"
+                )
+                expect(
+                    store.read(sequence: 4, into: $0) == .notFound,
+                    "future persistent-log sequence became visible"
+                )
+            }
+            expect(
+                device.readCount == readsBeforeProbe,
+                "out-of-window persistent-log lookup touched media"
+            )
+
+            device.failSynchronizationNumber = device.synchronizationCount + 1
+            expect(
+                append([4], timestamp: 4, to: &store)
+                    == .synchronizeFailed(.transportFailure),
+                "undurable persistent-log append was reported as committed"
+            )
+            output.withUnsafeMutableBytes {
+                expect(
+                    store.read(sequence: 4, into: $0) == .notFound,
+                    "failed append was visible through the live log store"
+                )
+            }
+            expect(
+                device.readCount == readsBeforeProbe,
+                "failed uncommitted append required a media lookup"
+            )
+
+            output.withUnsafeMutableBytes {
+                guard case .record(let metadata) = store.read(
+                    sequence: 3,
+                    into: $0
+                ) else { fail("retained log sequence did not remain readable") }
+                expect(metadata.sequence == 3, "retained log sequence changed")
+            }
+            expect(
+                device.readCount == readsBeforeProbe + 1,
+                "retained persistent-log lookup exceeded one block read"
+            )
+            print("Persistent-log absent/future/expired lookups: zero block reads")
         }
     }
 
@@ -333,10 +510,10 @@ struct PersistentLogStoreTests {
         }
     }
 
-    private static func append(
+    private static func append<Device: BlockDevice>(
         _ payload: [UInt8],
         timestamp: UInt64,
-        to store: inout PersistentLogStore<MemoryBlockDevice>
+        to store: inout PersistentLogStore<Device>
     ) -> PersistentLogAppendResult {
         store.append(
             payloadByteCount: payload.count,
