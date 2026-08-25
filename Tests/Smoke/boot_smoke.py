@@ -17,6 +17,8 @@ EXPECTED = [
     "SWIFTOS:BSS_OK",
     "SWIFTOS:DATA_OK",
     "SWIFTOS:FDT_OK",
+    "SWIFTOS:MEMORY_READY",
+    "SWIFTOS:PAGING_READY",
     "SWIFTOS:EXCEPTIONS_READY",
     "SWIFTOS:GIC_READY",
     "SWIFTOS:RAMFB_OK",
@@ -28,6 +30,14 @@ EXPECTED = [
     "SWIFTOS:TIMER_3",
     "SWIFTOS:READY",
 ]
+
+
+def has_complete_marker(transcript: bytes, marker: bytes) -> bool:
+    return any(
+        line.rstrip(b"\r\n") == marker
+        for line in transcript.splitlines(keepends=True)
+        if line.endswith(b"\n")
+    )
 
 
 def boot_once(
@@ -75,7 +85,10 @@ def boot_once(
             if chunk:
                 chunks.append(chunk)
                 transcript = b"".join(chunks)
-                if b"SWIFTOS:READY" in transcript or b"SWIFTOS:PANIC" in transcript:
+                if (
+                    has_complete_marker(transcript, b"SWIFTOS:READY")
+                    or b"SWIFTOS:PANIC" in transcript
+                ):
                     break
                 continue
             if process.poll() is not None:
@@ -97,21 +110,85 @@ def validate(transcript: str) -> None:
     if "SWIFTOS:PANIC" in transcript:
         raise AssertionError(f"kernel panic:\n{transcript}")
 
-    position = -1
+    lines = iter(transcript.splitlines())
     for marker in EXPECTED:
-        next_position = transcript.find(marker, position + 1)
-        if next_position < 0:
+        if not any(line == marker for line in lines):
             raise AssertionError(f"missing ordered marker {marker}:\n{transcript}")
-        position = next_position
+
+
+def self_test() -> None:
+    transcript = "\n".join(EXPECTED) + "\n"
+    validate(transcript)
+
+    def expect_failure(candidate: str, expected_error: str) -> None:
+        try:
+            validate(candidate)
+        except AssertionError as error:
+            if expected_error not in str(error):
+                raise AssertionError(
+                    f"expected {expected_error!r}, got {error!s}"
+                ) from error
+            return
+        raise AssertionError(
+            f"invalid boot transcript unexpectedly passed: {expected_error}"
+        )
+
+    for marker in ("SWIFTOS:MEMORY_READY", "SWIFTOS:PAGING_READY"):
+        expect_failure(
+            transcript.replace(marker + "\n", ""),
+            f"missing ordered marker {marker}",
+        )
+
+    for marker in ("SWIFTOS:FDT_OK", "SWIFTOS:READY"):
+        expect_failure(
+            transcript.replace(marker + "\n", marker + "_BROKEN\n"),
+            f"missing ordered marker {marker}",
+        )
+
+    expect_failure(
+        transcript.replace(
+            "SWIFTOS:MEMORY_READY\nSWIFTOS:PAGING_READY\n",
+            "SWIFTOS:PAGING_READY\nSWIFTOS:MEMORY_READY\n",
+        ),
+        "missing ordered marker SWIFTOS:PAGING_READY",
+    )
+    expect_failure(
+        transcript + "SWIFTOS:PANIC:SELF_TEST\n",
+        "kernel panic",
+    )
+
+    if has_complete_marker(b"SWIFTOS:READY", b"SWIFTOS:READY"):
+        raise AssertionError("partial READY marker unexpectedly completed a boot")
+    if has_complete_marker(b"SWIFTOS:READY_BROKEN\n", b"SWIFTOS:READY"):
+        raise AssertionError("suffixed READY marker unexpectedly completed a boot")
+    if not has_complete_marker(b"SWIFTOS:READY\r\n", b"SWIFTOS:READY"):
+        raise AssertionError("complete CRLF READY marker was not recognized")
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("kernel", type=Path)
+    parser.add_argument("kernel", nargs="?", type=Path)
     parser.add_argument("--boots", type=int, default=1)
     parser.add_argument("--timeout", type=float, default=5.0)
     parser.add_argument("--virtualization", action="store_true")
+    parser.add_argument("--self-test", action="store_true")
     arguments = parser.parse_args()
+    if arguments.boots < 1:
+        parser.error("--boots must be at least 1")
+    if arguments.timeout <= 0:
+        parser.error("--timeout must be greater than 0")
+    if arguments.self_test:
+        if arguments.kernel is not None:
+            parser.error("kernel cannot be supplied with --self-test")
+        try:
+            self_test()
+        except AssertionError as error:
+            print(f"boot parser self-test failed: {error}", file=sys.stderr)
+            return 1
+        print("boot parser self-test passed")
+        return 0
+    if arguments.kernel is None:
+        parser.error("kernel is required unless --self-test is used")
 
     qemu = os.environ.get("QEMU", "qemu-system-aarch64")
     for index in range(arguments.boots):

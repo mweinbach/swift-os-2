@@ -48,7 +48,8 @@ SECTIONS
     {
         __kernel_rodata_start = .;
         *(EXCLUDE_FILE (*userland.o) .rodata .rodata.*)
-        *(EXCLUDE_FILE (*userland.o) .swift5* swift5*)
+        /* Kernel module metadata must never spill into an EL0-mapped page. */
+        *(EXCLUDE_FILE (*userland.o) .swift5* swift5* .swift_modhash)
         __kernel_rodata_end = .;
     }
 

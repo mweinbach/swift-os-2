@@ -56,7 +56,8 @@ SECTIONS
     {
         __kernel_rodata_start = .;
         *(EXCLUDE_FILE (*userland.o) .rodata .rodata.*)
-        *(EXCLUDE_FILE (*userland.o) .swift5* swift5*)
+        /* Kernel module metadata must never spill into an EL0-mapped page. */
+        *(EXCLUDE_FILE (*userland.o) .swift5* swift5* .swift_modhash)
         __kernel_rodata_end = .;
     }
 
@@ -320,6 +321,10 @@ ASSERT(__user_entry_physical >= __user_text_start,
        "user entry precedes isolated user text")
 ASSERT(__user_entry_physical < __user_text_end,
        "user entry follows isolated user text")
+ASSERT(__user_text_end - __user_text_start <= 1M,
+       "user text exceeds its initial virtual window")
+ASSERT(__user_rodata_end - __user_rodata_start <= 1M,
+       "user rodata exceeds its initial virtual window")
 ASSERT(__user_stacks_start == __user_stack0_physical,
        "user stack storage must begin with stack zero")
 ASSERT(__user_stack0_physical_end == __user_stack1_physical,
