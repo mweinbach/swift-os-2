@@ -101,7 +101,6 @@ private struct RP1GEMResetGPIOAddresses {
     let outputEnable: UInt
     let outputEnableSet: UInt
     let padControl: UInt
-    let padOutputDisableClear: UInt
     let mask: UInt32
 }
 
@@ -665,13 +664,14 @@ struct RP1GEMBoardPreparation<Access: RP1GEMBoardRegisterDelayAccess>:
         stage: RP1GEMBoardPreparationStage
     ) -> Bool {
         let current = access.read32(at: gpio.padControl)
-        access.write32(
-            RP1GEMBoardRegisterLayout.padOutputDisable,
-            at: gpio.padOutputDisableClear
-        )
-        access.synchronizePostedWrites()
+        // The RP1 GPIO driver updates pad controls through their ordinary
+        // read/write register. Unlike RIO output bits, pad fields are local
+        // to one pin, so a normal RMW preserves all unrelated configuration
+        // without relying on an atomic alias that may not be exposed.
         let expected = current
             & ~RP1GEMBoardRegisterLayout.padOutputDisable
+        access.write32(expected, at: gpio.padControl)
+        access.synchronizePostedWrites()
         let observed = access.read32(at: gpio.padControl)
         guard observed == expected else {
             recordFailure(
@@ -955,11 +955,6 @@ struct RP1GEMBoardPreparation<Access: RP1GEMBoardRegisterDelayAccess>:
               let padControl = wordAddress(
                   in: registers.padsBank,
                   offset: padOffset
-              ),
-              let padOutputDisableClear = wordAddress(
-                  in: registers.padsBank,
-                  offset: padOffset
-                      + RP1GEMBoardRegisterLayout.atomicClear
               )
         else {
             return nil
@@ -974,7 +969,6 @@ struct RP1GEMBoardPreparation<Access: RP1GEMBoardRegisterDelayAccess>:
             outputEnable: outputEnable,
             outputEnableSet: outputEnableSet,
             padControl: padControl,
-            padOutputDisableClear: padOutputDisableClear,
             mask: UInt32(1) << UInt32(localLine)
         )
     }

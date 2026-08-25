@@ -270,12 +270,13 @@ struct RP1GEMBoardPreparationTests {
         enablesExactClocksAndPreservesFields()
         provesBoundedClockEnablePaths()
         resetsActiveLowGPIO32WithoutOutputGlitches()
+        programsPHYResetPadThroughNormalRegister()
         resetsActiveHighGPIO53AndMapsEveryBankBoundary()
         rejectsMalformedResourcesBeforeTouchingHardware()
         reportsReadbackAndBoundedCounterFailures()
         preparesExactlyOnceAndRetriesIncompleteAttempts()
         exercisesConcreteMMIOAccess()
-        print("RP1 GEM board preparation: 9 groups passed")
+        print("RP1 GEM board preparation: 10 groups passed")
     }
 
     private static func preservesStableDiagnosticStageValues() {
@@ -700,8 +701,9 @@ struct RP1GEMBoardPreparationTests {
                     initialControl & ~UInt32(0xf01f) | 5
                 ),
                 .write(
-                    gpio.padOutputDisableClear,
-                    RP1GEMBoardRegisterLayout.padOutputDisable
+                    gpio.padControl,
+                    initialPad
+                        & ~RP1GEMBoardRegisterLayout.padOutputDisable
                 ),
                 .write(gpio.outputSet, gpio.mask),
             ],
@@ -729,6 +731,40 @@ struct RP1GEMBoardPreparationTests {
         expect(
             access.registers[gpio.output, default: 0] & gpio.mask != 0,
             "active-low PHY was not deasserted high"
+        )
+    }
+
+    private static func programsPHYResetPadThroughNormalRegister() {
+        let access = resetAccess(line: 32)
+        let gpio = gpioMap(line: 32)
+        let initialPad: UInt32 = 0xa5a5_00db
+        let expectedPad = initialPad
+            & ~RP1GEMBoardRegisterLayout.padOutputDisable
+        access.registers[gpio.padControl] = initialPad
+        access.ignoredWriteAddresses.insert(gpio.padOutputDisableClear)
+        var preparation = RP1GEMBoardPreparation(
+            resources: makeResources(resetLine: 32),
+            access: access
+        )
+
+        expect(
+            preparation.prepareRP1Ethernet(maximumPollCount: 8) == .ready,
+            "PHY reset pad depended on an unavailable atomic CLEAR alias"
+        )
+        expect(
+            access.registers[gpio.padControl] == expectedPad,
+            "PHY reset pad normal-register update changed unrelated bits"
+        )
+        let writes = writeEvents(in: access.events)
+        expect(
+            writes.contains(.write(gpio.padControl, expectedPad))
+                && !writes.contains(
+                    .write(
+                        gpio.padOutputDisableClear,
+                        RP1GEMBoardRegisterLayout.padOutputDisable
+                    )
+                ),
+            "PHY reset pad did not use the documented normal-register RMW"
         )
     }
 
