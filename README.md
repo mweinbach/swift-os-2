@@ -273,7 +273,10 @@ adds the DTB and official `dwc2.dtbo` from that revision with byte hashes. It al
 produces a sparse format-v2 MBR media image with a small invariant FAT12
 selector/rescue environment, complete 128 MiB FAT32 A and B payload slots, and
 a type-`0xda` data partition with duplicate magic- and CRC-validated
-superblocks. Fresh slots have one canonical `SWIFTOS-AB` FAT32 identity and
+superblocks. The selector uses firmware-compatible MBR FAT LBA type `0x0c`
+while its actual boot sector and allocation tables remain FAT12; historical
+revision-3 selectors labeled `0x01` remain compatible. Fresh slots have one
+canonical `SWIFTOS-AB` FAT32 identity and
 equivalent content, while each primary and backup boot sector records its own
 partition start in `BPB_HiddSec`. The journal uses a location-neutral content
 digest that first validates those fields and then normalizes only their four

@@ -32,7 +32,12 @@ link against Darwin or any Apple framework.
   bootable FAT32 `SWIFTOS` partition followed by a type-`0xda` data partition.
   Format v2 has the FAT12 `SWIFTOS-CTL` selector/rescue partition, two
   canonical FAT32 `SWIFTOS-AB` payload slots at MBR entries two and three, and
-  type-`0xda` data partition four. The payload slots deliberately share their
+  type-`0xda` data partition four. New v2 media advertises the selector with
+  firmware-compatible MBR FAT LBA type `0x0c`, even though its actual boot
+  sector, allocation tables, and rescue volume remain FAT12. Historical
+  revision-3 selectors with MBR type `0x01` remain compatible; neither MBR
+  hint changes the layout fingerprint or authorizes treating the selector as a
+  FAT32 payload. The payload slots deliberately share their
   FAT32 identity and must be distinguished by verified partition geometry and
   firmware boot identity, never by volume label. Each slot's primary and backup
   FAT32 boot sectors must record that slot's actual partition start in

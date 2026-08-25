@@ -11,12 +11,16 @@ Current format-v2 media uses 512-byte sectors and four MBR partitions:
 
 | Partition | First sector | Sector count | Format | Purpose |
 | --- | ---: | ---: | --- | --- |
-| 1 | 1 | 2,047 | FAT12 `SWIFTOS-CTL` | Firmware selector and invariant factory-rescue files. |
+| 1 | 1 | 2,047 | FAT12 `SWIFTOS-CTL`, MBR `0x0c` | Firmware selector and invariant factory-rescue files. |
 | 2 | 2,048 | 262,144 | FAT32 `SWIFTOS-AB` | 128 MiB payload slot A. |
 | 3 | 264,192 | 262,144 | FAT32 `SWIFTOS-AB` | 128 MiB payload slot B. |
 | 4 | 526,336 | 1,570,816 | Type `0xda`, `SWOSDATA` | A/B journal, persistent kernel logs, and the SwiftFS user extent. |
 
-The two FAT32 slots intentionally share their volume identity and label. Their
+The selector's MBR type `0x0c` is a Raspberry Pi firmware-compatible FAT LBA
+hint, not a description of its actual filesystem. Its boot sector, allocation
+tables, directories, and rescue manifest are validated as FAT12; historical
+revision-3 media with selector MBR type `0x01` remains compatible. The two
+FAT32 slots intentionally share their volume identity and label. Their
 actual partition geometry and both FAT32 `BPB_HiddSec` fields identify them; a
 volume label never grants update authority. Host-side image builders and
 verifiers create and inspect the FAT volumes. The guest does not expose a

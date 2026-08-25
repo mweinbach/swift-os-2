@@ -64,6 +64,19 @@ authority is restricted to
 cannot express a write to the MBR, selector metadata, rescue files, either
 payload slot, logs, or SwiftFS.
 
+New images advertise this FAT12 selector with MBR partition type `0x0c`, the
+firmware-compatible FAT LBA hint demonstrated by an actual Raspberry Pi 5
+[EEPROM A/B boot trace](https://github.com/raspberrypi/rpi-eeprom/issues/575).
+That trace identifies its partition-one filesystem as FAT12 from the boot
+sector, despite the MBR's `0x0c` hint, and successfully redirects through the
+same `autoboot.txt` policy. SwiftOS likewise determines the selector's actual
+filesystem from its exact FAT12 boot sector, allocation tables, directories,
+and rescue manifest rather than assuming the advisory MBR hint means FAT32.
+Earlier revision-3 images used the conventional FAT12 MBR type `0x01`; both
+hints describe the same selector geometry, rescue bytes, payloads, and journal
+identity, so kernel and host diagnostics retain compatibility without changing
+the revision-3 fingerprint. Physical SwiftOS A/B boot remains unverified.
+
 This is currently a factory snapshot of the complete release kernel, DTB, and
 DWC2 peripheral overlay. It is intended to provide UART, USB-C, and
 firmware-framebuffer diagnosis if the normal selector cannot be applied, but
@@ -132,7 +145,7 @@ format-v2 artifact with this MBR geometry:
 
 | Entry | Default extent | Volume/type | Role |
 | --- | --- | --- | --- |
-| 1 | blocks 1...2047 | FAT12 `SWIFTOS-CTL` | Selector plus factory rescue; only `autoboot.txt` block 15 is transaction-writable. |
+| 1 | blocks 1...2047 | FAT12 `SWIFTOS-CTL`, MBR `0x0c` | Selector plus factory rescue; only `autoboot.txt` block 15 is transaction-writable. |
 | 2 | block 2048, 262,144 blocks | FAT32 `SWIFTOS-AB` | Complete payload slot A, identified by MBR entry two. |
 | 3 | block 264,192, 262,144 blocks | FAT32 `SWIFTOS-AB` | Complete payload slot B, identified by MBR entry three. |
 | 4 | block 526,336 through end of media | type `0xda` | Redundant update journal, persistent logs, and SwiftFS data. |

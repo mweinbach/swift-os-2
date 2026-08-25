@@ -7,7 +7,9 @@ Payload-slot alignment: 2048 logical blocks (1 MiB)
 Partition 1:
   role: invariant A/B selector and factory rescue environment
   bootable: yes (SwiftOS MBR convention)
-  type: 0x01 (FAT12)
+  type: 0x0c (firmware-compatible FAT LBA partition hint)
+  filesystem: FAT12 (validated from the boot sector and allocation tables)
+  historical compatible partition hint: 0x01
   start block: 1
   block count: 2047
   volume label: SWIFTOS-CTL
@@ -60,6 +62,9 @@ mirroring.
 
 The selector normally points to partition 2 and uses Raspberry Pi tryboot to
 select partition 3 once. The reverse mapping applies after B becomes confirmed.
+Its 0x0c MBR hint matches physically demonstrated Raspberry Pi 5 EEPROM A/B
+selection; it does not change the FAT12 filesystem, immutable rescue layout,
+or revision-3 journal identity. Historical 0x01 selectors remain readable.
 Before changing the selector, the kernel validates its exact boot sector, both
 FAT copies, root and overlays directories, rescue manifest, and SHA-256 of
 config.txt, kernel8.img, bcm2712-rpi-5-b.dtb, and overlays/dwc2.dtbo. It can

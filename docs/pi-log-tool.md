@@ -26,6 +26,13 @@ snapshot. It recognizes either of these complete layouts:
   data partition. The equal payload labels are sentinels only; A/B identity is
   positional and must not be inferred from a mounted volume name.
 
+New revision-3 media uses firmware-compatible MBR type `0x0c` for the actual
+FAT12 selector, so macOS may describe it with a FAT32 partition-content hint.
+Discovery accepts that hint only for the exact `SWIFTOS-CTL` selector and still
+recognizes historical revision-3 selectors advertised as FAT12 type `0x01`.
+The inspector independently validates the selector filesystem and journal; a
+partition hint alone never grants device ownership or write authority.
+
 For v2 media, the boot-control journal fingerprint is resolved independently
 of the selector contents. Revision 3 is current. Superseded revision 2 is
 reported as `legacy-read-only; whole-card reflash required`, preserving access
