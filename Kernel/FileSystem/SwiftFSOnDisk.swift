@@ -149,6 +149,10 @@ enum SwiftFSOnDisk {
     static let rootSlot: UInt32 = 1
     static let directoryCookieIndexBitCount: UInt64 = 11
     static let maximumNodeGeneration = UInt64.max >> directoryCookieIndexBitCount
+    static let nodeIncarnationTagBit: UInt64 = UInt64(1) << 52
+    static let nodeIncarnationRevisionBitCount: UInt64 = 21
+    static let nodeIncarnationRevisionMask =
+        (UInt64(1) << nodeIncarnationRevisionBitCount) - 1
 
     static let regularFileAccess = VFSAccessRights.readData
         .union(.writeData)
@@ -384,11 +388,36 @@ enum SwiftFSOnDisk {
         )
         guard record.parentSlot >= 1,
               record.parentSlot <= layout.nodeCapacity,
-              record.generation != 0,
-              record.generation <= maximumNodeGeneration,
+              nodeIncarnationEpoch(
+                  generation: record.generation,
+                  slot: record.slot
+              ) != nil,
               nodeSemanticsAreValid(record, layout: layout)
         else { return nil }
         return .node(record)
+    }
+
+    /// Legacy nodes retain an epoch of zero and their existing slot-only
+    /// identities. Tagged descendants carry a nonzero durable creation epoch
+    /// and nonzero bounded revision; the root must always remain legacy.
+    static func nodeIncarnationEpoch(
+        generation: UInt64,
+        slot: UInt32
+    ) -> UInt64? {
+        guard generation != 0,
+              generation <= maximumNodeGeneration,
+              slot >= rootSlot,
+              slot <= SwiftFSLayout.maximumNodeCapacity
+        else { return nil }
+        guard generation & nodeIncarnationTagBit != 0 else { return 0 }
+        guard slot != rootSlot else { return nil }
+
+        let epoch = (generation & (nodeIncarnationTagBit - 1))
+            >> nodeIncarnationRevisionBitCount
+        guard epoch != 0,
+              generation & nodeIncarnationRevisionMask != 0
+        else { return nil }
+        return epoch
     }
 
     static func nodeName(

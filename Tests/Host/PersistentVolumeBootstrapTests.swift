@@ -13,7 +13,8 @@ struct PersistentVolumeBootstrapTests {
         validatesLayoutBoundariesAndOverflowSafeFileSizes()
         validatesCanonicalOnDiskRecordsAndLogicalBlockBoundaries()
         validatesDirectoryCookieBoundaries()
-        print("persistent volume bootstrap host tests: 10 groups passed")
+        validatesTaggedNodeIncarnationGrammar()
+        print("persistent volume bootstrap host tests: 11 groups passed")
     }
 
     private static func initializesOnlyBlankOuterVolumes() {
@@ -387,6 +388,91 @@ struct PersistentVolumeBootstrapTests {
             decoded.nextSlot == SwiftFSLayout.maximumNodeCapacity + 1,
             "directory cookie changed its maximum terminal slot"
         )
+    }
+
+    private static func validatesTaggedNodeIncarnationGrammar() {
+        let device = MemoryBlockDevice(blockCount: 80)
+        let layout = SwiftFSLayout(geometry: device.geometry, nodeCapacity: 8)!
+        let tag = UInt64(1) << 52
+        let epochBitCount: UInt64 = 21
+        let timestamp = VFSTimestamp(secondsSinceUnixEpoch: 0, nanoseconds: 0)!
+        let nameBytes = Array("epoch".utf8)
+
+        withScratch { scratch in
+            let block = UnsafeMutableRawBufferPointer(
+                start: scratch.baseAddress,
+                count: device.geometry.logicalBlockByteCount
+            )
+
+            var root = SwiftFSOnDisk.initialRootRecord()
+            root.generation = tag | UInt64(1) << epochBitCount | 1
+            SwiftFSOnDisk.encodeNode(root, name: nil, into: block)
+            expect(
+                SwiftFSOnDisk.decodeNode(
+                    block,
+                    expectedSlot: SwiftFSOnDisk.rootSlot,
+                    layout: layout
+                ) == nil,
+                "root node accepted a tagged durable incarnation"
+            )
+
+            nameBytes.withUnsafeBytes { raw in
+                guard case .name(let name) = VFSNameValidator.validate(raw)
+                else { fail("tagged-incarnation fixture name") }
+                var record = SwiftFSNodeRecord(
+                    slot: 2,
+                    kind: .regularFile,
+                    parentSlot: SwiftFSOnDisk.rootSlot,
+                    nameByteCount: UInt16(name.byteCount),
+                    byteCount: 0,
+                    firstDataBlock: 0,
+                    dataBlockCount: 0,
+                    generation: tag | 1,
+                    createdAt: timestamp,
+                    modifiedAt: timestamp,
+                    availableAccess: SwiftFSOnDisk.regularFileAccess
+                )
+
+                SwiftFSOnDisk.encodeNode(record, name: name, into: block)
+                expect(
+                    SwiftFSOnDisk.decodeNode(
+                        block,
+                        expectedSlot: 2,
+                        layout: layout
+                    ) == nil,
+                    "tagged node accepted a zero incarnation epoch"
+                )
+
+                record.generation = tag | UInt64(1) << epochBitCount
+                SwiftFSOnDisk.encodeNode(record, name: name, into: block)
+                expect(
+                    SwiftFSOnDisk.decodeNode(
+                        block,
+                        expectedSlot: 2,
+                        layout: layout
+                    ) == nil,
+                    "tagged node accepted a zero incarnation revision"
+                )
+
+                record.generation = tag | UInt64(3) << epochBitCount | 1
+                SwiftFSOnDisk.encodeNode(record, name: name, into: block)
+                guard case .node(let tagged)? = SwiftFSOnDisk.decodeNode(
+                          block,
+                          expectedSlot: 2,
+                          layout: layout
+                      ), tagged.generation == record.generation
+                else { fail("valid tagged durable incarnation was rejected") }
+
+                record.generation = tag - 1
+                SwiftFSOnDisk.encodeNode(record, name: name, into: block)
+                guard case .node(let legacy)? = SwiftFSOnDisk.decodeNode(
+                          block,
+                          expectedSlot: 2,
+                          layout: layout
+                      ), legacy.generation == record.generation
+                else { fail("existing untagged legacy generation was rejected") }
+            }
+        }
     }
 
     private static func rewriteChecksum(

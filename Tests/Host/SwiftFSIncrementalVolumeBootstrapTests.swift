@@ -95,7 +95,9 @@ struct SwiftFSIncrementalVolumeBootstrapTests {
         preservesMediaWhenBothSuperblocksAreLost()
         rejectsBoundedMetadataAndDataSignatures()
         reportsBoundedBlankProbeFailuresWithoutWrites()
-        print("incremental SwiftFS bootstrap host tests: 8 groups passed")
+        rejectsNodeIncarnationsBeyondTheCommittedSnapshot()
+        recoversTheOlderSnapshotAfterAFutureNodeIncarnation()
+        print("incremental SwiftFS bootstrap host tests: 10 groups passed")
     }
 
     private static func boundsEveryCooperativeStepAndRemounts() {
@@ -386,6 +388,152 @@ struct SwiftFSIncrementalVolumeBootstrapTests {
             device.synchronizeCount == 0,
             "failed blank proof synchronized unwritten media"
         )
+    }
+
+    private static func rejectsNodeIncarnationsBeyondTheCommittedSnapshot() {
+        let device = Device(blockCount: 80)
+        let layout = SwiftFSLayout(geometry: device.geometry, nodeCapacity: 8)!
+        withScratch { scratch in
+            var formatter = device
+            guard case .formatted = Provider.format(
+                      &formatter,
+                      volumeIdentifier: volume(79),
+                      nodeCapacity: 8,
+                      scratch: scratch
+                  )
+            else { fail("future-incarnation fixture format") }
+            installTaggedNode(
+                on: device,
+                layout: layout,
+                bank: 0,
+                epoch: 2,
+                scratch: scratch
+            )
+
+            guard case .failure(.noValidSnapshot) = Provider.mount(
+                      device,
+                      expectedVolumeIdentifier: volume(79),
+                      scratch: scratch
+                  )
+            else { fail("synchronous mount accepted a future node incarnation") }
+            let before = device.bytes
+            device.resetCounts()
+
+            var bootstrap = Bootstrap(
+                device: device,
+                volumeIdentifier: volume(79),
+                nodeCapacity: 8,
+                scratch: scratch
+            )
+            expect(
+                requireFailure(&bootstrap, device: device)
+                    == .mount(.noValidSnapshot),
+                "cooperative mount accepted an uncommitted node incarnation"
+            )
+            expect(device.bytes == before, "future-incarnation snapshot changed")
+            expect(device.writeCount == 0, "future incarnation authorized a write")
+        }
+    }
+
+    private static func recoversTheOlderSnapshotAfterAFutureNodeIncarnation() {
+        let device = Device(blockCount: 80)
+        let layout = SwiftFSLayout(geometry: device.geometry, nodeCapacity: 8)!
+        withScratch { scratch in
+            var formatter = device
+            guard case .formatted = Provider.format(
+                      &formatter,
+                      volumeIdentifier: volume(80),
+                      nodeCapacity: 8,
+                      scratch: scratch
+                  )
+            else { fail("future-incarnation fallback fixture format") }
+            installSecondEmptySnapshot(
+                on: device,
+                layout: layout,
+                volumeIdentifier: volume(80),
+                scratch: scratch
+            )
+            installTaggedNode(
+                on: device,
+                layout: layout,
+                bank: 1,
+                epoch: 3,
+                scratch: scratch
+            )
+            guard case .mounted = Provider.mount(
+                      device,
+                      expectedVolumeIdentifier: volume(80),
+                      scratch: scratch
+                  )
+            else { fail("synchronous mount lost its valid older snapshot") }
+            device.resetCounts()
+
+            var bootstrap = Bootstrap(
+                device: device,
+                volumeIdentifier: volume(80),
+                nodeCapacity: 8,
+                scratch: scratch
+            )
+            var provider = requireReady(
+                &bootstrap,
+                device: device,
+                expectedState: .mounted
+            )
+            let rawName = Array("future".utf8)
+            rawName.withUnsafeBytes { raw in
+                guard case .name(let name) = VFSNameValidator.validate(raw)
+                else { fail("future-incarnation fallback lookup name") }
+                guard case .failure(.notFound) = provider.lookup(
+                          parent: provider.rootNodeIdentifier,
+                          name: name
+                      )
+                else {
+                    fail("cooperative mount published the invalid newer snapshot")
+                }
+            }
+            expect(
+                device.writeCount == 0,
+                "future-incarnation fallback modified either committed snapshot"
+            )
+        }
+    }
+
+    private static func installTaggedNode(
+        on device: Device,
+        layout: SwiftFSLayout,
+        bank: UInt8,
+        epoch: UInt64,
+        scratch: UnsafeMutableRawBufferPointer
+    ) {
+        let block = UnsafeMutableRawBufferPointer(
+            start: scratch.baseAddress,
+            count: device.geometry.logicalBlockByteCount
+        )
+        let rawName = Array("future".utf8)
+        rawName.withUnsafeBytes { raw in
+            guard case .name(let name) = VFSNameValidator.validate(raw)
+            else { fail("future-incarnation fixture name") }
+            let timestamp = VFSTimestamp(secondsSinceUnixEpoch: 0, nanoseconds: 0)!
+            let record = SwiftFSNodeRecord(
+                slot: 2,
+                kind: .regularFile,
+                parentSlot: SwiftFSOnDisk.rootSlot,
+                nameByteCount: UInt16(name.byteCount),
+                byteCount: 0,
+                firstDataBlock: 0,
+                dataBlockCount: 0,
+                generation: UInt64(1) << 52 | epoch << 21 | 1,
+                createdAt: timestamp,
+                modifiedAt: timestamp,
+                availableAccess: SwiftFSOnDisk.regularFileAccess
+            )
+            SwiftFSOnDisk.encodeNode(record, name: name, into: block)
+        }
+        guard device.writeBlock(
+                  at: layout.metadataBlock(for: 2, bank: bank)!,
+                  from: UnsafeRawBufferPointer(block)
+              ) == .success
+        else { fail("future-incarnation fixture metadata write") }
     }
 
     private static func installSecondEmptySnapshot(

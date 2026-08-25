@@ -385,6 +385,11 @@ struct SwiftFSIncrementalVolumeBootstrap<Device: BlockDevice> {
             }
             phase = .validateMetadata(slot + 1)
         case .node(let record):
+            guard let creationEpoch = SwiftFSOnDisk.nodeIncarnationEpoch(
+                      generation: record.generation,
+                      slot: record.slot
+                  ), creationEpoch <= superblock.sequence
+            else { return rejectActiveSnapshot() }
             highestOccupiedSlot = slot
             if slot == SwiftFSOnDisk.rootSlot {
                 guard record.kind == .directory,
