@@ -56,6 +56,7 @@ enum FirmwareMailboxRebootResponseError: UInt8, Equatable {
     case tagBufferSize
     case tagResponseLength
     case endTag
+    case rebootFlags
 }
 
 enum FirmwareMailboxRebootResult: Equatable {
@@ -197,7 +198,7 @@ struct FirmwarePropertyMailbox<
         case .responseTimedOut: return .responseTimedOut
         case .cacheInvalidationFailed: return .cacheInvalidationFailed
         }
-        if let error = validateRebootFlagsResponse() {
+        if let error = validateRebootFlagsResponse(expectedFlags: flags) {
             return .malformedResponse(error)
         }
         return .completed
@@ -361,7 +362,7 @@ struct FirmwarePropertyMailbox<
         return nil
     }
 
-    private func validateRebootFlagsResponse()
+    private func validateRebootFlagsResponse(expectedFlags: UInt32)
         -> FirmwareMailboxRebootResponseError? {
         guard PhysicalBytes.readLE32(at: bufferCPUAddress)
                 == UInt32(Self.rebootFlagsMessageByteCount)
@@ -378,6 +379,9 @@ struct FirmwarePropertyMailbox<
         guard PhysicalBytes.readLE32(at: bufferCPUAddress + 16)
                 == 0x8000_0004
         else { return .tagResponseLength }
+        guard PhysicalBytes.readLE32(at: bufferCPUAddress + 20)
+                == expectedFlags
+        else { return .rebootFlags }
         guard PhysicalBytes.readLE32(at: bufferCPUAddress + 24) == 0 else {
             return .endTag
         }

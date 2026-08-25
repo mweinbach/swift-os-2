@@ -20,6 +20,7 @@ private final class MailboxRegisterBank {
     var incomingMessages: [UInt32] = []
     var responseMutation = MailboxResponseMutation.none
     var responsePowerState: UInt32 = 1
+    var responseRebootFlags: UInt32?
     var bufferCPUAddress: UInt64 = 0
     var outgoingStatusIndex = 0
     var incomingStatusIndex = 0
@@ -58,6 +59,12 @@ private final class MailboxRegisterBank {
             )
         } else if tag == 0x0003_8064 {
             PhysicalBytes.writeLE32(0x8000_0004, at: bufferCPUAddress + 16)
+            if let responseRebootFlags {
+                PhysicalBytes.writeLE32(
+                    responseRebootFlags,
+                    at: bufferCPUAddress + 20
+                )
+            }
         } else if tag == 0x0003_0048 {
             PhysicalBytes.writeLE32(0x8000_0000, at: bufferCPUAddress + 16)
         }
@@ -177,6 +184,7 @@ struct FirmwarePropertyMailboxTests {
     static func main() {
         validatesPowerOnRequestAndResponse()
         validatesTryBootRebootRequestsAndResponses()
+        rejectsUnconfirmedTryBootRebootFlags()
         enforcesTryBootPreparationOrdering()
         pollsFullAndEmptyFIFOsWithinBounds()
         skipsUnrelatedMailboxMessages()
@@ -186,7 +194,7 @@ struct FirmwarePropertyMailboxTests {
         rejectsMalformedResponses()
         reportsBoundedTimeouts()
         validatesBuffersPollLimitsAndCacheOwnership()
-        print("firmware property mailbox: 11 groups passed")
+        print("firmware property mailbox: 12 groups passed")
     }
 
     private static func protectsSharedScratchAfterAmbiguousPowerTransactions() {
@@ -371,6 +379,40 @@ struct FirmwarePropertyMailboxTests {
                     && rejectedCache.cleanCalls.isEmpty,
                 "invalid reboot flags reached firmware"
             )
+        }
+    }
+
+    private static func rejectsUnconfirmedTryBootRebootFlags() {
+        let fixtures: [(requested: UInt32, returned: UInt32)] = [
+            (requested: 1, returned: 0),
+            (requested: 1, returned: 2),
+            (requested: 0, returned: 1),
+        ]
+        for fixture in fixtures {
+            withAlignedBuffer { address in
+                let bank = MailboxRegisterBank()
+                bank.bufferCPUAddress = address
+                bank.incomingMessages = [messageWord]
+                bank.responseRebootFlags = fixture.returned
+                let cache = TestMailboxCache()
+                var mailbox = requireMailbox(
+                    address: address,
+                    bank: bank,
+                    cache: cache
+                )
+                expect(
+                    mailbox.setRebootFlags(
+                        fixture.requested,
+                        maximumPollCount: 1
+                    ) == .malformedResponse(.rebootFlags),
+                    "firmware reboot response confirmed mismatched tryboot flags"
+                )
+                expect(
+                    bank.writes.count == 1
+                        && cache.invalidateCalls.count == 1,
+                    "reboot-flag mismatch was checked before firmware ownership returned"
+                )
+            }
         }
     }
 
