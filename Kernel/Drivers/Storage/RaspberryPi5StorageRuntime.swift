@@ -848,6 +848,12 @@ enum RaspberryPi5StorageRuntime {
         case .duplicateBootPartition: console.write("BOOT_DUPLICATE\n")
         case .missingDataPartition: console.write("DATA_MISSING\n")
         case .duplicateDataPartition: console.write("DATA_DUPLICATE\n")
+        case .bootMustBeFirstBootablePartition:
+            console.write("BOOT_IDENTITY\n")
+        case .dataMustBeSecondNonbootablePartition:
+            console.write("DATA_IDENTITY\n")
+        case .unexpectedPartition:
+            console.write("EXTRA_PARTITION\n")
         case .bootMustPrecedeData: console.write("ORDER\n")
         }
     }

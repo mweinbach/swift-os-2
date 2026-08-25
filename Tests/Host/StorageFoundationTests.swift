@@ -4,9 +4,10 @@ struct StorageFoundationTests {
         validatesGeometryAndPartitionBounds()
         sharesOneStableTransportAcrossDisjointBorrowedRegions()
         discoversTheSwiftOSMBRLayout()
+        rejectsAmbiguousLegacySwiftOSMedia()
         discoversTheSwiftOSABMBRLayout()
         rejectsCorruptAndAmbiguousMBRs()
-        print("storage foundation host tests: 5 groups passed")
+        print("storage foundation host tests: 6 groups passed")
     }
 
     private static func sharesOneStableTransportAcrossDisjointBorrowedRegions() {
@@ -215,6 +216,119 @@ struct StorageFoundationTests {
                 "protective GPT MBR was treated as a primary table"
             )
         }
+
+        clearPartitions(device)
+        writePartition(
+            to: device,
+            index: 0,
+            status: 0x80,
+            type: 0,
+            start: 0,
+            count: 0
+        )
+        value = device
+        withScratch { scratch in
+            expect(
+                MBRPartitionDiscovery.read(from: &value, scratch: scratch)
+                    == .failure(.emptyTypedEntry(index: 0)),
+                "bootable empty MBR entry was accepted"
+            )
+        }
+    }
+
+    private static func rejectsAmbiguousLegacySwiftOSMedia() {
+        let device = MemoryBlockDevice(blockCount: 100)
+        device.bytes[510] = 0x55
+        device.bytes[511] = 0xaa
+
+        writePartition(
+            to: device,
+            index: 0,
+            status: 0,
+            type: MBRPartitionType.fat32LBA.rawValue,
+            start: 1,
+            count: 9
+        )
+        writePartition(
+            to: device,
+            index: 1,
+            status: 0,
+            type: MBRPartitionType.swiftOSData.rawValue,
+            start: 10,
+            count: 60
+        )
+        expectLegacyLayoutRejected(
+            device,
+            "legacy media accepted a nonbootable FAT32 payload"
+        )
+
+        device.bytes[446] = 0x80
+        device.bytes[462] = 0x80
+        expectLegacyLayoutRejected(
+            device,
+            "legacy media accepted a bootable SwiftOS data partition"
+        )
+
+        device.bytes[462] = 0
+        writePartition(
+            to: device,
+            index: 2,
+            status: 0,
+            type: MBRPartitionType.fat12.rawValue,
+            start: 70,
+            count: 10
+        )
+        expectLegacyLayoutRejected(
+            device,
+            "legacy media ignored an unrelated third partition"
+        )
+
+        clearPartitions(device)
+        writePartition(
+            to: device,
+            index: 0,
+            status: 0x80,
+            type: MBRPartitionType.fat12.rawValue,
+            start: 1,
+            count: 2
+        )
+        writePartition(
+            to: device,
+            index: 1,
+            status: 0,
+            type: MBRPartitionType.fat32LBA.rawValue,
+            start: 3,
+            count: 7
+        )
+        writePartition(
+            to: device,
+            index: 2,
+            status: 0,
+            type: MBRPartitionType.swiftOSData.rawValue,
+            start: 10,
+            count: 60
+        )
+        expectLegacyLayoutRejected(
+            device,
+            "interrupted A/B layout was reclassified as legacy media"
+        )
+    }
+
+    private static func expectLegacyLayoutRejected(
+        _ device: MemoryBlockDevice,
+        _ message: StaticString
+    ) {
+        var value = device
+        withScratch { scratch in
+            guard case .table(let table) = MBRPartitionDiscovery.read(
+                      from: &value,
+                      scratch: scratch
+                  )
+            else { fail("legacy ambiguity fixture did not parse") }
+            if case .layout = SwiftOSMediaLayout.select(from: table) {
+                fail(message)
+            }
+        }
     }
 
     private static func discoversTheSwiftOSABMBRLayout() {
@@ -285,6 +399,80 @@ struct StorageFoundationTests {
                 SwiftOSABMediaLayout.select(from: unequalTable)
                     == .failure(.slotGeometryMismatch),
                 "unequal A/B slots were accepted"
+            )
+
+            writePartition(
+                to: device,
+                index: 0,
+                status: 0x80,
+                type: MBRPartitionType.fat32LBA.rawValue,
+                start: 1,
+                count: 9
+            )
+            writePartition(
+                to: device,
+                index: 2,
+                status: 0,
+                type: MBRPartitionType.fat32LBA.rawValue,
+                start: 210,
+                count: 200
+            )
+            value = device
+            guard case .table(let wrongSelectorTable) =
+                    MBRPartitionDiscovery.read(
+                        from: &value,
+                        scratch: scratch
+                    )
+            else { fail("wrong-selector MBR parsing") }
+            expect(
+                SwiftOSABMediaLayout.select(from: wrongSelectorTable)
+                    == .failure(.selectorMustBeBootableFAT),
+                "FAT32 partition was accepted as the immutable FAT12 selector"
+            )
+
+            writePartition(
+                to: device,
+                index: 0,
+                status: 0x80,
+                type: MBRPartitionType.fat12.rawValue,
+                start: 1,
+                count: 9
+            )
+            writePartition(
+                to: device,
+                index: 1,
+                status: 0,
+                type: MBRPartitionType.fat32LBA.rawValue,
+                start: 11,
+                count: 200
+            )
+            writePartition(
+                to: device,
+                index: 2,
+                status: 0,
+                type: MBRPartitionType.fat32LBA.rawValue,
+                start: 211,
+                count: 200
+            )
+            writePartition(
+                to: device,
+                index: 3,
+                status: 0,
+                type: MBRPartitionType.swiftOSData.rawValue,
+                start: 411,
+                count: 499
+            )
+            value = device
+            guard case .table(let noncanonicalTable) =
+                    MBRPartitionDiscovery.read(
+                        from: &value,
+                        scratch: scratch
+                    )
+            else { fail("noncanonical A/B MBR parsing") }
+            expect(
+                SwiftOSABMediaLayout.select(from: noncanonicalTable)
+                    == .failure(.partitionsMustBeOrdered),
+                "A/B layout with an unverified partition gap was accepted"
             )
         }
     }

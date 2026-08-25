@@ -106,7 +106,7 @@ enum MBRPartitionDiscovery {
             let count = UInt64(readLE32(scratch, at: offset + 12))
             let partition: MBRPartition?
             if type.rawValue == 0 {
-                guard start == 0, count == 0 else {
+                guard status == 0, start == 0, count == 0 else {
                     return .failure(.emptyTypedEntry(index: index))
                 }
                 partition = nil
@@ -203,6 +203,9 @@ enum SwiftOSMediaLayoutFailure: Equatable {
     case duplicateBootPartition
     case missingDataPartition
     case duplicateDataPartition
+    case bootMustBeFirstBootablePartition
+    case dataMustBeSecondNonbootablePartition
+    case unexpectedPartition(index: Int)
     case bootMustPrecedeData
 }
 
@@ -236,6 +239,19 @@ enum SwiftOSMediaLayout {
         }
         guard let boot else { return .failure(.missingBootPartition) }
         guard let data else { return .failure(.missingDataPartition) }
+        guard boot.index == 0, boot.isBootable else {
+            return .failure(.bootMustBeFirstBootablePartition)
+        }
+        guard data.index == 1, !data.isBootable else {
+            return .failure(.dataMustBeSecondNonbootablePartition)
+        }
+        var unexpected = 2
+        while unexpected < 4 {
+            if table.partition(at: unexpected) != nil {
+                return .failure(.unexpectedPartition(index: unexpected))
+            }
+            unexpected += 1
+        }
         guard boot.range.endBlock <= data.range.startBlock else {
             return .failure(.bootMustPrecedeData)
         }
@@ -278,7 +294,10 @@ enum SwiftOSABMediaLayout {
         guard let data = table.partition(at: 3) else {
             return .failure(.missingPartition(index: 3))
         }
-        guard selector.type.isFirmwareFAT, selector.isBootable else {
+        guard selector.type == .fat12,
+              selector.isBootable,
+              selector.range.startBlock == 1
+        else {
             return .failure(.selectorMustBeBootableFAT)
         }
         guard slotA.type.isFAT32, !slotA.isBootable else {
@@ -293,9 +312,9 @@ enum SwiftOSABMediaLayout {
         guard data.type == .swiftOSData, !data.isBootable else {
             return .failure(.dataMustBeNonbootableSwiftOSVolume)
         }
-        guard selector.range.endBlock <= slotA.range.startBlock,
-              slotA.range.endBlock <= slotB.range.startBlock,
-              slotB.range.endBlock <= data.range.startBlock
+        guard selector.range.endBlock == slotA.range.startBlock,
+              slotA.range.endBlock == slotB.range.startBlock,
+              slotB.range.endBlock == data.range.startBlock
         else {
             return .failure(.partitionsMustBeOrdered)
         }

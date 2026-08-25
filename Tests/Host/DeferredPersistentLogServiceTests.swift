@@ -77,9 +77,10 @@ struct DeferredPersistentLogServiceTests {
         stagesMediaValidationRecoveryAndBoundedFlushes()
         selectsPersistentLogDataFromStrictABPartitionFour()
         permanentlyDisablesDuplicateAndUnsignedMediaWithoutWrites()
+        rejectsInterruptedABMigrationWithoutPersistentWrites()
         permanentlyDropsWriteAuthorityAfterTransportFailure()
         advancesAcrossSnapshotOverwriteRacesWithoutStaleWrites()
-        print("deferred persistent log service: 5 groups passed")
+        print("deferred persistent log service: 6 groups passed")
     }
 
     private static func stagesMediaValidationRecoveryAndBoundedFlushes() {
@@ -497,6 +498,66 @@ struct DeferredPersistentLogServiceTests {
         }
     }
 
+    private static func rejectsInterruptedABMigrationWithoutPersistentWrites() {
+        let base = makeMedia(logBlocks: 4)
+        var offset = 446
+        while offset < 510 {
+            base.bytes[offset] = 0
+            offset += 1
+        }
+        writePartition(
+            to: base,
+            index: 0,
+            type: MBRPartitionType.fat12.rawValue,
+            start: 1,
+            count: 2
+        )
+        base.bytes[446] = 0x80
+        writePartition(
+            to: base,
+            index: 1,
+            type: MBRPartitionType.fat32LBA.rawValue,
+            start: 3,
+            count: 5
+        )
+        writePartition(
+            to: base,
+            index: 2,
+            type: MBRPartitionType.swiftOSData.rawValue,
+            start: 8,
+            count: 24
+        )
+
+        let device = CountingBlockDevice(base: base)
+        withScratch { scratch in
+            var service = DeferredPersistentLogService(
+                device: device,
+                source: TestRetainedLogSource(entries: [entry(1)]),
+                scratch: scratch
+            )!
+            guard case .disabled(.mediaLayout) = service.serviceOnce(
+                      allowRecovery: true,
+                      maximumRecoveryBlockCount: 1,
+                      maximumAppendCount: 1
+                  )
+            else {
+                fatalError(
+                    "interrupted A/B migration gained legacy data authority"
+                )
+            }
+            expect(
+                service.isPermanentlyDisabled,
+                "interrupted migration remained retryable"
+            )
+            expect(device.writeCount == 0, "ambiguous media was modified")
+            expect(
+                service.selectedDataPartitionRange == nil
+                    && service.selectedABMediaPartitions == nil,
+                "interrupted migration retained persistent-write authority"
+            )
+        }
+    }
+
     private static func advancesAcrossSnapshotOverwriteRacesWithoutStaleWrites() {
         let device = CountingBlockDevice(base: makeMedia(logBlocks: 4))
         let source = TestRetainedLogSource(
@@ -571,6 +632,7 @@ struct DeferredPersistentLogServiceTests {
 
     private static func encodeMBR(on device: MemoryBlockDevice) {
         writePartition(to: device, index: 0, type: 0x0c, start: 1, count: 7)
+        device.bytes[446] = 0x80
         writePartition(to: device, index: 1, type: 0xda, start: 8, count: 24)
         device.bytes[510] = 0x55
         device.bytes[511] = 0xaa
