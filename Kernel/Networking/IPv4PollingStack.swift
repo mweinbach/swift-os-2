@@ -557,6 +557,9 @@ struct IPv4PollingStack {
         case .rejected:
             return .malformedProtocolPacket
         }
+        guard acceptsIPv4Envelope(frame, packet: packet) else {
+            return .packetIgnored
+        }
 
         if packet.header.protocolNumber == IPv4Protocol.udp {
             let datagram: UDPDatagram
@@ -1203,12 +1206,35 @@ struct IPv4PollingStack {
         }
     }
 
+    private func acceptsIPv4Envelope(
+        _ frame: EthernetIIFrame,
+        packet: IPv4DecodedPacket
+    ) -> Bool {
+        let source = packet.header.source
+        guard Self.isUsableUnicast(source) else { return false }
+        if let configuration = networkConfiguration {
+            guard source != configuration.address else { return false }
+            if configuration.isOnLocalSubnet(source),
+               !configuration.isUsableNeighbor(source)
+            {
+                return false
+            }
+        }
+
+        let destination = packet.header.destination
+        guard !destination.isMulticast else { return false }
+        let isBroadcast = destination.isLimitedBroadcast
+            || networkConfiguration?.isDirectedBroadcastAddress(destination)
+                == true
+        if isBroadcast { return frame.destination.isBroadcast }
+        return frame.destination == hardwareAddress
+    }
+
     private func acceptsConfiguredDestination(_ address: IPv4Address) -> Bool {
         guard let configuration = networkConfiguration else { return false }
         return address == configuration.address
             || address.isLimitedBroadcast
             || configuration.isDirectedBroadcastAddress(address)
-            || address.isMulticast
     }
 
     private mutating func takeIPv4Identification() -> UInt16 {

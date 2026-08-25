@@ -25,11 +25,12 @@ struct IPv4PollingStackTests {
         rejectsSpoofedDHCPEnvelopesAndAcceptsRelays()
         rejectsForeignDHCPServersAndUnsolicitedARP()
         rejectsInvalidARPClaimsAndReplyEnvelopes()
+        rejectsSpoofedIPv4LayerTwoAndSourceEnvelopes()
         routesPointToPointAndHostPrefixesWithoutBroadcast()
         rejectsBroadcastICMPEchoAmplification()
         answersICMPEchoRequests()
         deliversInboundUDPAndRejectsInvalidBounds()
-        print("IPv4 polling stack: 16 groups passed")
+        print("IPv4 polling stack: 17 groups passed")
     }
 
     private static func drivesDHCPDiscoverOfferRequestAndAck() {
@@ -1667,6 +1668,186 @@ struct IPv4PollingStackTests {
             transmit: &transmit
         ), learnedAddress == peerAddress else {
             fail("valid unicast ARP reply was rejected after envelope checks")
+        }
+    }
+
+    private static func rejectsSpoofedIPv4LayerTwoAndSourceEnvelopes() {
+        let localAddress = IPv4Address(192, 0, 2, 10)
+        let peerAddress = IPv4Address(192, 0, 2, 20)
+        let multicastAddress = IPv4Address(224, 0, 0, 1)
+        let multicastMAC = MACAddress(1, 0, 0x5e, 0, 0, 1)
+        var stack = staticallyConfiguredStack(address: localAddress)
+        var link = FakeNetworkLink(macAddress: localMAC)
+        var receive = [UInt8](repeating: 0, count: 1_514)
+        var transmit = [UInt8](repeating: 0, count: 1_514)
+        let invalidFrames: [([UInt8], String)] = [
+            (
+                makeUDPFrame(
+                    sourceHardwareAddress: peerMAC,
+                    destinationHardwareAddress: .broadcast,
+                    sourceAddress: peerAddress,
+                    destinationAddress: localAddress,
+                    sourcePort: 4_000,
+                    destinationPort: 5_000,
+                    payload: [1]
+                ),
+                "unicast IPv4 destination arrived in an Ethernet broadcast"
+            ),
+            (
+                makeUDPFrame(
+                    sourceHardwareAddress: peerMAC,
+                    destinationHardwareAddress: multicastMAC,
+                    sourceAddress: peerAddress,
+                    destinationAddress: localAddress,
+                    sourcePort: 4_000,
+                    destinationPort: 5_000,
+                    payload: [2]
+                ),
+                "unicast IPv4 destination arrived in an Ethernet multicast"
+            ),
+            (
+                makeUDPFrame(
+                    sourceHardwareAddress: peerMAC,
+                    destinationHardwareAddress: localMAC,
+                    sourceAddress: peerAddress,
+                    destinationAddress: .limitedBroadcast,
+                    sourcePort: 4_000,
+                    destinationPort: 5_000,
+                    payload: [3]
+                ),
+                "IPv4 limited broadcast arrived in an Ethernet unicast"
+            ),
+            (
+                makeUDPFrame(
+                    sourceHardwareAddress: peerMAC,
+                    destinationHardwareAddress: localMAC,
+                    sourceAddress: peerAddress,
+                    destinationAddress: IPv4Address(192, 0, 2, 255),
+                    sourcePort: 4_000,
+                    destinationPort: 5_000,
+                    payload: [4]
+                ),
+                "IPv4 directed broadcast arrived in an Ethernet unicast"
+            ),
+            (
+                makeUDPFrame(
+                    sourceHardwareAddress: peerMAC,
+                    destinationHardwareAddress: multicastMAC,
+                    sourceAddress: peerAddress,
+                    destinationAddress: multicastAddress,
+                    sourcePort: 4_000,
+                    destinationPort: 5_000,
+                    payload: [5]
+                ),
+                "unjoined IPv4 multicast group was delivered by default"
+            ),
+            (
+                makeUDPFrame(
+                    sourceHardwareAddress: peerMAC,
+                    destinationHardwareAddress: localMAC,
+                    sourceAddress: .unspecified,
+                    destinationAddress: localAddress,
+                    sourcePort: 4_000,
+                    destinationPort: 5_000,
+                    payload: [6]
+                ),
+                "IPv4 packet with an unspecified source was delivered"
+            ),
+            (
+                makeUDPFrame(
+                    sourceHardwareAddress: peerMAC,
+                    destinationHardwareAddress: localMAC,
+                    sourceAddress: localAddress,
+                    destinationAddress: localAddress,
+                    sourcePort: 4_000,
+                    destinationPort: 5_000,
+                    payload: [7]
+                ),
+                "IPv4 packet spoofing the interface source was delivered"
+            ),
+            (
+                makeUDPFrame(
+                    sourceHardwareAddress: peerMAC,
+                    destinationHardwareAddress: localMAC,
+                    sourceAddress: multicastAddress,
+                    destinationAddress: localAddress,
+                    sourcePort: 4_000,
+                    destinationPort: 5_000,
+                    payload: [8]
+                ),
+                "IPv4 packet with a multicast source was delivered"
+            ),
+            (
+                makeUDPFrame(
+                    sourceHardwareAddress: peerMAC,
+                    destinationHardwareAddress: localMAC,
+                    sourceAddress: .limitedBroadcast,
+                    destinationAddress: localAddress,
+                    sourcePort: 4_000,
+                    destinationPort: 5_000,
+                    payload: [9]
+                ),
+                "IPv4 packet with a limited-broadcast source was delivered"
+            ),
+            (
+                makeUDPFrame(
+                    sourceHardwareAddress: peerMAC,
+                    destinationHardwareAddress: localMAC,
+                    sourceAddress: IPv4Address(192, 0, 2, 255),
+                    destinationAddress: localAddress,
+                    sourcePort: 4_000,
+                    destinationPort: 5_000,
+                    payload: [10]
+                ),
+                "IPv4 packet with a subnet-broadcast source was delivered"
+            ),
+            (
+                makeUDPFrame(
+                    sourceHardwareAddress: peerMAC,
+                    destinationHardwareAddress: localMAC,
+                    sourceAddress: IPv4Address(192, 0, 2, 0),
+                    destinationAddress: localAddress,
+                    sourcePort: 4_000,
+                    destinationPort: 5_000,
+                    payload: [11]
+                ),
+                "IPv4 packet with a subnet-network source was delivered"
+            ),
+        ]
+        var nowTicks: UInt64 = 0
+        for (frame, reason) in invalidFrames {
+            link.inboundFrame = frame
+            guard case .packetIgnored = poll(
+                &stack,
+                link: &link,
+                nowTicks: nowTicks,
+                receive: &receive,
+                transmit: &transmit
+            ) else {
+                fail(reason)
+            }
+            nowTicks += 1
+        }
+        expect(link.transmittedFrame.isEmpty,
+               "invalid IPv4 source or link envelope triggered a response")
+
+        link.inboundFrame = makeUDPFrame(
+            sourceHardwareAddress: peerMAC,
+            destinationHardwareAddress: .broadcast,
+            sourceAddress: peerAddress,
+            destinationAddress: .limitedBroadcast,
+            sourcePort: 4_000,
+            destinationPort: 5_000,
+            payload: [12]
+        )
+        guard case .udpDatagram(let validBroadcast) = poll(
+            &stack,
+            link: &link,
+            nowTicks: nowTicks,
+            receive: &receive,
+            transmit: &transmit
+        ), validBroadcast.destinationAddress == .limitedBroadcast else {
+            fail("valid IPv4/Ethernet broadcast correspondence was rejected")
         }
     }
 
