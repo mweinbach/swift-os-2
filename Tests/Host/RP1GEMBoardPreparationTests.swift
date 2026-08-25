@@ -146,6 +146,15 @@ private final class TestBoardAccess: RP1GEMBoardRegisterDelayAccess {
     var counter: UInt64 = 0
     var counterAdvancePerSpin: UInt64 = 1
 
+    init() {
+        // Existing board fixtures represent clocks whose assigned firmware
+        // rates have already established ordinary unity dividers. Individual
+        // regressions clear these registers to model untouched RP1 reset
+        // state, where a zero encoding means divide by 65,536, not by one.
+        registers[UInt(TestAddress.clocks + 0x068)] = 1
+        registers[UInt(TestAddress.clocks + 0x138)] = 1
+    }
+
     func read32(at address: UInt) -> UInt32 {
         events.append(.read(address))
         if let forced = forcedReadValues[address] { return forced }
@@ -275,6 +284,7 @@ struct RP1GEMBoardPreparationTests {
     static func main() {
         preservesStableDiagnosticStageValues()
         enablesExactClocksAndPreservesFields()
+        initializesUnprogrammedEthernetClockDividers()
         provesBoundedClockEnablePaths()
         resetsActiveLowGPIO32WithoutOutputGlitches()
         programsPHYResetPadThroughNormalRegister()
@@ -283,7 +293,7 @@ struct RP1GEMBoardPreparationTests {
         reportsReadbackAndBoundedCounterFailures()
         preparesExactlyOnceAndRetriesIncompleteAttempts()
         exercisesConcreteMMIOAccess()
-        print("RP1 GEM board preparation: 10 groups passed")
+        print("RP1 GEM board preparation: 11 groups passed")
     }
 
     private static func preservesStableDiagnosticStageValues() {
@@ -415,6 +425,132 @@ struct RP1GEMBoardPreparationTests {
             makeResources(resetLine: nil, transmitClockID: 15),
             "non-ETH transmit clock accepted"
         )
+    }
+
+    private static func initializesUnprogrammedEthernetClockDividers() {
+        let ethernetDivider = UInt(TestAddress.clocks + 0x068)
+        let timestampDivider = UInt(TestAddress.clocks + 0x138)
+        let ethernet = UInt(TestAddress.clocks + 0x064)
+        let timestamp = UInt(TestAddress.clocks + 0x134)
+        let system = UInt(TestAddress.clocks + 0x014)
+        let systemDivider = UInt(TestAddress.clocks + 0x018)
+
+        // RP1's published clock implementation interprets a zero DIV_INT as
+        // 2^16, so merely setting ENABLE cannot produce either DT-assigned
+        // rate from the 125-MHz Ethernet and 50-MHz timestamp parents.
+        expect(
+            125_000_000 / (1 << 16) == 1_907
+                && 50_000_000 / (1 << 16) == 762,
+            "RP1 zero-divider hardware semantics changed"
+        )
+
+        do {
+            let access = TestBoardAccess()
+            access.registers[systemDivider] = 9
+            access.registers[ethernetDivider] = 0
+            access.registers[timestampDivider] = 0
+            access.registers[ethernet] = 0x0202_0005
+            access.registers[timestamp] = 0x0404_0007
+            var preparation = RP1GEMBoardPreparation(
+                resources: makeResources(resetLine: nil),
+                access: access
+            )
+
+            expect(
+                preparation.prepareRP1Ethernet(maximumPollCount: 8) == .ready,
+                "zero ETH/ETH_TSU dividers prevented board preparation"
+            )
+            expect(
+                writeEvents(in: access.events) == [
+                    .write(system + 0x2_000, 0x800),
+                    .write(ethernetDivider, 1),
+                    .write(ethernet + 0x2_000, 0x800),
+                    .write(timestampDivider, 1),
+                    .write(timestamp + 0x2_000, 0x800),
+                ],
+                "unity dividers were not established before each clock enable"
+            )
+            expect(
+                access.registers[ethernetDivider] == 1
+                    && access.registers[timestampDivider] == 1
+                    && access.registers[systemDivider] == 9
+                    && access.registers[ethernet] == 0x0202_0805
+                    && access.registers[timestamp] == 0x0404_0807,
+                "divider initialization modified SYS or unrelated CTRL fields"
+            )
+            expect(
+                count(.barrier, in: access.events) == 5,
+                "a divider write lacked posted-write synchronization"
+            )
+        }
+
+        do {
+            let access = TestBoardAccess()
+            access.registers[ethernetDivider] = 7
+            access.registers[timestampDivider] = 3
+            var preparation = RP1GEMBoardPreparation(
+                resources: makeResources(resetLine: nil),
+                access: access
+            )
+
+            expect(
+                preparation.prepareRP1Ethernet(maximumPollCount: 8) == .ready,
+                "valid preconfigured clock dividers were rejected"
+            )
+            expect(
+                access.registers[ethernetDivider] == 7
+                    && access.registers[timestampDivider] == 3
+                    && !writeEvents(in: access.events).contains {
+                        switch $0 {
+                        case .write(ethernetDivider, _),
+                             .write(timestampDivider, _):
+                            return true
+                        default:
+                            return false
+                        }
+                    },
+                "nonzero firmware clock dividers were overwritten"
+            )
+        }
+
+        for failure in [
+            (ethernetDivider, RP1GEMBoardPreparationStage.ethernetClockEnable),
+            (
+                timestampDivider,
+                RP1GEMBoardPreparationStage.timestampClockEnable
+            ),
+        ] {
+            let access = TestBoardAccess()
+            access.registers[failure.0] = 0
+            access.ignoredWriteAddresses.insert(failure.0)
+            var preparation = RP1GEMBoardPreparation(
+                resources: makeResources(resetLine: nil),
+                access: access
+            )
+
+            expect(
+                preparation.prepareRP1Ethernet(maximumPollCount: 8) == .failed,
+                "ignored zero-divider correction was accepted"
+            )
+            expect(
+                preparation.lastDiagnostic
+                    == RP1GEMBoardPreparationDiagnostic(
+                        stage: failure.1,
+                        registerAddress: UInt64(failure.0),
+                        expectedValue: 1,
+                        observedValue: 0
+                    ),
+                "divider readback failure lost its exact stage/address/value"
+            )
+            let guardedClock = failure.0 == ethernetDivider
+                ? ethernet : timestamp
+            expect(
+                !writeEvents(in: access.events).contains(
+                    .write(guardedClock + 0x2_000, 0x800)
+                ),
+                "clock was enabled after its unity-divider write failed"
+            )
+        }
     }
 
     private static func provesBoundedClockEnablePaths() {

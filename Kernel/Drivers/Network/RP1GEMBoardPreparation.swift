@@ -57,8 +57,11 @@ enum RP1GEMBoardRegisterLayout {
     static let systemClockDividerInteger: UInt64 = 0x018
     static let systemClockSelection: UInt64 = 0x020
     static let ethernetClockControl: UInt64 = 0x064
+    static let ethernetClockDividerInteger: UInt64 = 0x068
     static let ethernetTimestampClockControl: UInt64 = 0x134
+    static let ethernetTimestampClockDividerInteger: UInt64 = 0x138
     static let clockEnable: UInt32 = 1 << 11
+    static let clockUnityDivider: UInt32 = 1
 
     // RP1 clock-manager offsets named PLL_SYS_CS/PWR/PRIM/SEC by the
     // published Raspberry Pi clock implementation. Retaining these exact
@@ -295,11 +298,20 @@ struct RP1GEMBoardPreparation<Access: RP1GEMBoardRegisterDelayAccess>:
                   maximumPollCount: maximumPollCount,
                   systemSnapshot: systemClockSnapshot
               ),
+              prepareClockDivider(
+                  at: RP1GEMBoardRegisterLayout.ethernetClockDividerInteger,
+                  stage: .ethernetClockEnable
+              ),
               enableClock(
                   at: RP1GEMBoardRegisterLayout.ethernetClockControl,
                   stage: .ethernetClockEnable,
                   maximumPollCount: maximumPollCount,
                   systemSnapshot: systemClockSnapshot
+              ),
+              prepareClockDivider(
+                  at: RP1GEMBoardRegisterLayout
+                      .ethernetTimestampClockDividerInteger,
+                  stage: .timestampClockEnable
               ),
               enableClock(
                   at: RP1GEMBoardRegisterLayout
@@ -378,6 +390,46 @@ struct RP1GEMBoardPreparation<Access: RP1GEMBoardRegisterDelayAccess>:
         }
         isPrepared = true
         return .ready
+    }
+
+    private mutating func prepareClockDivider(
+        at offset: UInt64,
+        stage: RP1GEMBoardPreparationStage
+    ) -> Bool {
+        guard let address = Self.wordAddress(
+            in: resources.clocks.controllerRegisters,
+            offset: offset
+        ) else {
+            recordFailure(stage: stage)
+            return false
+        }
+
+        // RP1 encodes a zero integer divider as 2^16. The Pi firmware tree
+        // assigns ETH and ETH_TSU their respective 125-MHz and 50-MHz parent
+        // rates, so a previously unprogrammed leaf requires unity division
+        // before ENABLE is meaningful. Preserve any divider that earlier
+        // firmware already configured; neither clock has a fractional field.
+        let divider = access.read32(at: address)
+        guard divider == 0 else { return true }
+
+        access.write32(
+            RP1GEMBoardRegisterLayout.clockUnityDivider,
+            at: address
+        )
+        access.synchronizePostedWrites()
+        let observed = access.read32(at: address)
+        guard observed == RP1GEMBoardRegisterLayout.clockUnityDivider else {
+            recordFailure(
+                stage: stage,
+                registerAddress: UInt64(address),
+                expectedValue: UInt64(
+                    RP1GEMBoardRegisterLayout.clockUnityDivider
+                ),
+                observedValue: UInt64(observed)
+            )
+            return false
+        }
+        return true
     }
 
     private mutating func enableClock(
