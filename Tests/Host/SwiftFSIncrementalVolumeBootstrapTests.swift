@@ -4,6 +4,7 @@ private final class IncrementalBootstrapBlockDevice: BlockDevice {
     private(set) var readCount = 0
     private(set) var writeCount = 0
     private(set) var synchronizeCount = 0
+    var failedReadBlock: UInt64?
 
     init(blockCount: UInt64, blockByteCount: Int = 512) {
         geometry = BlockDeviceGeometry(
@@ -31,6 +32,7 @@ private final class IncrementalBootstrapBlockDevice: BlockDevice {
         into output: UnsafeMutableRawBufferPointer
     ) -> BlockDeviceIOResult {
         readCount += 1
+        if logicalBlock == failedReadBlock { return .transportFailure }
         guard logicalBlock < geometry.logicalBlockCount else {
             return .invalidBlock
         }
@@ -89,7 +91,11 @@ struct SwiftFSIncrementalVolumeBootstrapTests {
         preservesCorruptNonblankMedia()
         fallsBackFromTheNewestTornSnapshot()
         refusesToFormatBlankMediaWhenReadOnly()
-        print("incremental SwiftFS bootstrap host tests: 4 groups passed")
+        boundsSparseSnapshotValidationByOccupiedSlots()
+        preservesMediaWhenBothSuperblocksAreLost()
+        rejectsBoundedMetadataAndDataSignatures()
+        reportsBoundedBlankProbeFailuresWithoutWrites()
+        print("incremental SwiftFS bootstrap host tests: 8 groups passed")
     }
 
     private static func boundsEveryCooperativeStepAndRemounts() {
@@ -236,6 +242,150 @@ struct SwiftFSIncrementalVolumeBootstrapTests {
         expect(device.bytes == before, "read-only cooperative bootstrap changed media")
         expect(device.writeCount == 0, "read-only bootstrap issued a block write")
         expect(device.synchronizeCount == 0, "read-only bootstrap synchronized media")
+    }
+
+    private static func boundsSparseSnapshotValidationByOccupiedSlots() {
+        let capacity: UInt32 = 128
+        let device = Device(blockCount: 320)
+        withScratch { scratch in
+            var formatter = device
+            guard case .formatted = Provider.format(
+                      &formatter,
+                      volumeIdentifier: volume(75),
+                      nodeCapacity: capacity,
+                      scratch: scratch
+                  )
+            else { fail("sparse cooperative mount fixture format") }
+            device.resetCounts()
+
+            var bootstrap = Bootstrap(
+                device: device,
+                volumeIdentifier: volume(75),
+                nodeCapacity: capacity,
+                scratch: scratch
+            )
+            _ = requireReady(
+                &bootstrap,
+                device: device,
+                expectedState: .mounted
+            )
+            expect(
+                device.readCount == Int(capacity) + 2,
+                "empty metadata tail was reread during cooperative mount: "
+                    + "\(device.readCount) reads for \(capacity) slots"
+            )
+            expect(device.writeCount == 0, "sparse remount rewrote media")
+        }
+    }
+
+    private static func preservesMediaWhenBothSuperblocksAreLost() {
+        let device = Device(blockCount: 80)
+        withScratch { scratch in
+            var formatter = device
+            guard case .formatted = Provider.format(
+                      &formatter,
+                      volumeIdentifier: volume(76),
+                      nodeCapacity: 8,
+                      scratch: scratch
+                  )
+            else { fail("erased-superblock fixture format") }
+
+            let erasedByteCount = Int(SwiftFSLayout.superblockCount)
+                * device.geometry.logicalBlockByteCount
+            var index = 0
+            while index < erasedByteCount {
+                device.bytes[index] = 0
+                index += 1
+            }
+            let before = device.bytes
+            device.resetCounts()
+
+            var bootstrap = Bootstrap(
+                device: device,
+                volumeIdentifier: volume(76),
+                nodeCapacity: 8,
+                scratch: scratch
+            )
+            expect(
+                requireFailure(&bootstrap, device: device)
+                    == .nonblankMediaWithoutValidSuperblock,
+                "surviving metadata was treated as disposable blank media"
+            )
+            expect(device.bytes == before, "surviving metadata was overwritten")
+            expect(device.writeCount == 0, "lost superblocks triggered a format")
+        }
+    }
+
+    private static func rejectsBoundedMetadataAndDataSignatures() {
+        let reference = Device(blockCount: 80)
+        let layout = SwiftFSLayout(geometry: reference.geometry, nodeCapacity: 8)!
+        let markedBlocks = [
+            layout.metadataBank0StartBlock,
+            layout.metadataBank1StartBlock + 1,
+            layout.dataBank0StartBlock,
+            layout.dataBank1StartBlock,
+        ]
+
+        for markedBlock in markedBlocks {
+            let device = Device(blockCount: 80)
+            let offset = Int(markedBlock)
+                * device.geometry.logicalBlockByteCount + 17
+            device.bytes[offset] = 0xa5
+            let before = device.bytes
+
+            withScratch { scratch in
+                var bootstrap = Bootstrap(
+                    device: device,
+                    volumeIdentifier: volume(77),
+                    nodeCapacity: 8,
+                    scratch: scratch
+                )
+                expect(
+                    requireFailure(&bootstrap, device: device)
+                        == .nonblankMediaWithoutValidSuperblock,
+                    "occupied block \(markedBlock) was reformatted"
+                )
+                expect(
+                    device.readCount <= Int(layout.dataBank0StartBlock) + 2,
+                    "blank-media proof scanned beyond its bounded metadata region"
+                )
+            }
+            expect(device.bytes == before, "occupied probe region was modified")
+            expect(device.writeCount == 0, "occupied probe region was formatted")
+        }
+    }
+
+    private static func reportsBoundedBlankProbeFailuresWithoutWrites() {
+        let device = Device(blockCount: 80)
+        let failedBlock = SwiftFSLayout(
+            geometry: device.geometry,
+            nodeCapacity: 8
+        )!.metadataBank1StartBlock
+        device.failedReadBlock = failedBlock
+
+        withScratch { scratch in
+            var bootstrap = Bootstrap(
+                device: device,
+                volumeIdentifier: volume(78),
+                nodeCapacity: 8,
+                scratch: scratch
+            )
+            expect(
+                requireFailure(&bootstrap, device: device)
+                    == .blankProbe(
+                        .readFailed(
+                            block: failedBlock,
+                            result: .transportFailure
+                        )
+                    ),
+                "metadata probe transport failure was not preserved"
+            )
+        }
+        expect(device.writeCount == 0, "failed blank proof authorized a write")
+        expect(
+            device.synchronizeCount == 0,
+            "failed blank proof synchronized unwritten media"
+        )
     }
 
     private static func installSecondEmptySnapshot(

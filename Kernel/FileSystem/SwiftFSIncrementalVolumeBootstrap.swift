@@ -32,6 +32,8 @@ private enum SwiftFSIncrementalVolumeBootstrapPhase {
     )
     case publishProvider
     case prepareFormat
+    case probeBlankMetadata(UInt64)
+    case probeBlankSecondDataBank
     case formatInvalidateSuperblock(UInt8)
     case formatSynchronizeInvalidation
     case formatMetadata(UInt32)
@@ -48,8 +50,11 @@ private enum SwiftFSIncrementalVolumeBootstrapPhase {
 /// equivalent to the synchronous provider mount: it validates both
 /// superblocks, falls back from a torn newest snapshot, checks every metadata
 /// and file-data block, and verifies hierarchy, cycles, and sibling-name
-/// uniqueness. A caller must stop servicing after a terminal ready/failure
-/// event and keep `scratch` alive for the lifetime of a ready provider.
+/// uniqueness. Before first format, it also verifies both complete inferred
+/// metadata banks and the leading block of each data bank without walking the
+/// whole user-data partition. A caller must stop servicing after a terminal
+/// ready/failure event and keep `scratch` alive for the lifetime of a ready
+/// provider.
 struct SwiftFSIncrementalVolumeBootstrap<Device: BlockDevice> {
     private var device: Device
     private let volumeIdentifier: VFSVolumeIdentifier
@@ -64,6 +69,7 @@ struct SwiftFSIncrementalVolumeBootstrap<Device: BlockDevice> {
     private var fallbackCandidate: SwiftFSSuperblock?
     private var mediaPrefixIsBlank = true
     private var packedDataBlock: UInt64 = 0
+    private var highestOccupiedSlot: UInt32 = 0
     private var formatLayout: SwiftFSLayout?
     private var didFormat = false
 
@@ -148,6 +154,24 @@ struct SwiftFSIncrementalVolumeBootstrap<Device: BlockDevice> {
                   )
             else { return fail(.format(.invalidLayout)) }
             formatLayout = layout
+            phase = .probeBlankMetadata(SwiftFSLayout.superblockCount)
+            return .advanced
+
+        case .probeBlankMetadata(let block):
+            return probeBlankMetadata(block: block)
+
+        case .probeBlankSecondDataBank:
+            guard let layout = formatLayout else {
+                return fail(.format(.invalidLayout))
+            }
+            let block = layout.dataBank1StartBlock
+            let result = device.readBlock(at: block, into: firstScratch)
+            guard result == .success else {
+                return fail(.blankProbe(.readFailed(block: block, result: result)))
+            }
+            guard blockIsZero(firstScratch) else {
+                return fail(.nonblankMediaWithoutValidSuperblock)
+            }
             phase = .formatInvalidateSuperblock(0)
             return .advanced
 
@@ -218,6 +242,7 @@ struct SwiftFSIncrementalVolumeBootstrap<Device: BlockDevice> {
             activeCandidate = nil
             fallbackCandidate = nil
             mediaPrefixIsBlank = true
+            highestOccupiedSlot = 0
             formatLayout = nil
             phase = .readSuperblock(0)
             return .advanced
@@ -324,6 +349,7 @@ struct SwiftFSIncrementalVolumeBootstrap<Device: BlockDevice> {
             )
         }
         packedDataBlock = 0
+        highestOccupiedSlot = 0
         phase = .validateMetadata(1)
         return .advanced
     }
@@ -359,6 +385,7 @@ struct SwiftFSIncrementalVolumeBootstrap<Device: BlockDevice> {
             }
             phase = .validateMetadata(slot + 1)
         case .node(let record):
+            highestOccupiedSlot = slot
             if slot == SwiftFSOnDisk.rootSlot {
                 guard record.kind == .directory,
                       record.parentSlot == SwiftFSOnDisk.rootSlot
@@ -442,7 +469,7 @@ struct SwiftFSIncrementalVolumeBootstrap<Device: BlockDevice> {
         guard let superblock = activeCandidate else {
             return rejectActiveSnapshot()
         }
-        guard slot <= superblock.layout.nodeCapacity else {
+        guard slot <= highestOccupiedSlot else {
             phase = .publishProvider
             return .advanced
         }
@@ -542,7 +569,7 @@ struct SwiftFSIncrementalVolumeBootstrap<Device: BlockDevice> {
         guard let superblock = activeCandidate else {
             return rejectActiveSnapshot()
         }
-        guard otherSlot <= superblock.layout.nodeCapacity else {
+        guard otherSlot <= highestOccupiedSlot else {
             phase = .validateHierarchyCurrent(record.slot + 1)
             return .advanced
         }
@@ -622,6 +649,26 @@ struct SwiftFSIncrementalVolumeBootstrap<Device: BlockDevice> {
         return .advanced
     }
 
+    private mutating func probeBlankMetadata(
+        block: UInt64
+    ) -> SwiftFSIncrementalVolumeBootstrapStep<Device> {
+        guard let layout = formatLayout,
+              block >= SwiftFSLayout.superblockCount,
+              block <= layout.dataBank0StartBlock
+        else { return fail(.format(.invalidLayout)) }
+        let result = device.readBlock(at: block, into: firstScratch)
+        guard result == .success else {
+            return fail(.blankProbe(.readFailed(block: block, result: result)))
+        }
+        guard blockIsZero(firstScratch) else {
+            return fail(.nonblankMediaWithoutValidSuperblock)
+        }
+        phase = block < layout.dataBank0StartBlock
+            ? .probeBlankMetadata(block + 1)
+            : .probeBlankSecondDataBank
+        return .advanced
+    }
+
     private mutating func writeFirstScratch(
         to block: UInt64
     ) -> BlockDeviceIOResult {
@@ -652,6 +699,7 @@ struct SwiftFSIncrementalVolumeBootstrap<Device: BlockDevice> {
             activeCandidate = fallbackCandidate
             self.fallbackCandidate = nil
             packedDataBlock = 0
+            highestOccupiedSlot = 0
             phase = .validateMetadata(1)
             return .advanced
         }

@@ -19,10 +19,15 @@ enum SwiftFSPersistentVolumeBootstrapResult<Device: BlockDevice> {
     case failure(SwiftFSPersistentVolumeBootstrapFailure)
 }
 
-/// Opens one bounded filesystem authority and formats it only if both SwiftFS
-/// superblock positions are all zero. The same routine is used regardless of
-/// whether `Device` ultimately reaches VirtIO, SDHCI, RAM, or another block
-/// transport.
+/// Opens one bounded filesystem authority and formats it only after both
+/// superblocks, every inferred metadata block, and the leading block of each
+/// data bank are zero. This deliberately bounded proof detects surviving
+/// SwiftFS metadata after both superblocks are lost without scanning an entire
+/// potentially large user-data partition. Bytes elsewhere in either data bank
+/// are not claimed to have been inspected.
+///
+/// The same routine is used regardless of whether `Device` ultimately reaches
+/// VirtIO, SDHCI, RAM, or another block transport.
 enum SwiftFSPersistentVolumeBootstrap {
     static func openOrFormatBlank<Device: BlockDevice>(
         _ suppliedDevice: Device,
@@ -46,11 +51,13 @@ enum SwiftFSPersistentVolumeBootstrap {
         }
 
         var device = suppliedDevice
-        switch BlockDeviceBlankProbe.firstBlocks(
-            &device,
-            blockCount: SwiftFSLayout.superblockCount,
-            scratch: scratch
-        ) {
+        guard let layout = SwiftFSLayout(
+                  geometry: device.geometry,
+                  nodeCapacity: nodeCapacity
+              )
+        else { return .failure(.format(.invalidLayout)) }
+
+        switch probeBlankFormatRegion(&device, layout: layout, scratch: scratch) {
         case .blank:
             guard accessMode == .readWrite else {
                 return .failure(.mount(.noValidSuperblock))
@@ -88,5 +95,33 @@ enum SwiftFSPersistentVolumeBootstrap {
         case .failure(let failure):
             return .failure(.postFormatMount(failure))
         }
+    }
+
+    private static func probeBlankFormatRegion<Device: BlockDevice>(
+        _ device: inout Device,
+        layout: SwiftFSLayout,
+        scratch: UnsafeMutableRawBufferPointer
+    ) -> BlockDeviceBlankProbeResult {
+        // Both metadata banks are contiguous between the superblocks and the
+        // first data bank. Include the first data header in that same bounded
+        // prefix, then inspect the other bank's leading header separately.
+        let prefix = BlockDeviceBlankProbe.firstBlocks(
+            &device,
+            blockCount: layout.dataBank0StartBlock + 1,
+            scratch: scratch
+        )
+        guard prefix == .blank else { return prefix }
+
+        let block = layout.dataBank1StartBlock
+        let read = device.readBlock(at: block, into: scratch)
+        guard read == .success else {
+            return .readFailed(block: block, result: read)
+        }
+        var byteIndex = 0
+        while byteIndex < layout.logicalBlockByteCount {
+            if scratch[byteIndex] != 0 { return .containsData }
+            byteIndex += 1
+        }
+        return .blank
     }
 }

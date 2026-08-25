@@ -8,7 +8,12 @@ struct PersistentVolumeBootstrapTests {
         refusesToFormatBlankSwiftFSWhenReadOnly()
         refusesNonblankUnknownMedia()
         preservesCorruptKnownMedia()
-        print("persistent volume bootstrap host tests: 5 groups passed")
+        preservesMediaWhenBothSuperblocksAreLost()
+        rejectsBoundedMetadataAndDataSignatures()
+        validatesLayoutBoundariesAndOverflowSafeFileSizes()
+        validatesCanonicalOnDiskRecordsAndLogicalBlockBoundaries()
+        validatesDirectoryCookieBoundaries()
+        print("persistent volume bootstrap host tests: 10 groups passed")
     }
 
     private static func initializesOnlyBlankOuterVolumes() {
@@ -128,6 +133,279 @@ struct PersistentVolumeBootstrapTests {
             else { fail("corrupt filesystem unexpectedly mounted") }
             expect(formatted.bytes == before, "corrupt filesystem was changed")
         }
+    }
+
+    private static func preservesMediaWhenBothSuperblocksAreLost() {
+        let device = MemoryBlockDevice(blockCount: 80)
+        withScratch { scratch in
+            var formatted = device
+            guard case .formatted = Provider.format(
+                      &formatted,
+                      volumeIdentifier: volume(46),
+                      nodeCapacity: 8,
+                      scratch: scratch
+                  )
+            else { fail("erased-superblock fixture format failed") }
+
+            let erasedByteCount = Int(SwiftFSLayout.superblockCount)
+                * device.geometry.logicalBlockByteCount
+            var index = 0
+            while index < erasedByteCount {
+                device.bytes[index] = 0
+                index += 1
+            }
+            let before = device.bytes
+
+            guard case .failure(.nonblankMediaWithoutValidSuperblock) =
+                SwiftFSPersistentVolumeBootstrap.openOrFormatBlank(
+                    device,
+                    volumeIdentifier: volume(46),
+                    nodeCapacity: 8,
+                    scratch: scratch
+                )
+            else { fail("erased superblocks authorized metadata destruction") }
+            expect(device.bytes == before, "surviving metadata was overwritten")
+        }
+    }
+
+    private static func rejectsBoundedMetadataAndDataSignatures() {
+        let reference = MemoryBlockDevice(blockCount: 80)
+        let layout = SwiftFSLayout(geometry: reference.geometry, nodeCapacity: 8)!
+        let markedBlocks = [
+            layout.metadataBank0StartBlock,
+            layout.metadataBank1StartBlock + 1,
+            layout.dataBank0StartBlock,
+            layout.dataBank1StartBlock,
+        ]
+
+        for markedBlock in markedBlocks {
+            let device = MemoryBlockDevice(blockCount: 80)
+            device.bytes[
+                Int(markedBlock) * device.geometry.logicalBlockByteCount + 19
+            ] = 0xa5
+            let before = device.bytes
+            withScratch { scratch in
+                guard case .failure(.nonblankMediaWithoutValidSuperblock) =
+                    SwiftFSPersistentVolumeBootstrap.openOrFormatBlank(
+                        device,
+                        volumeIdentifier: volume(47),
+                        nodeCapacity: 8,
+                        scratch: scratch
+                    )
+                else { fail("occupied format-probe block was overwritten") }
+            }
+            expect(device.bytes == before, "occupied format-probe block changed")
+        }
+    }
+
+    private static func validatesLayoutBoundariesAndOverflowSafeFileSizes() {
+        let insufficient = BlockDeviceGeometry(
+            logicalBlockByteCount: 512,
+            logicalBlockCount: 7
+        )!
+        expect(
+            SwiftFSLayout(geometry: insufficient, nodeCapacity: 2) == nil,
+            "layout accepted fewer than one data block in each bank"
+        )
+
+        let minimum = BlockDeviceGeometry(
+            logicalBlockByteCount: 512,
+            logicalBlockCount: 8
+        )!
+        guard let layout = SwiftFSLayout(geometry: minimum, nodeCapacity: 2)
+        else { fail("minimum valid dual-bank geometry was rejected") }
+        expect(layout.metadataBank0StartBlock == 2, "first metadata-bank start")
+        expect(layout.metadataBank1StartBlock == 4, "second metadata-bank start")
+        expect(layout.dataBank0StartBlock == 6, "first data-bank start")
+        expect(layout.dataBank1StartBlock == 7, "second data-bank start")
+        expect(layout.dataBankBlockCount == 1, "minimum data-bank block count")
+        expect(layout.metadataBlock(for: 0, bank: 0) == nil, "zero metadata slot")
+        expect(layout.metadataBlock(for: 3, bank: 0) == nil, "overflow metadata slot")
+        expect(layout.metadataBlock(for: 1, bank: 2) == nil, "invalid metadata bank")
+        expect(layout.dataBlock(relativeBlock: 1, bank: 0) == nil, "overflow data block")
+        expect(layout.dataBlock(relativeBlock: 0, bank: 2) == nil, "invalid data bank")
+
+        let payload = UInt64(layout.dataPayloadByteCountPerBlock)
+        let expectedBlocks = UInt64.max / payload + 1
+        expect(
+            SwiftFSOnDisk.dataBlockCount(for: UInt64.max, layout: layout)
+                == expectedBlocks,
+            "maximum file length overflowed its otherwise representable block count"
+        )
+        expect(
+            SwiftFSOnDisk.payloadByteCount(
+                fileByteCount: UInt64.max,
+                fileBlockIndex: expectedBlocks - 1,
+                layout: layout
+            ) == Int(UInt64.max % payload),
+            "maximum file length had the wrong final-block payload"
+        )
+    }
+
+    private static func validatesCanonicalOnDiskRecordsAndLogicalBlockBoundaries() {
+        let device = MemoryBlockDevice(blockCount: 80)
+        let layout = SwiftFSLayout(geometry: device.geometry, nodeCapacity: 8)!
+
+        withScratch { scratch in
+            let logicalBlock = UnsafeMutableRawBufferPointer(
+                start: scratch.baseAddress,
+                count: device.geometry.logicalBlockByteCount
+            )
+
+            SwiftFSOnDisk.encodeSuperblock(
+                SwiftFSSuperblock(
+                    layout: layout,
+                    volumeIdentifier: volume(48),
+                    sequence: 1,
+                    activeBank: 0
+                ),
+                into: logicalBlock
+            )
+            scratch[device.geometry.logicalBlockByteCount + 37] = 0xa5
+            expect(
+                SwiftFSOnDisk.decodeSuperblock(scratch, geometry: device.geometry)
+                    != nil,
+                "superblock checksum included bytes outside its logical block"
+            )
+            logicalBlock[SwiftFSOnDisk.superblockHeaderByteCount] = 0xa5
+            rewriteChecksum(in: logicalBlock, at: 124)
+            expect(
+                SwiftFSOnDisk.decodeSuperblock(
+                    logicalBlock,
+                    geometry: device.geometry
+                ) == nil,
+                "noncanonical superblock padding was accepted"
+            )
+
+            SwiftFSOnDisk.encodeNode(
+                SwiftFSOnDisk.initialRootRecord(),
+                name: nil,
+                into: logicalBlock
+            )
+            scratch[device.geometry.logicalBlockByteCount + 41] = 0x5a
+            guard case .node = SwiftFSOnDisk.decodeNode(
+                      scratch,
+                      expectedSlot: SwiftFSOnDisk.rootSlot,
+                      layout: layout
+                  )
+            else { fail("node checksum included bytes outside its logical block") }
+            logicalBlock[SwiftFSOnDisk.nodeHeaderByteCount] = 0xa5
+            rewriteChecksum(in: logicalBlock, at: 92)
+            expect(
+                SwiftFSOnDisk.decodeNode(
+                    logicalBlock,
+                    expectedSlot: SwiftFSOnDisk.rootSlot,
+                    layout: layout
+                ) == nil,
+                "noncanonical node-name padding was accepted"
+            )
+
+            SwiftFSOnDisk.zero(logicalBlock)
+            logicalBlock[SwiftFSOnDisk.dataHeaderByteCount] = 0x4a
+            SwiftFSOnDisk.encodeDataBlock(
+                nodeSlot: 2,
+                fileBlockIndex: 0,
+                nodeGeneration: 1,
+                payloadByteCount: 1,
+                into: logicalBlock
+            )
+            scratch[device.geometry.logicalBlockByteCount + 43] = 0x33
+            expect(
+                SwiftFSOnDisk.validateDataBlock(
+                    scratch,
+                    nodeSlot: 2,
+                    fileBlockIndex: 0,
+                    nodeGeneration: 1,
+                    expectedPayloadByteCount: 1,
+                    layout: layout
+                ),
+                "data checksum included bytes outside its logical block"
+            )
+            expect(
+                !SwiftFSOnDisk.validateDataBlock(
+                    scratch,
+                    nodeSlot: 2,
+                    fileBlockIndex: 0,
+                    nodeGeneration: 1,
+                    expectedPayloadByteCount: -1,
+                    layout: layout
+                ),
+                "negative data-block payload was accepted"
+            )
+            expect(
+                !SwiftFSOnDisk.validateDataBlock(
+                    scratch,
+                    nodeSlot: 2,
+                    fileBlockIndex: 0,
+                    nodeGeneration: 1,
+                    expectedPayloadByteCount:
+                        layout.dataPayloadByteCountPerBlock + 1,
+                    layout: layout
+                ),
+                "data-block payload exceeded logical-block capacity"
+            )
+        }
+    }
+
+    private static func validatesDirectoryCookieBoundaries() {
+        expect(
+            SwiftFSOnDisk.directoryCookie(generation: 1, nextSlot: 0) == nil,
+            "directory cookie accepted metadata slot zero"
+        )
+        expect(
+            SwiftFSOnDisk.directoryCookie(
+                generation: 1,
+                nextSlot: SwiftFSLayout.maximumNodeCapacity + 2
+            ) == nil,
+            "directory cookie accepted a slot beyond every legal layout"
+        )
+        expect(
+            SwiftFSOnDisk.decodeDirectoryCookie(VFSDirectoryCookie(rawValue: 7))
+                == nil,
+            "directory cookie accepted a zero generation"
+        )
+        expect(
+            SwiftFSOnDisk.decodeDirectoryCookie(
+                VFSDirectoryCookie(
+                    rawValue: UInt64(1)
+                        << SwiftFSOnDisk.directoryCookieIndexBitCount
+                )
+            ) == nil,
+            "directory cookie decoded metadata slot zero"
+        )
+        guard let maximum = SwiftFSOnDisk.directoryCookie(
+                  generation: SwiftFSOnDisk.maximumNodeGeneration,
+                  nextSlot: SwiftFSLayout.maximumNodeCapacity + 1
+              ),
+              let decoded = SwiftFSOnDisk.decodeDirectoryCookie(maximum)
+        else { fail("maximum representable valid directory cookie was rejected") }
+        expect(
+            decoded.generation == SwiftFSOnDisk.maximumNodeGeneration,
+            "directory cookie changed its maximum generation"
+        )
+        expect(
+            decoded.nextSlot == SwiftFSLayout.maximumNodeCapacity + 1,
+            "directory cookie changed its maximum terminal slot"
+        )
+    }
+
+    private static func rewriteChecksum(
+        in block: UnsafeMutableRawBufferPointer,
+        at offset: Int
+    ) {
+        SwiftFSOnDisk.writeLE32(0, into: block, at: offset)
+        var checksum = StorageCRC32()
+        checksum.update(
+            UnsafeRawBufferPointer(start: block.baseAddress, count: offset)
+        )
+        let trailingOffset = offset + 4
+        checksum.update(
+            UnsafeRawBufferPointer(
+                start: block.baseAddress!.advanced(by: trailingOffset),
+                count: block.count - trailingOffset
+            )
+        )
+        SwiftFSOnDisk.writeLE32(checksum.value, into: block, at: offset)
     }
 
     private static func withScratch(_ body: (UnsafeMutableRawBufferPointer) -> Void) {

@@ -221,37 +221,45 @@ enum SwiftFSOnDisk {
         _ bytes: UnsafeMutableRawBufferPointer,
         geometry: BlockDeviceGeometry
     ) -> SwiftFSSuperblock? {
-        guard bytes.count >= geometry.logicalBlockByteCount,
-              hasSuperblockMagic(bytes),
-              readLE16(bytes, at: 8) == formatVersion,
-              readLE16(bytes, at: 10) == UInt16(superblockHeaderByteCount),
-              readLE32(bytes, at: 12) == UInt32(geometry.logicalBlockByteCount),
-              readLE64(bytes, at: 16) == geometry.logicalBlockCount,
-              let volume = VFSVolumeIdentifier(rawValue: readLE64(bytes, at: 24)),
-              readLE64(bytes, at: 32) != 0,
-              bytes[40] <= 1,
-              bytes[40] == UInt8((readLE64(bytes, at: 32) - 1) & 1),
-              reservedBytesAreZero(bytes, from: 41, through: 47),
-              reservedBytesAreZero(bytes, from: 52, through: 55),
-              readLE32(bytes, at: 96) == rootSlot,
-              reservedBytesAreZero(bytes, from: 100, through: 123),
-              readLE32(bytes, at: 124)
-                == checksumExcluding(bytes, offset: 124, count: 4),
+        guard let block = logicalBlockPrefix(
+                  bytes,
+                  byteCount: geometry.logicalBlockByteCount
+              ),
+              hasSuperblockMagic(block),
+              readLE16(block, at: 8) == formatVersion,
+              readLE16(block, at: 10) == UInt16(superblockHeaderByteCount),
+              readLE32(block, at: 12) == UInt32(geometry.logicalBlockByteCount),
+              readLE64(block, at: 16) == geometry.logicalBlockCount,
+              let volume = VFSVolumeIdentifier(rawValue: readLE64(block, at: 24)),
+              readLE64(block, at: 32) != 0,
+              block[40] <= 1,
+              block[40] == UInt8((readLE64(block, at: 32) - 1) & 1),
+              reservedBytesAreZero(block, from: 41, through: 47),
+              reservedBytesAreZero(block, from: 52, through: 55),
+              readLE32(block, at: 96) == rootSlot,
+              reservedBytesAreZero(block, from: 100, through: 123),
+              reservedBytesAreZero(
+                  block,
+                  from: superblockHeaderByteCount,
+                  through: block.count - 1
+              ),
+              readLE32(block, at: 124)
+                == checksumExcluding(block, offset: 124, count: 4),
               let layout = SwiftFSLayout(
                   geometry: geometry,
-                  nodeCapacity: readLE32(bytes, at: 48)
+                  nodeCapacity: readLE32(block, at: 48)
               ),
-              layout.metadataBank0StartBlock == readLE64(bytes, at: 56),
-              layout.metadataBank1StartBlock == readLE64(bytes, at: 64),
-              layout.dataBank0StartBlock == readLE64(bytes, at: 72),
-              layout.dataBank1StartBlock == readLE64(bytes, at: 80),
-              layout.dataBankBlockCount == readLE64(bytes, at: 88)
+              layout.metadataBank0StartBlock == readLE64(block, at: 56),
+              layout.metadataBank1StartBlock == readLE64(block, at: 64),
+              layout.dataBank0StartBlock == readLE64(block, at: 72),
+              layout.dataBank1StartBlock == readLE64(block, at: 80),
+              layout.dataBankBlockCount == readLE64(block, at: 88)
         else { return nil }
         return SwiftFSSuperblock(
             layout: layout,
             volumeIdentifier: volume,
-            sequence: readLE64(bytes, at: 32),
-            activeBank: bytes[40]
+            sequence: readLE64(block, at: 32),
+            activeBank: block[40]
         )
     }
 
@@ -301,45 +309,56 @@ enum SwiftFSOnDisk {
         expectedSlot: UInt32,
         layout: SwiftFSLayout
     ) -> SwiftFSDecodedNode? {
-        guard bytes.count >= layout.logicalBlockByteCount else { return nil }
-        if blockIsZero(bytes, byteCount: layout.logicalBlockByteCount) {
+        guard expectedSlot >= rootSlot,
+              expectedSlot <= layout.nodeCapacity,
+              let block = logicalBlockPrefix(
+                  bytes,
+                  byteCount: layout.logicalBlockByteCount
+              )
+        else { return nil }
+        if blockIsZero(block, byteCount: layout.logicalBlockByteCount) {
             return .empty
         }
-        guard hasNodeMagic(bytes),
-              readLE16(bytes, at: 4) == formatVersion,
-              readLE16(bytes, at: 6) == UInt16(nodeHeaderByteCount),
-              readLE32(bytes, at: 8) == expectedSlot,
-              bytes[13] == 0,
-              readLE32(bytes, at: 20) == 0,
-              reservedBytesAreZero(bytes, from: 66, through: 71),
-              reservedBytesAreZero(bytes, from: 86, through: 91),
-              readLE32(bytes, at: 92)
-                == checksumExcluding(bytes, offset: 92, count: 4),
-              let kind = VFSNodeKind(rawValue: bytes[12]),
+        guard hasNodeMagic(block),
+              readLE16(block, at: 4) == formatVersion,
+              readLE16(block, at: 6) == UInt16(nodeHeaderByteCount),
+              readLE32(block, at: 8) == expectedSlot,
+              block[13] == 0,
+              readLE32(block, at: 20) == 0,
+              reservedBytesAreZero(block, from: 66, through: 71),
+              reservedBytesAreZero(block, from: 86, through: 91),
+              readLE32(block, at: 92)
+                == checksumExcluding(block, offset: 92, count: 4),
+              let kind = VFSNodeKind(rawValue: block[12]),
               kind == .regularFile || kind == .directory,
-              let access = VFSAccessRights(rawValue: readLE16(bytes, at: 84)),
+              let access = VFSAccessRights(rawValue: readLE16(block, at: 84)),
               let createdAt = VFSTimestamp(
-                  secondsSinceUnixEpoch: Int64(bitPattern: readLE64(bytes, at: 56)),
-                  nanoseconds: readLE32(bytes, at: 64)
+                  secondsSinceUnixEpoch: Int64(bitPattern: readLE64(block, at: 56)),
+                  nanoseconds: readLE32(block, at: 64)
               ),
               let modifiedAt = VFSTimestamp(
-                  secondsSinceUnixEpoch: Int64(bitPattern: readLE64(bytes, at: 72)),
-                  nanoseconds: readLE32(bytes, at: 80)
+                  secondsSinceUnixEpoch: Int64(bitPattern: readLE64(block, at: 72)),
+                  nanoseconds: readLE32(block, at: 80)
               )
         else { return nil }
 
-        let nameByteCount = Int(readLE16(bytes, at: 14))
+        let nameByteCount = Int(readLE16(block, at: 14))
         guard nameByteCount <= VFSPathLimits.maximumComponentByteCount,
-              nodeHeaderByteCount + nameByteCount <= layout.logicalBlockByteCount
+              nodeHeaderByteCount + nameByteCount <= layout.logicalBlockByteCount,
+              reservedBytesAreZero(
+                  block,
+                  from: nodeHeaderByteCount + nameByteCount,
+                  through: block.count - 1
+              )
         else { return nil }
         if expectedSlot == rootSlot {
             guard nameByteCount == 0,
-                  readLE32(bytes, at: 16) == rootSlot,
+                  readLE32(block, at: 16) == rootSlot,
                   kind == .directory
             else { return nil }
         } else {
             guard nameByteCount != 0,
-                  let base = bytes.baseAddress
+                  let base = block.baseAddress
             else { return nil }
             let nameBytes = UnsafeRawBufferPointer(
                 start: base.advanced(by: nodeHeaderByteCount),
@@ -353,12 +372,12 @@ enum SwiftFSOnDisk {
         let record = SwiftFSNodeRecord(
             slot: expectedSlot,
             kind: kind,
-            parentSlot: readLE32(bytes, at: 16),
+            parentSlot: readLE32(block, at: 16),
             nameByteCount: UInt16(nameByteCount),
-            byteCount: readLE64(bytes, at: 24),
-            firstDataBlock: readLE64(bytes, at: 32),
-            dataBlockCount: readLE64(bytes, at: 40),
-            generation: readLE64(bytes, at: 48),
+            byteCount: readLE64(block, at: 24),
+            firstDataBlock: readLE64(block, at: 32),
+            dataBlockCount: readLE64(block, at: 40),
+            generation: readLE64(block, at: 48),
             createdAt: createdAt,
             modifiedAt: modifiedAt,
             availableAccess: access
@@ -376,7 +395,11 @@ enum SwiftFSOnDisk {
         in bytes: UnsafeMutableRawBufferPointer,
         record: SwiftFSNodeRecord
     ) -> VFSNameView? {
-        guard record.nameByteCount != 0, let base = bytes.baseAddress else {
+        guard record.nameByteCount != 0,
+              Int(record.nameByteCount) <= VFSPathLimits.maximumComponentByteCount,
+              bytes.count >= nodeHeaderByteCount + Int(record.nameByteCount),
+              let base = bytes.baseAddress
+        else {
             return nil
         }
         let raw = UnsafeRawBufferPointer(
@@ -420,28 +443,38 @@ enum SwiftFSOnDisk {
         expectedPayloadByteCount: Int,
         layout: SwiftFSLayout
     ) -> Bool {
-        guard bytes.count >= layout.logicalBlockByteCount,
-              hasDataMagic(bytes),
-              readLE16(bytes, at: 4) == formatVersion,
-              readLE16(bytes, at: 6) == UInt16(dataHeaderByteCount),
-              readLE32(bytes, at: 8) == nodeSlot,
-              readLE64(bytes, at: 12) == fileBlockIndex,
-              readLE32(bytes, at: 20) == UInt32(expectedPayloadByteCount),
-              readLE64(bytes, at: 24) == nodeGeneration,
-              readLE32(bytes, at: 36)
-                == checksumExcluding(bytes, offset: 36, count: 4),
-              let base = bytes.baseAddress
+        guard expectedPayloadByteCount > 0,
+              expectedPayloadByteCount <= layout.dataPayloadByteCountPerBlock,
+              nodeSlot >= rootSlot,
+              nodeSlot <= layout.nodeCapacity,
+              fileBlockIndex < layout.dataBankBlockCount,
+              nodeGeneration != 0,
+              nodeGeneration <= maximumNodeGeneration,
+              let block = logicalBlockPrefix(
+                  bytes,
+                  byteCount: layout.logicalBlockByteCount
+              ),
+              hasDataMagic(block),
+              readLE16(block, at: 4) == formatVersion,
+              readLE16(block, at: 6) == UInt16(dataHeaderByteCount),
+              readLE32(block, at: 8) == nodeSlot,
+              readLE64(block, at: 12) == fileBlockIndex,
+              readLE32(block, at: 20) == UInt32(expectedPayloadByteCount),
+              readLE64(block, at: 24) == nodeGeneration,
+              readLE32(block, at: 36)
+                == checksumExcluding(block, offset: 36, count: 4),
+              let base = block.baseAddress
         else { return false }
         let payload = UnsafeRawBufferPointer(
             start: base.advanced(by: dataHeaderByteCount),
             count: expectedPayloadByteCount
         )
-        guard readLE32(bytes, at: 32) == StorageCRC32.checksum(payload) else {
+        guard readLE32(block, at: 32) == StorageCRC32.checksum(payload) else {
             return false
         }
         var index = dataHeaderByteCount + expectedPayloadByteCount
         while index < layout.logicalBlockByteCount {
-            if bytes[index] != 0 { return false }
+            if block[index] != 0 { return false }
             index += 1
         }
         return true
@@ -450,8 +483,8 @@ enum SwiftFSOnDisk {
     static func dataBlockCount(for byteCount: UInt64, layout: SwiftFSLayout) -> UInt64? {
         if byteCount == 0 { return 0 }
         let payload = UInt64(layout.dataPayloadByteCountPerBlock)
-        guard byteCount <= UInt64.max - (payload - 1) else { return nil }
-        return (byteCount + payload - 1) / payload
+        let completeBlocks = byteCount / payload
+        return byteCount % payload == 0 ? completeBlocks : completeBlocks + 1
     }
 
     static func payloadByteCount(
@@ -470,6 +503,8 @@ enum SwiftFSOnDisk {
     static func directoryCookie(generation: UInt64, nextSlot: UInt32) -> VFSDirectoryCookie? {
         guard generation != 0,
               generation <= maximumNodeGeneration,
+              nextSlot != 0,
+              nextSlot <= SwiftFSLayout.maximumNodeCapacity + 1,
               UInt64(nextSlot) < (UInt64(1) << directoryCookieIndexBitCount)
         else { return nil }
         return VFSDirectoryCookie(
@@ -482,10 +517,14 @@ enum SwiftFSOnDisk {
     ) -> (generation: UInt64, nextSlot: UInt32)? {
         guard cookie.rawValue != 0 else { return nil }
         let mask = (UInt64(1) << directoryCookieIndexBitCount) - 1
-        return (
-            cookie.rawValue >> directoryCookieIndexBitCount,
-            UInt32(cookie.rawValue & mask)
-        )
+        let generation = cookie.rawValue >> directoryCookieIndexBitCount
+        let nextSlot = UInt32(cookie.rawValue & mask)
+        guard generation != 0,
+              generation <= maximumNodeGeneration,
+              nextSlot != 0,
+              nextSlot <= SwiftFSLayout.maximumNodeCapacity + 1
+        else { return nil }
+        return (generation, nextSlot)
     }
 
     static func zero(_ bytes: UnsafeMutableRawBufferPointer) {
@@ -502,7 +541,10 @@ enum SwiftFSOnDisk {
         _ secondBytes: UnsafeMutableRawBufferPointer,
         second: SwiftFSNodeRecord
     ) -> Bool {
-        guard first.nameByteCount == second.nameByteCount else { return false }
+        guard first.nameByteCount == second.nameByteCount,
+              firstBytes.count >= nodeHeaderByteCount + Int(first.nameByteCount),
+              secondBytes.count >= nodeHeaderByteCount + Int(second.nameByteCount)
+        else { return false }
         var index = 0
         while index < Int(first.nameByteCount) {
             if firstBytes[nodeHeaderByteCount + index]
@@ -556,6 +598,16 @@ enum SwiftFSOnDisk {
             )
         )
         return checksum.value
+    }
+
+    private static func logicalBlockPrefix(
+        _ bytes: UnsafeMutableRawBufferPointer,
+        byteCount: Int
+    ) -> UnsafeMutableRawBufferPointer? {
+        guard bytes.count >= byteCount, let base = bytes.baseAddress else {
+            return nil
+        }
+        return UnsafeMutableRawBufferPointer(start: base, count: byteCount)
     }
 
     private static func blockIsZero(
