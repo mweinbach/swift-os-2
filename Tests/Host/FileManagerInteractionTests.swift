@@ -6,9 +6,10 @@ struct FileManagerInteractionTests {
         keyboardComposesUSLayoutModifiersAndNavigation()
         boundedTextEditingIsDeterministic()
         windowRouterFocusesHitTestsAndCaptures()
+        windowRouterRestoresFocusAfterVisibilityChanges()
         fileManagerLayoutSharesHitGeometry()
         animationChannelsRetargetWithoutJumps()
-        print("file-manager interaction host tests: 7 groups passed")
+        print("file-manager interaction host tests: 8 groups passed")
     }
 
     private static func fileBrowserCopiesSortsSelectsAndScrolls() {
@@ -359,6 +360,110 @@ struct FileManagerInteractionTests {
             )
             expect(router.removeWindow(identifier: second) == .applied, "remove")
             expect(router.window(withID: second) == nil, "removed window visible")
+        }
+    }
+
+    private static func windowRouterRestoresFocusAfterVisibilityChanges() {
+        var records = [UIWindowRecord](repeating: .vacant, count: 4)
+        records.withUnsafeMutableBufferPointer { storage in
+            let back = UIWindowID(rawValue: 11)!
+            let decoration = UIWindowID(rawValue: 12)!
+            let front = UIWindowID(rawValue: 13)!
+            let replacement = UIWindowID(rawValue: 14)!
+            let frame = Rectangle(x: 10, y: 10, width: 100, height: 100)
+            var router = WindowInputRouter(
+                windowStorage: storage,
+                desktopBounds: Rectangle(x: 0, y: 0, width: 200, height: 200),
+                initialCursorPosition: Point(x: 20, y: 20)
+            )!
+            expect(
+                router.registerWindow(identifier: back, frame: frame) == .applied,
+                "register fallback window"
+            )
+            expect(
+                router.registerWindow(
+                    identifier: decoration,
+                    frame: frame,
+                    acceptsFocus: false
+                ) == .applied,
+                "register nonfocusable window"
+            )
+            expect(
+                router.registerWindow(identifier: front, frame: frame) == .applied,
+                "register focused window"
+            )
+
+            _ = router.route(pointerButton(pressed: true)) { _, _ in nil }
+            expect(router.focusedWindowID == front, "front window not focused")
+            expect(router.cursor.capturedTarget?.window == front, "front capture")
+            expect(
+                router.setVisible(false, window: front) == .applied,
+                "hide focused window"
+            )
+            expect(
+                router.focusedWindowID == back,
+                "hiding focused window did not restore focusable fallback"
+            )
+            expect(router.cursor.capturedTarget == nil, "hidden window kept capture")
+            expect(router.cursor.pressedButtonMask == 0, "hidden capture kept button")
+            guard case .ignored = router.route(
+                pointerButton(pressed: false),
+                controlHitTest: { _, _ in nil }
+            ) else { fail("hidden capture accepted stale button release") }
+
+            let keyboard = InputDeviceID(rawValue: 7)
+            guard case .routed(let routedKeyboard) = router.route(
+                key(usage: 0x04, pressed: true, device: keyboard),
+                controlHitTest: { _, _ in nil }
+            ) else { fail("fallback keyboard was not routed") }
+            expect(
+                routedKeyboard.target?.window == back,
+                "keyboard missed restored focus"
+            )
+
+            expect(router.removeWindow(identifier: back) == .applied, "remove back")
+            expect(
+                router.focusedWindowID == nil,
+                "nonfocusable decoration received keyboard focus"
+            )
+            expect(
+                router.setVisible(true, window: front) == .applied,
+                "reveal focusable window"
+            )
+            expect(
+                router.focusedWindowID == front,
+                "revealed focusable window did not regain keyboard focus"
+            )
+            expect(
+                router.registerWindow(identifier: replacement, frame: frame)
+                    == .applied,
+                "register replacement window"
+            )
+            expect(
+                router.removeWindow(identifier: front) == .applied,
+                "remove focused window"
+            )
+            expect(
+                router.focusedWindowID == replacement,
+                "removing focused window did not restore topmost fallback"
+            )
+            expect(
+                router.setVisible(false, window: replacement) == .applied,
+                "hide last focusable window"
+            )
+            expect(router.focusedWindowID == nil, "hidden window remained focused")
+            expect(
+                router.setVisible(false, window: decoration) == .applied,
+                "hide decoration"
+            )
+            expect(
+                router.setVisible(true, window: decoration) == .applied,
+                "reveal decoration"
+            )
+            expect(
+                router.focusedWindowID == nil,
+                "revealed nonfocusable window gained keyboard focus"
+            )
         }
     }
 

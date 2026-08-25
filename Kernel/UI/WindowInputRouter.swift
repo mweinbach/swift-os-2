@@ -194,9 +194,12 @@ struct WindowInputRouter {
         guard let index = windowIndex(for: identifier) else {
             return .rejected(.identifierNotFound)
         }
+        let wasVisible = windows[index].isVisible
         windows[index].isVisible = isVisible
         if !isVisible {
-            if focusedWindowID == identifier { focusedWindowID = nil }
+            if focusedWindowID == identifier {
+                focusedWindowID = topmostFocusableWindow()
+            }
             if cursor.capturedTarget?.window == identifier {
                 cursor.capturedTarget = nil
                 cursor.pressedButtonMask = 0
@@ -204,6 +207,8 @@ struct WindowInputRouter {
             if cursor.hoveredTarget?.window == identifier {
                 cursor.hoveredTarget = nil
             }
+        } else if !wasVisible, focusedWindowID == nil {
+            focusedWindowID = topmostFocusableWindow()
         }
         return .applied
     }
@@ -221,7 +226,9 @@ struct WindowInputRouter {
         }
         count -= 1
         windows[count] = .vacant
-        if focusedWindowID == identifier { focusedWindowID = nil }
+        if focusedWindowID == identifier {
+            focusedWindowID = topmostFocusableWindow()
+        }
         if cursor.hoveredTarget?.window == identifier {
             cursor.hoveredTarget = nil
         }
@@ -384,6 +391,32 @@ struct WindowInputRouter {
             if candidate.isVisible,
                candidate.identifier != nil,
                Self.contains(candidate.frame, point) {
+                if let currentIndex = selectedIndex {
+                    let current = windows[currentIndex]
+                    if candidate.stackOrder > current.stackOrder
+                        || candidate.stackOrder == current.stackOrder
+                        && (candidate.identifier?.rawValue ?? 0)
+                            > (current.identifier?.rawValue ?? 0) {
+                        selectedIndex = index
+                    }
+                } else {
+                    selectedIndex = index
+                }
+            }
+            index += 1
+        }
+        guard let selectedIndex else { return nil }
+        return windows[selectedIndex].identifier
+    }
+
+    private func topmostFocusableWindow() -> UIWindowID? {
+        var selectedIndex: Int?
+        var index = 0
+        while index < count {
+            let candidate = windows[index]
+            if candidate.isVisible,
+               candidate.acceptsFocus,
+               candidate.identifier != nil {
                 if let currentIndex = selectedIndex {
                     let current = windows[currentIndex]
                     if candidate.stackOrder > current.stackOrder
