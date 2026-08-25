@@ -81,6 +81,9 @@ enum DHCPv4ReceiveRejection: Equatable {
     case relayAgentMismatch
     case serverSourceMismatch
     case invalidReplyDestination
+    case invalidSubnetMask
+    case invalidRouter
+    case invalidLeaseDuration
     case acknowledgedAddressMismatch
 }
 
@@ -595,6 +598,14 @@ struct DHCPv4Client {
             guard isUsableUnicast(serverIdentifier) else {
                 return .rejected(.invalidServerIdentifier)
             }
+            if let rejection = validateLeaseParameters(
+                address: parsed.offeredAddress,
+                subnetMask: parsed.subnetMask,
+                router: parsed.router,
+                leaseDurationSeconds: parsed.leaseDurationSeconds
+            ) {
+                return .rejected(rejection)
+            }
             let relayAgentAddress: IPv4Address?
             if parsed.relayAgentAddress.isUnspecified {
                 relayAgentAddress = nil
@@ -652,15 +663,26 @@ struct DHCPv4Client {
             ) {
                 return .rejected(rejection)
             }
+            let subnetMask = parsed.subnetMask ?? offer.subnetMask
+            let router = parsed.router ?? offer.router
+            let leaseDurationSeconds = parsed.leaseDurationSeconds
+                ?? offer.leaseDurationSeconds
+            if let rejection = validateLeaseParameters(
+                address: parsed.offeredAddress,
+                subnetMask: subnetMask,
+                router: router,
+                leaseDurationSeconds: leaseDurationSeconds
+            ) {
+                return .rejected(rejection)
+            }
             let boundLease = DHCPv4Lease(
                 address: parsed.offeredAddress,
-                subnetMask: parsed.subnetMask ?? offer.subnetMask,
-                router: parsed.router ?? offer.router,
+                subnetMask: subnetMask,
+                router: router,
                 domainNameServer:
                     parsed.domainNameServer ?? offer.domainNameServer,
                 serverIdentifier: offer.serverIdentifier,
-                leaseDurationSeconds:
-                    parsed.leaseDurationSeconds ?? offer.leaseDurationSeconds,
+                leaseDurationSeconds: leaseDurationSeconds,
                 acquiredAtTicks: nowTicks
             )
             lease = boundLease
@@ -743,6 +765,53 @@ struct DHCPv4Client {
            destinationAddress != expectedDestination
         {
             return .invalidReplyDestination
+        }
+        return nil
+    }
+
+    private func validateLeaseParameters(
+        address: IPv4Address,
+        subnetMask: IPv4Address?,
+        router: IPv4Address?,
+        leaseDurationSeconds: UInt32?
+    ) -> DHCPv4ReceiveRejection? {
+        if let leaseDurationSeconds, leaseDurationSeconds == 0 {
+            return .invalidLeaseDuration
+        }
+
+        if let subnetMask {
+            let hostMask = ~subnetMask.rawValue
+            guard !subnetMask.isUnspecified,
+                  hostMask & (hostMask &+ 1) == 0
+            else {
+                return .invalidSubnetMask
+            }
+            if hostMask > 1 {
+                let hostIdentifier = address.rawValue & hostMask
+                guard hostIdentifier != 0, hostIdentifier != hostMask else {
+                    return .invalidOfferedAddress
+                }
+            }
+        }
+
+        if let router {
+            guard isUsableUnicast(router), router != address else {
+                return .invalidRouter
+            }
+            if let subnetMask {
+                guard router.rawValue & subnetMask.rawValue
+                        == address.rawValue & subnetMask.rawValue
+                else {
+                    return .invalidRouter
+                }
+                let hostMask = ~subnetMask.rawValue
+                if hostMask > 1 {
+                    let hostIdentifier = router.rawValue & hostMask
+                    guard hostIdentifier != 0, hostIdentifier != hostMask else {
+                        return .invalidRouter
+                    }
+                }
+            }
         }
         return nil
     }

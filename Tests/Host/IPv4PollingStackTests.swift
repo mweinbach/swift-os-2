@@ -18,6 +18,7 @@ struct IPv4PollingStackTests {
         resolvesARPAndComposesUDPFrames()
         answersARPRequestsAndBoundsTheCache()
         preservesDeadlinesAndNeighborAgeAcrossCounterWrap()
+        rejectsMalformedDHCPLeaseParameters()
         rejectsSpoofedDHCPEnvelopesAndAcceptsRelays()
         rejectsForeignDHCPServersAndUnsolicitedARP()
         rejectsInvalidARPClaimsAndReplyEnvelopes()
@@ -25,7 +26,7 @@ struct IPv4PollingStackTests {
         rejectsBroadcastICMPEchoAmplification()
         answersICMPEchoRequests()
         deliversInboundUDPAndRejectsInvalidBounds()
-        print("IPv4 polling stack: 12 groups passed")
+        print("IPv4 polling stack: 13 groups passed")
     }
 
     private static func drivesDHCPDiscoverOfferRequestAndAck() {
@@ -560,6 +561,183 @@ struct IPv4PollingStackTests {
             ) == .arpRequestSent(target: peerAddress),
             "ARP probe stalled after its wrapping deadline"
         )
+    }
+
+    private static func rejectsMalformedDHCPLeaseParameters() {
+        let transaction: UInt32 = 0x1ea5_e001
+        let server = IPv4Address(10, 12, 0, 1)
+        let ordinaryAddress = IPv4Address(10, 12, 0, 22)
+        let ordinaryMask = IPv4Address(255, 255, 255, 0)
+        var client = DHCPv4Client(
+            hardwareAddress: localMAC,
+            transactionIdentifier: transaction,
+            retryPolicy: timing.dhcpRetryPolicy
+        )
+        client.start(nowTicks: 0)
+
+        let noncontiguousMaskOffer = makeDHCPReply(
+            messageType: .offer,
+            transactionIdentifier: transaction,
+            clientHardwareAddress: localMAC,
+            offeredAddress: ordinaryAddress,
+            serverIdentifier: server,
+            subnetMask: IPv4Address(255, 0, 255, 0)
+        )
+        let noncontiguousMaskResult = noncontiguousMaskOffer.withUnsafeBytes {
+            client.receive($0, nowTicks: 1)
+        }
+        guard case .rejected(.invalidSubnetMask) = noncontiguousMaskResult else {
+            fail("DHCP offer accepted a noncontiguous subnet mask")
+        }
+        expect(client.phase == .selecting,
+               "invalid DHCP mask changed the discovery phase")
+
+        let zeroMaskOffer = makeDHCPReply(
+            messageType: .offer,
+            transactionIdentifier: transaction,
+            clientHardwareAddress: localMAC,
+            offeredAddress: ordinaryAddress,
+            serverIdentifier: server,
+            subnetMask: .unspecified
+        )
+        let zeroMaskResult = zeroMaskOffer.withUnsafeBytes {
+            client.receive($0, nowTicks: 2)
+        }
+        guard case .rejected(.invalidSubnetMask) = zeroMaskResult else {
+            fail("DHCP offer accepted an unspecified subnet mask")
+        }
+
+        let subnetNetworkOffer = makeDHCPReply(
+            messageType: .offer,
+            transactionIdentifier: transaction,
+            clientHardwareAddress: localMAC,
+            offeredAddress: IPv4Address(10, 12, 0, 0),
+            serverIdentifier: server,
+            subnetMask: ordinaryMask
+        )
+        let subnetNetworkResult = subnetNetworkOffer.withUnsafeBytes {
+            client.receive($0, nowTicks: 3)
+        }
+        expect(subnetNetworkResult == .rejected(.invalidOfferedAddress),
+               "DHCP offer assigned the subnet network address")
+
+        let subnetBroadcastOffer = makeDHCPReply(
+            messageType: .offer,
+            transactionIdentifier: transaction,
+            clientHardwareAddress: localMAC,
+            offeredAddress: IPv4Address(10, 12, 0, 255),
+            serverIdentifier: server,
+            subnetMask: ordinaryMask
+        )
+        let subnetBroadcastResult = subnetBroadcastOffer.withUnsafeBytes {
+            client.receive($0, nowTicks: 4)
+        }
+        expect(subnetBroadcastResult == .rejected(.invalidOfferedAddress),
+               "DHCP offer assigned the subnet broadcast address")
+
+        let zeroLeaseOffer = makeDHCPReply(
+            messageType: .offer,
+            transactionIdentifier: transaction,
+            clientHardwareAddress: localMAC,
+            offeredAddress: ordinaryAddress,
+            serverIdentifier: server,
+            subnetMask: ordinaryMask,
+            leaseDurationSeconds: 0
+        )
+        let zeroLeaseResult = zeroLeaseOffer.withUnsafeBytes {
+            client.receive($0, nowTicks: 5)
+        }
+        guard case .rejected(.invalidLeaseDuration) = zeroLeaseResult else {
+            fail("DHCP offer accepted an immediately expired zero-second lease")
+        }
+
+        let offLinkRouterOffer = makeDHCPReply(
+            messageType: .offer,
+            transactionIdentifier: transaction,
+            clientHardwareAddress: localMAC,
+            offeredAddress: ordinaryAddress,
+            serverIdentifier: server,
+            subnetMask: ordinaryMask,
+            router: IPv4Address(203, 0, 113, 1)
+        )
+        let offLinkRouterResult = offLinkRouterOffer.withUnsafeBytes {
+            client.receive($0, nowTicks: 6)
+        }
+        guard case .rejected(.invalidRouter) = offLinkRouterResult else {
+            fail("DHCP offer accepted an off-link default router")
+        }
+
+        let pointToPointAddress = IPv4Address(10, 12, 0, 0)
+        let pointToPointOffer = makeDHCPReply(
+            messageType: .offer,
+            transactionIdentifier: transaction,
+            clientHardwareAddress: localMAC,
+            offeredAddress: pointToPointAddress,
+            serverIdentifier: server,
+            subnetMask: IPv4Address(255, 255, 255, 254),
+            router: server,
+            leaseDurationSeconds: 60
+        )
+        let pointToPointResult = pointToPointOffer.withUnsafeBytes {
+            client.receive($0, nowTicks: 7)
+        }
+        guard case .offered = pointToPointResult else {
+            fail("DHCP rejected a valid /31 endpoint and on-link router")
+        }
+
+        let invalidAcknowledgement = makeDHCPReply(
+            messageType: .acknowledgement,
+            transactionIdentifier: transaction,
+            clientHardwareAddress: localMAC,
+            offeredAddress: pointToPointAddress,
+            serverIdentifier: server,
+            subnetMask: IPv4Address(255, 255, 0, 255)
+        )
+        let invalidAcknowledgementResult = invalidAcknowledgement.withUnsafeBytes {
+            client.receive($0, nowTicks: 8)
+        }
+        guard case .rejected(.invalidSubnetMask) = invalidAcknowledgementResult
+        else {
+            fail("DHCP ACK replaced the selected offer with an invalid mask")
+        }
+        expect(client.phase == .requesting,
+               "malformed DHCP ACK changed the requesting phase")
+
+        let expiredAcknowledgement = makeDHCPReply(
+            messageType: .acknowledgement,
+            transactionIdentifier: transaction,
+            clientHardwareAddress: localMAC,
+            offeredAddress: pointToPointAddress,
+            serverIdentifier: server,
+            leaseDurationSeconds: 0
+        )
+        let expiredAcknowledgementResult = expiredAcknowledgement.withUnsafeBytes {
+            client.receive($0, nowTicks: 9)
+        }
+        guard case .rejected(.invalidLeaseDuration) = expiredAcknowledgementResult
+        else {
+            fail("DHCP ACK replaced a valid offer with a zero-second lease")
+        }
+        expect(client.phase == .requesting,
+               "zero-duration DHCP ACK bound the interface")
+
+        let validAcknowledgement = makeDHCPReply(
+            messageType: .acknowledgement,
+            transactionIdentifier: transaction,
+            clientHardwareAddress: localMAC,
+            offeredAddress: pointToPointAddress,
+            serverIdentifier: server,
+            leaseDurationSeconds: 120
+        )
+        let validAcknowledgementResult = validAcknowledgement.withUnsafeBytes {
+            client.receive($0, nowTicks: 10)
+        }
+        guard case .bound(let lease) = validAcknowledgementResult,
+              lease.address == pointToPointAddress,
+              lease.leaseDurationSeconds == 120
+        else {
+            fail("valid /31 DHCP acknowledgement was rejected")
+        }
     }
 
     private static func rejectsSpoofedDHCPEnvelopesAndAcceptsRelays() {
