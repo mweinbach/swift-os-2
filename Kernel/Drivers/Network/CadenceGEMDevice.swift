@@ -615,6 +615,15 @@ struct CadenceGEMNetworkDevice<
 
         let descriptorAddress = receiveDescriptorCPUAddress(at: receiveIndex)
         let addressWord = dma.loadDescriptorWord(at: descriptorAddress)
+        let expectedAddressWord = receiveDescriptorDeviceAddressWord(
+            at: receiveIndex
+        )
+        guard addressWord & ~ReceiveDescriptor.ownedByCPU
+                == expectedAddressWord
+        else {
+            faultDevice()
+            return .deviceFault
+        }
         guard addressWord & ReceiveDescriptor.ownedByCPU != 0 else {
             return .noPacket
         }
@@ -627,6 +636,12 @@ struct CadenceGEMNetworkDevice<
             cpuAddress: bufferAddress,
             byteCount: CadenceGEMConfiguration.packetBufferByteCount
         ) else {
+            faultDevice()
+            return .deviceFault
+        }
+        guard dma.loadDescriptorWord(at: descriptorAddress)
+                == expectedAddressWord | ReceiveDescriptor.ownedByCPU
+        else {
             faultDevice()
             return .deviceFault
         }
@@ -658,7 +673,7 @@ struct CadenceGEMNetworkDevice<
 
         guard recycleReceiveDescriptor(
             at: receiveIndex,
-            addressWord: addressWord
+            expectedAddressWord: expectedAddressWord
         ) else {
             faultDevice()
             return .deviceFault
@@ -695,6 +710,14 @@ struct CadenceGEMNetworkDevice<
 
         let descriptorAddress = transmitDescriptorCPUAddress(at: transmitIndex)
         var descriptorStatus = dma.loadDescriptorWord(at: descriptorAddress + 4)
+        guard validTransmitDescriptor(
+            at: descriptorAddress,
+            index: transmitIndex,
+            status: descriptorStatus
+        ) else {
+            faultDevice()
+            return .deviceFault
+        }
         var availabilityPoll: UInt64 = 0
         let availabilityStartedAt = registers.counterValue()
         while descriptorStatus & TransmitDescriptor.used == 0,
@@ -705,6 +728,14 @@ struct CadenceGEMNetworkDevice<
             availabilityPoll += 1
             registers.spinWaitHint()
             descriptorStatus = dma.loadDescriptorWord(at: descriptorAddress + 4)
+            guard validTransmitDescriptor(
+                at: descriptorAddress,
+                index: transmitIndex,
+                status: descriptorStatus
+            ) else {
+                faultDevice()
+                return .deviceFault
+            }
         }
         guard descriptorStatus & TransmitDescriptor.used != 0 else {
             faultDevice()
@@ -716,6 +747,17 @@ struct CadenceGEMNetworkDevice<
               dma.cleanForDevice(
                   cpuAddress: bufferAddress,
                   byteCount: UInt64(frame.count)
+              )
+        else {
+            faultDevice()
+            return .deviceFault
+        }
+        descriptorStatus = dma.loadDescriptorWord(at: descriptorAddress + 4)
+        guard descriptorStatus & TransmitDescriptor.used != 0,
+              validTransmitDescriptor(
+                  at: descriptorAddress,
+                  index: transmitIndex,
+                  status: descriptorStatus
               )
         else {
             faultDevice()
@@ -836,24 +878,62 @@ struct CadenceGEMNetworkDevice<
 
     private mutating func recycleReceiveDescriptor(
         at index: UInt16,
-        addressWord: UInt32
+        expectedAddressWord: UInt32
     ) -> Bool {
         let bufferAddress = receiveBufferCPUAddress(at: index)
+        let descriptorAddress = receiveDescriptorCPUAddress(at: index)
         guard dma.cleanForDevice(
             cpuAddress: bufferAddress,
             byteCount: CadenceGEMConfiguration.packetBufferByteCount
-        ) else {
+        ), dma.loadDescriptorWord(at: descriptorAddress)
+                == expectedAddressWord | ReceiveDescriptor.ownedByCPU
+        else {
             return false
         }
-        let descriptorAddress = receiveDescriptorCPUAddress(at: index)
         dma.storeDescriptorWord(0, at: descriptorAddress + 4)
         dma.synchronizeOwnership()
         dma.storeDescriptorWord(
-            addressWord & ~ReceiveDescriptor.ownedByCPU,
+            expectedAddressWord,
             at: descriptorAddress
         )
         dma.synchronizeOwnership()
         return true
+    }
+
+    private func validTransmitDescriptor(
+        at descriptorAddress: UInt64,
+        index: UInt16,
+        status: UInt32
+    ) -> Bool {
+        let expectedBufferAddress = UInt32(
+            storage.transmitBuffers.mapping.deviceAddress
+                + UInt64(index)
+                    * CadenceGEMConfiguration.packetBufferByteCount
+        )
+        guard dma.loadDescriptorWord(at: descriptorAddress)
+                == expectedBufferAddress
+        else {
+            return false
+        }
+
+        let expectedWrap = index == storage.transmitDescriptorCount - 1
+            ? TransmitDescriptor.wrap : 0
+        let allowedStatus = TransmitDescriptor.used
+            | TransmitDescriptor.wrap
+            | TransmitDescriptor.lastBuffer
+            | TransmitDescriptor.lengthMask
+        guard status & TransmitDescriptor.wrap == expectedWrap,
+              status & ~allowedStatus == 0
+        else {
+            return false
+        }
+
+        let byteCount = Int(status & TransmitDescriptor.lengthMask)
+        if status & TransmitDescriptor.lastBuffer == 0 {
+            return byteCount == 0
+        }
+        return byteCount >= CadenceGEMConfiguration.ethernetHeaderByteCount
+            && byteCount <= CadenceGEMConfiguration.maximumFrameByteCount
     }
 
     private mutating func configureMACAddress() {
@@ -1052,6 +1132,16 @@ struct CadenceGEMNetworkDevice<
     private func receiveDescriptorCPUAddress(at index: UInt16) -> UInt64 {
         storage.receiveDescriptors.mapping.cpuPhysicalAddress
             + UInt64(index) * CadenceGEMConfiguration.descriptorByteCount
+    }
+
+    private func receiveDescriptorDeviceAddressWord(at index: UInt16) -> UInt32 {
+        let address = UInt32(
+            storage.receiveBuffers.mapping.deviceAddress
+                + UInt64(index)
+                    * CadenceGEMConfiguration.packetBufferByteCount
+        )
+        return index == storage.receiveDescriptorCount - 1
+            ? address | ReceiveDescriptor.wrap : address
     }
 
     private func transmitDescriptorCPUAddress(at index: UInt16) -> UInt64 {

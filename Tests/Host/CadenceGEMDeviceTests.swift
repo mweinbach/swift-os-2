@@ -203,6 +203,8 @@ private final class TestDMA: CadenceGEMDMAAccess {
     var copyResult = true
     var cleanCalls: [(UInt64, UInt64)] = []
     var invalidateCalls: [(UInt64, UInt64)] = []
+    var corruptDescriptorOnClean: (address: UInt64, value: UInt32)?
+    var corruptDescriptorOnInvalidate: (address: UInt64, value: UInt32)?
 
     init(hardware: TestHardware) {
         self.hardware = hardware
@@ -261,12 +263,22 @@ private final class TestDMA: CadenceGEMDMAAccess {
     func cleanForDevice(cpuAddress: UInt64, byteCount: UInt64) -> Bool {
         hardware.events.append("clean")
         cleanCalls.append((cpuAddress, byteCount))
+        if let corruption = corruptDescriptorOnClean {
+            corruptDescriptorOnClean = nil
+            UnsafeMutableRawPointer(bitPattern: UInt(corruption.address))!
+                .storeBytes(of: corruption.value, as: UInt32.self)
+        }
         return cleanResult
     }
 
     func invalidateForCPU(cpuAddress: UInt64, byteCount: UInt64) -> Bool {
         hardware.events.append("invalidate")
         invalidateCalls.append((cpuAddress, byteCount))
+        if let corruption = corruptDescriptorOnInvalidate {
+            corruptDescriptorOnInvalidate = nil
+            UnsafeMutableRawPointer(bitPattern: UInt(corruption.address))!
+                .storeBytes(of: corruption.value, as: UInt32.self)
+        }
         return invalidateResult
     }
 
@@ -437,10 +449,12 @@ struct CadenceGEMDeviceTests {
         waitsForPHYIdentityAfterExternalReset()
         reportsBoundedInitializationFailures()
         receivesAndRecyclesBuffersWithCacheOwnership()
+        faultsBeforePublishingCorruptedReceiveDescriptors()
         transmitsAndReportsBoundedCompletionFailures()
+        faultsBeforePublishingCorruptedTransmitDescriptors()
         acceptsUsedDescriptorReadAfterSuccessfulTransmit()
         mapsRP1WrapperStatusWithoutEmbeddingBringUpPolicy()
-        print("cadence GEM network device: 11 groups passed")
+        print("cadence GEM network device: 13 groups passed")
     }
 
     private static func validatesDMAStorageAndConfiguration() {
@@ -1005,6 +1019,133 @@ struct CadenceGEMDeviceTests {
         )
     }
 
+    private static func faultsBeforePublishingCorruptedReceiveDescriptors() {
+        for corruptedAddress in [
+            UInt32(0xdead_0001),
+            UInt32(0x0012_0003),
+            UInt32(0xdead_0000),
+        ] {
+            let fixture = GEMFixture()
+            var device = fixture.makeDevice()
+            expect(device.initialize() == .ready, "corrupt RX fixture init failed")
+            fixture.hardware.events.removeAll(keepingCapacity: true)
+            fixture.dma.cleanCalls.removeAll(keepingCapacity: true)
+            fixture.dma.invalidateCalls.removeAll(keepingCapacity: true)
+            write32((1 << 14) | (1 << 15) | 64,
+                    to: fixture.receiveDescriptors.pointer + 4)
+            write32(corruptedAddress, to: fixture.receiveDescriptors.pointer)
+
+            var output = [UInt8](repeating: 0xa5, count: 128)
+            expect(
+                output.withUnsafeMutableBytes { device.pollReceive(into: $0) }
+                    == .deviceFault,
+                "a corrupted RX descriptor DMA address/wrap was accepted"
+            )
+            expect(
+                output.allSatisfy { $0 == 0xa5 },
+                "stale RX buffer contents escaped before descriptor validation"
+            )
+            expect(
+                fixture.dma.cleanCalls.isEmpty
+                    && fixture.dma.invalidateCalls.isEmpty
+                    && !fixture.hardware.events.contains("copyFromDMA")
+                    && !fixture.hardware.events.contains("descriptorStore"),
+                "corrupted RX DMA ownership was exposed or republished"
+            )
+            expect(
+                read32(fixture.receiveDescriptors.pointer) == corruptedAddress
+                    && device.linkState == .faulted,
+                "corrupted RX descriptor was silently repaired or left reusable"
+            )
+        }
+
+        do {
+            let fixture = GEMFixture()
+            var device = fixture.makeDevice()
+            expect(device.initialize() == .ready, "RX wrap fixture init failed")
+            write32((1 << 14) | (1 << 15) | 64,
+                    to: fixture.receiveDescriptors.pointer + 4)
+            write32(read32(fixture.receiveDescriptors.pointer) | 1,
+                    to: fixture.receiveDescriptors.pointer)
+            var output = [UInt8](repeating: 0, count: 128)
+            expect(
+                output.withUnsafeMutableBytes { device.pollReceive(into: $0) }
+                    == .received(byteCount: 64),
+                "valid first RX descriptor did not advance to ring wrap"
+            )
+            fixture.hardware.events.removeAll(keepingCapacity: true)
+            fixture.dma.invalidateCalls.removeAll(keepingCapacity: true)
+            let wrappedDescriptor = fixture.receiveDescriptors.pointer + 8
+            write32((1 << 14) | (1 << 15) | 64, to: wrappedDescriptor + 4)
+            write32(0x0012_0601, to: wrappedDescriptor)
+
+            expect(
+                output.withUnsafeMutableBytes { device.pollReceive(into: $0) }
+                    == .deviceFault,
+                "the final RX descriptor was accepted without its mandatory wrap bit"
+            )
+            expect(
+                fixture.dma.invalidateCalls.isEmpty
+                    && !fixture.hardware.events.contains("descriptorStore"),
+                "a broken RX ring wrap was returned to hardware"
+            )
+        }
+
+        do {
+            let fixture = GEMFixture()
+            var device = fixture.makeDevice()
+            expect(device.initialize() == .ready, "RX mutation fixture init failed")
+            fixture.hardware.events.removeAll(keepingCapacity: true)
+            write32((1 << 14) | (1 << 15) | 64,
+                    to: fixture.receiveDescriptors.pointer + 4)
+            write32(read32(fixture.receiveDescriptors.pointer) | 1,
+                    to: fixture.receiveDescriptors.pointer)
+            fixture.dma.corruptDescriptorOnInvalidate = (
+                address: fixture.receiveDescriptors.address,
+                value: 0xdead_0001
+            )
+            var output = [UInt8](repeating: 0xa5, count: 128)
+
+            expect(
+                output.withUnsafeMutableBytes { device.pollReceive(into: $0) }
+                    == .deviceFault,
+                "RX descriptor mutation during cache invalidation was accepted"
+            )
+            expect(
+                output.allSatisfy { $0 == 0xa5 }
+                    && !fixture.hardware.events.contains("copyFromDMA")
+                    && !fixture.hardware.events.contains("descriptorStore"),
+                "RX descriptor changed before payload exposure or ownership publication"
+            )
+        }
+
+        do {
+            let fixture = GEMFixture()
+            var device = fixture.makeDevice()
+            expect(device.initialize() == .ready, "RX recycle fixture init failed")
+            fixture.hardware.events.removeAll(keepingCapacity: true)
+            write32((1 << 14) | (1 << 15) | 64,
+                    to: fixture.receiveDescriptors.pointer + 4)
+            write32(read32(fixture.receiveDescriptors.pointer) | 1,
+                    to: fixture.receiveDescriptors.pointer)
+            fixture.dma.corruptDescriptorOnClean = (
+                address: fixture.receiveDescriptors.address,
+                value: 0xdead_0001
+            )
+            var output = [UInt8](repeating: 0, count: 128)
+
+            expect(
+                output.withUnsafeMutableBytes { device.pollReceive(into: $0) }
+                    == .deviceFault,
+                "RX descriptor mutation during recycle clean was accepted"
+            )
+            expect(
+                !fixture.hardware.events.contains("descriptorStore"),
+                "mutated RX destination was returned to hardware ownership"
+            )
+        }
+    }
+
     private static func transmitsAndReportsBoundedCompletionFailures() {
         do {
             let fixture = GEMFixture()
@@ -1125,6 +1266,121 @@ struct CadenceGEMDeviceTests {
                 frame.withUnsafeBytes { device.transmit($0) } == .deviceFault,
                 "TX bus-error status was ignored"
             )
+        }
+    }
+
+    private static func faultsBeforePublishingCorruptedTransmitDescriptors() {
+        for corruptedAddress in [
+            UInt32(0xdead_0000),
+            UInt32(0x0013_0004),
+            UInt32(0x0012_0000),
+        ] {
+            let fixture = GEMFixture()
+            var device = fixture.makeDevice()
+            expect(device.initialize() == .ready, "corrupt TX fixture init failed")
+            fixture.hardware.events.removeAll(keepingCapacity: true)
+            fixture.dma.cleanCalls.removeAll(keepingCapacity: true)
+            write32(corruptedAddress, to: fixture.transmitDescriptors.pointer)
+            let frame = [UInt8](repeating: 0xa5, count: 60)
+
+            expect(
+                frame.withUnsafeBytes { device.transmit($0) } == .deviceFault,
+                "a corrupted TX descriptor DMA source address was published"
+            )
+            expect(
+                fixture.dma.cleanCalls.isEmpty
+                    && !fixture.hardware.events.contains("copyIntoDMA")
+                    && !fixture.hardware.events.contains("descriptorStore")
+                    && !fixture.hardware.events.contains("startTransmit")
+                    && device.linkState == .faulted,
+                "corrupted TX DMA ownership was exposed before device shutdown"
+            )
+        }
+
+        for corruptedStatus in [
+            UInt32(1 << 31 | 1 << 30),
+            UInt32(1 << 31 | 1 << 24),
+            UInt32(1 << 31 | 1 << 26),
+            UInt32(1 << 31 | 64),
+            UInt32(1 << 31 | 1 << 15 | 8),
+        ] {
+            let fixture = GEMFixture()
+            var device = fixture.makeDevice()
+            expect(device.initialize() == .ready, "TX status fixture init failed")
+            fixture.hardware.events.removeAll(keepingCapacity: true)
+            write32(corruptedStatus, to: fixture.transmitDescriptors.pointer + 4)
+            let frame = [UInt8](repeating: 0xa5, count: 60)
+
+            expect(
+                frame.withUnsafeBytes { device.transmit($0) } == .deviceFault,
+                "corrupted TX wrap, completion error, or stale frame control was accepted"
+            )
+            expect(
+                !fixture.hardware.events.contains("copyIntoDMA")
+                    && !fixture.hardware.events.contains("descriptorStore")
+                    && !fixture.hardware.events.contains("startTransmit"),
+                "corrupted TX descriptor control reached hardware ownership"
+            )
+        }
+
+        do {
+            let fixture = GEMFixture()
+            var device = fixture.makeDevice()
+            expect(device.initialize() == .ready, "TX wrap fixture init failed")
+            let frame = [UInt8](repeating: 0xa5, count: 60)
+            expect(
+                frame.withUnsafeBytes { device.transmit($0) } == .sent,
+                "valid first TX descriptor did not advance to ring wrap"
+            )
+            fixture.hardware.events.removeAll(keepingCapacity: true)
+            write32(1 << 31, to: fixture.transmitDescriptors.pointer + 12)
+
+            expect(
+                frame.withUnsafeBytes { device.transmit($0) } == .deviceFault,
+                "the final TX descriptor was accepted without its mandatory wrap bit"
+            )
+            expect(
+                !fixture.hardware.events.contains("copyIntoDMA")
+                    && !fixture.hardware.events.contains("startTransmit"),
+                "a broken TX ring wrap was published to hardware"
+            )
+        }
+
+        do {
+            let fixture = GEMFixture()
+            var device = fixture.makeDevice()
+            expect(device.initialize() == .ready, "TX mutation fixture init failed")
+            fixture.hardware.events.removeAll(keepingCapacity: true)
+            fixture.dma.corruptDescriptorOnClean = (
+                address: fixture.transmitDescriptors.address,
+                value: 0xdead_0000
+            )
+            let frame = [UInt8](repeating: 0xa5, count: 60)
+
+            expect(
+                frame.withUnsafeBytes { device.transmit($0) } == .deviceFault,
+                "TX descriptor mutation during cache clean was published"
+            )
+            expect(
+                fixture.hardware.events.contains("copyIntoDMA")
+                    && fixture.hardware.events.contains("clean")
+                    && !fixture.hardware.events.contains("descriptorStore")
+                    && !fixture.hardware.events.contains("startTransmit"),
+                "TX DMA source changed before ownership publication"
+            )
+        }
+
+        do {
+            let fixture = GEMFixture()
+            var device = fixture.makeDevice()
+            expect(device.initialize() == .ready, "TX reuse fixture init failed")
+            let frame = [UInt8](repeating: 0xa5, count: 60)
+            for _ in 0..<5 {
+                expect(
+                    frame.withUnsafeBytes { device.transmit($0) } == .sent,
+                    "a valid completed TX descriptor failed ring-wrap reuse"
+                )
+            }
         }
     }
 
