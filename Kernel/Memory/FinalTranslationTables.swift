@@ -412,6 +412,11 @@ enum FinalTranslationTableBuilder {
     ) -> FinalTranslationTableBuildResult {
         pool.reset()
         guard validate(layout: layout),
+              userAccessibleMemoryIsIsolated(
+                  availablePhysicalMemory: availablePhysicalMemory,
+                  layout: layout,
+                  tablePool: pool.physicalRange
+              ),
               nonCacheableDataIsUniquelyMapped(
                   availablePhysicalMemory: availablePhysicalMemory,
                   layout: layout
@@ -603,6 +608,137 @@ enum FinalTranslationTableBuilder {
             index += 1
         }
         return true
+    }
+
+    /// User permissions are attached to virtual descriptors, not physical
+    /// pages. Distinct virtual addresses can therefore silently expose kernel
+    /// text, device registers, translation tables, or allocatable RAM through
+    /// an EL0 alias even though the ordinary mapping-conflict checks succeed.
+    /// Read-only user image sections may retain their intentional privileged
+    /// read-only identity aliases, and stack pages may retain their privileged
+    /// kernel-data identity aliases; no other protection boundary is widened.
+    private static func userAccessibleMemoryIsIsolated(
+        availablePhysicalMemory: PhysicalMemoryMap,
+        layout: FinalAddressSpaceLayout,
+        tablePool: PhysicalPageRange
+    ) -> Bool {
+        if layout.kind == .kernel {
+            return layout.userText == nil
+                && layout.userReadOnlyData == nil
+                && layout.userStacks.count == 0
+        }
+
+        if let userText = layout.userText,
+           !userRegionHasSafePhysicalBacking(
+               userText,
+               availablePhysicalMemory: availablePhysicalMemory,
+               layout: layout,
+               tablePool: tablePool
+           ) {
+            return false
+        }
+        if let userReadOnly = layout.userReadOnlyData {
+            guard userRegionHasSafePhysicalBacking(
+                      userReadOnly,
+                      availablePhysicalMemory: availablePhysicalMemory,
+                      layout: layout,
+                      tablePool: tablePool
+                  ),
+                  !physicallyOverlaps(userReadOnly, layout.userText)
+            else {
+                return false
+            }
+        }
+
+        var stackIndex = 0
+        while stackIndex < layout.userStacks.count {
+            let stack = layout.userStacks[stackIndex]
+            guard userRegionHasSafePhysicalBacking(
+                      stack,
+                      availablePhysicalMemory: availablePhysicalMemory,
+                      layout: layout,
+                      tablePool: tablePool
+                  ),
+                  !physicallyOverlaps(stack, layout.userText),
+                  !physicallyOverlaps(stack, layout.userReadOnlyData)
+            else {
+                return false
+            }
+
+            var previousStackIndex = 0
+            while previousStackIndex < stackIndex {
+                if physicalRegionsOverlap(
+                    stack,
+                    layout.userStacks[previousStackIndex]
+                ) {
+                    return false
+                }
+                previousStackIndex += 1
+            }
+            stackIndex += 1
+        }
+        return true
+    }
+
+    private static func userRegionHasSafePhysicalBacking(
+        _ region: FinalMappingRegion,
+        availablePhysicalMemory: PhysicalMemoryMap,
+        layout: FinalAddressSpaceLayout,
+        tablePool: PhysicalPageRange
+    ) -> Bool {
+        guard !physicallyOverlaps(region, layout.kernelText),
+              !physicalMappingOverlapsRange(region, tablePool)
+        else {
+            return false
+        }
+
+        var index = 0
+        while index < layout.kernelReadOnlyDataRegions.count {
+            if region.role == .userData,
+               physicalRegionsOverlap(
+                   region,
+                   layout.kernelReadOnlyDataRegions[index]
+               ) {
+                return false
+            }
+            index += 1
+        }
+
+        index = 0
+        while index < layout.kernelDataRegions.count {
+            if region.role != .userData,
+               physicalRegionsOverlap(region, layout.kernelDataRegions[index]) {
+                return false
+            }
+            index += 1
+        }
+
+        index = 0
+        while index < layout.mmioRegions.count {
+            if physicalRegionsOverlap(region, layout.mmioRegions[index]) {
+                return false
+            }
+            index += 1
+        }
+
+        index = 0
+        while index < availablePhysicalMemory.count {
+            guard let freeRange = availablePhysicalMemory.range(at: index),
+                  !physicalMappingOverlapsRange(region, freeRange)
+            else {
+                return false
+            }
+            index += 1
+        }
+        return true
+    }
+
+    private static func physicalMappingOverlapsRange(
+        _ region: FinalMappingRegion,
+        _ range: PhysicalPageRange
+    ) -> Bool {
+        region.physicalBaseAddress < range.endAddress
+            && range.baseAddress < region.physicalBaseAddress + region.byteCount
     }
 
     /// Normal Non-Cacheable and Normal Write-Back aliases to one physical page

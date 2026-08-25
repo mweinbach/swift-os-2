@@ -7,9 +7,10 @@ struct RuntimeMemoryIntegrationTests {
         testEL0StackBackingIsScrubbedExactly()
         testEL0StackScrubRejectsMalformedPairsBeforeWriting()
         testFinalTablesUseBlocksAndExactPermissions()
+        testEL0PhysicalPagesCannotAliasPrivilegedMemory()
         testDriverMappingsRequireReservedRAM()
         testFinalTableFailuresAreResettable()
-        print("runtime memory integration host tests: 8 groups passed")
+        print("runtime memory integration host tests: 9 groups passed")
     }
 
     private static func testFirmwareMemorySanitizationAtEightGiBScale() {
@@ -570,6 +571,186 @@ struct RuntimeMemoryIntegrationTests {
                                     expect(
                                         directLevel == .level2,
                                         "aligned RAM did not use L2 block"
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static func testEL0PhysicalPagesCannotAliasPrivilegedMemory() {
+        let safeStack = FinalMappingRegion(
+            virtualBaseAddress: 0x40_1000_0000,
+            physicalBaseAddress: 0x28_0000,
+            pageCount: 1,
+            role: .userData
+        )!
+        let userText = FinalMappingRegion(
+            virtualBaseAddress: 0x40_0000_0000,
+            physicalBaseAddress: 0x26_0000,
+            pageCount: 1,
+            role: .userText
+        )!
+        let userReadOnly = FinalMappingRegion(
+            virtualBaseAddress: 0x40_0000_1000,
+            physicalBaseAddress: 0x27_0000,
+            pageCount: 1,
+            role: .userReadOnlyData
+        )!
+
+        let unsafeStackBackings: [(UInt64, String)] = [
+            (0x20_0000, "EL0 stack aliased privileged kernel text"),
+            (0x21_0000, "EL0 stack aliased privileged read-only data"),
+            (0x23_0000, "EL0 stack aliased device MMIO"),
+            (0x24_0000, "EL0 stack exposed translation-table pages"),
+            (0x25_0000, "EL0 stack remained allocatable as free RAM"),
+            (0x26_0000, "EL0 stack made executable user text writable"),
+            (0x27_0000, "EL0 stack made user read-only data writable"),
+        ]
+        for (physicalAddress, message) in unsafeStackBackings {
+            let unsafeStack = FinalMappingRegion(
+                virtualBaseAddress: safeStack.virtualBaseAddress,
+                physicalBaseAddress: physicalAddress,
+                pageCount: 1,
+                role: .userData
+            )!
+            assertUnsafeUserLayoutRejected(
+                userText: userText,
+                userReadOnlyData: userReadOnly,
+                userStacks: [unsafeStack],
+                message: message
+            )
+        }
+
+        let duplicateStack = FinalMappingRegion(
+            virtualBaseAddress: 0x40_2000_0000,
+            physicalBaseAddress: safeStack.physicalBaseAddress,
+            pageCount: 1,
+            role: .userData
+        )!
+        assertUnsafeUserLayoutRejected(
+            userText: userText,
+            userReadOnlyData: userReadOnly,
+            userStacks: [safeStack, duplicateStack],
+            message: "two EL0 threads shared writable physical stack pages"
+        )
+
+        assertUnsafeUserLayoutRejected(
+            userText: FinalMappingRegion(
+                virtualBaseAddress: userText.virtualBaseAddress,
+                physicalBaseAddress: 0x22_0000,
+                pageCount: 1,
+                role: .userText
+            )!,
+            userReadOnlyData: userReadOnly,
+            userStacks: [safeStack],
+            message: "executable EL0 text exposed writable kernel data"
+        )
+        assertUnsafeUserLayoutRejected(
+            userText: userText,
+            userReadOnlyData: FinalMappingRegion(
+                virtualBaseAddress: userReadOnly.virtualBaseAddress,
+                physicalBaseAddress: 0x22_0000,
+                pageCount: 1,
+                role: .userReadOnlyData
+            )!,
+            userStacks: [safeStack],
+            message: "EL0 read-only data disclosed privileged kernel memory"
+        )
+        assertUnsafeUserLayoutRejected(
+            kind: .kernel,
+            userText: userText,
+            userReadOnlyData: userReadOnly,
+            userStacks: [safeStack],
+            message: "kernel-only address space contained EL0-accessible pages"
+        )
+    }
+
+    private static func assertUnsafeUserLayoutRejected(
+        kind: AddressSpaceKind = .user,
+        userText: FinalMappingRegion,
+        userReadOnlyData: FinalMappingRegion,
+        userStacks: [FinalMappingRegion],
+        message: String
+    ) {
+        let kernelText = FinalMappingRegion(
+            virtualBaseAddress: 0x20_0000,
+            physicalBaseAddress: 0x20_0000,
+            pageCount: 1,
+            role: .kernelText
+        )!
+        let kernelReadOnly = [FinalMappingRegion(
+            virtualBaseAddress: 0x21_0000,
+            physicalBaseAddress: 0x21_0000,
+            pageCount: 1,
+            role: .kernelReadOnlyData
+        )!]
+        let kernelData = [FinalMappingRegion(
+            virtualBaseAddress: 0x22_0000,
+            physicalBaseAddress: 0x22_0000,
+            pageCount: 1,
+            role: .kernelData
+        )!]
+        let mmio = [FinalMappingRegion(
+            virtualBaseAddress: 0x23_0000,
+            physicalBaseAddress: 0x23_0000,
+            pageCount: 1,
+            role: .device
+        )!]
+        let guards: [FinalGuardRegion] = []
+        var freeStorage = Array(repeating: PhysicalPageRange.empty, count: 2)
+
+        freeStorage.withUnsafeMutableBufferPointer { freeBuffer in
+            var freeMemory = PhysicalMemoryMap(storage: freeBuffer)
+            expect(
+                freeMemory.addDeviceTreeMemory(
+                    baseAddress: 0x25_0000,
+                    length: 0x1000
+                ),
+                "EL0 physical-isolation free-memory fixture"
+            )
+            withTableStorage(pageCount: 8) { entries in
+                var pool = FinalTranslationTablePagePool(
+                    physicalBaseAddress: 0x24_0000,
+                    pageCount: 8,
+                    mappedEntries: entries
+                )!
+                kernelReadOnly.withUnsafeBufferPointer { readOnlyBuffer in
+                    kernelData.withUnsafeBufferPointer { dataBuffer in
+                        userStacks.withUnsafeBufferPointer { stackBuffer in
+                            mmio.withUnsafeBufferPointer { mmioBuffer in
+                                guards.withUnsafeBufferPointer { guardBuffer in
+                                    let layout = FinalAddressSpaceLayout(
+                                        kind: kind,
+                                        identifier: kind == .kernel
+                                            ? .kernel
+                                            : AddressSpaceIdentifier(
+                                                value: 1,
+                                                generation: 0
+                                            ),
+                                        kernelText: kernelText,
+                                        kernelReadOnlyDataRegions: readOnlyBuffer,
+                                        kernelDataRegions: dataBuffer,
+                                        userText: userText,
+                                        userReadOnlyData: userReadOnlyData,
+                                        userStacks: stackBuffer,
+                                        mmioRegions: mmioBuffer,
+                                        guardRegions: guardBuffer
+                                    )
+                                    expect(
+                                        FinalTranslationTableBuilder.build(
+                                            availablePhysicalMemory: freeMemory,
+                                            layout: layout,
+                                            pool: &pool
+                                        ) == .failed(.invalidLayout),
+                                        message
+                                    )
+                                    expect(
+                                        pool.usedPageCount == 0,
+                                        "rejected EL0 layout retained table pages"
                                     )
                                 }
                             }
