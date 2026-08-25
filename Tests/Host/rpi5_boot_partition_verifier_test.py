@@ -264,6 +264,55 @@ def corrupt_kernel(image: Path, boot_start: int) -> None:
         target.write(bytes([original[0] ^ 0xFF]))
 
 
+def corrupt_d0_overlay(image: Path, boot_start: int) -> None:
+    with image.open("rb") as source:
+        source.seek(boot_start * 512)
+        boot = source.read(512)
+        partition = {
+            "start_block": boot_start,
+            "block_count": struct.unpack_from("<I", boot, 32)[0],
+        }
+        reader = media.FAT32Reader(
+            source,
+            partition,
+            canonical_hidden_sectors=True,
+        )
+        overlay_directory = next(
+            (
+                entry
+                for entry in reader._directory_entries(reader.root_cluster)
+                if entry.name == "overlays" and entry.is_directory
+            ),
+            None,
+        )
+        require(overlay_directory is not None,
+                "BCM2712 D0 fixture overlay directory is missing")
+        d0_overlay = next(
+            (
+                entry
+                for entry in reader._directory_entries(
+                    overlay_directory.first_cluster
+                )
+                if entry.name == "bcm2712d0.dtbo" and not entry.is_directory
+            ),
+            None,
+        )
+        require(d0_overlay is not None and d0_overlay.byte_count > 4,
+                "BCM2712 D0 fixture overlay is missing or truncated")
+        overlay_offset = cluster_offsets(
+            image,
+            boot_start,
+            d0_overlay.first_cluster,
+        )[0] + 4
+
+    with image.open("r+b") as target:
+        target.seek(overlay_offset)
+        original = target.read(1)
+        require(len(original) == 1, "BCM2712 D0 fixture overlay is truncated")
+        target.seek(overlay_offset)
+        target.write(bytes([original[0] ^ 0xFF]))
+
+
 def omit_manifest_entry(
     image: Path,
     boot_start: int,
@@ -599,6 +648,14 @@ def main() -> int:
             "trusted manifest was not checked against both slots",
         )
         slot_b_start, _ = boot_extent(pristine, "b")
+        d0_relative = media.RPI5_BCM2712D0_OVERLAY_PATH
+        d0_digest = hashlib.sha256((package / d0_relative).read_bytes()).hexdigest()
+        for slot in ("A", "B"):
+            require(
+                report["boot_slots"][slot]["required_files"]
+                    [d0_relative]["sha256"] == d0_digest,
+                f"slot {slot} did not verify the pinned BCM2712 D0 overlay",
+            )
         require(
             report["boot_slots"]["A"]["fat32"]["hidden_sectors"]
                 == boot_start
@@ -725,6 +782,23 @@ def main() -> int:
             "whole-media verification accepted a manifest without its kernel",
         )
 
+        for slot, slot_start in (("A", boot_start), ("B", slot_b_start)):
+            missing_d0_overlay = root / f"manifest-without-d0-slot-{slot}.img"
+            shutil.copyfile(pristine, missing_d0_overlay)
+            omit_manifest_entry(missing_d0_overlay, slot_start, d0_relative)
+            if slot == "B":
+                known_good_slot = verify(missing_d0_overlay, slot="a")
+                require(
+                    known_good_slot["selected_slots"] == ["A"],
+                    "slot A diagnostics unexpectedly traversed the damaged peer",
+                )
+            error = verify(missing_d0_overlay, should_succeed=False)
+            require(
+                "required BCM2712 D0 firmware overlay" in error
+                    and d0_relative in error,
+                f"slot {slot} accepted a manifest without its D0 overlay",
+            )
+
         missing_rescue_source = root / "manifest-without-rescue-source.img"
         shutil.copyfile(pristine, missing_rescue_source)
         omit_manifest_entry(
@@ -836,6 +910,20 @@ def main() -> int:
             "slot B corruption passed whole-media verification",
         )
 
+        corrupt_d0_b = root / "corrupt-d0-slot-b.img"
+        shutil.copyfile(pristine, corrupt_d0_b)
+        corrupt_d0_overlay(corrupt_d0_b, slot_b_start)
+        intact_d0_slot = verify(corrupt_d0_b, slot="a")
+        require(
+            intact_d0_slot["selected_slots"] == ["A"],
+            "slot A diagnostics unexpectedly rejected its intact D0 overlay",
+        )
+        error = verify(corrupt_d0_b, should_succeed=False)
+        require(
+            "required-file checksum mismatch: " + d0_relative in error,
+            "slot B BCM2712 D0 overlay corruption passed whole-media verification",
+        )
+
         wrong_manifest = root / "wrong-SHA256SUMS"
         wrong_manifest.write_bytes(b"not the trusted manifest\n")
         error = verify(
@@ -855,7 +943,7 @@ def main() -> int:
             "boot verifier did not explicitly refuse legacy A/B media",
         )
 
-    print("Raspberry Pi 5 boot partition verifier: 19 groups passed")
+    print("Raspberry Pi 5 boot partition verifier: 22 groups passed")
     return 0
 
 

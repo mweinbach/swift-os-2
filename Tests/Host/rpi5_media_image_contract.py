@@ -690,6 +690,48 @@ def main() -> int:
             mutate_kernel=True,
         )
 
+        # The Pi 5 EEPROM can require this overlay before invoking the kernel,
+        # even when config.txt does not explicitly request it. A self-consistent
+        # old package without it must not create a newly bootable A/B image.
+        d0_relative = "overlays/bcm2712d0.dtbo"
+        missing_d0_package = root / "missing-d0-overlay"
+        shutil.copytree(package, missing_d0_package)
+        (missing_d0_package / d0_relative).unlink()
+        d0_manifest = missing_d0_package / "SHA256SUMS"
+        retained_manifest_lines = [
+            line
+            for line in d0_manifest.read_text(encoding="utf-8").splitlines()
+            if line.split("  ", 1)[1] != d0_relative
+        ]
+        d0_manifest.write_text(
+            "\n".join(retained_manifest_lines) + "\n",
+            encoding="utf-8",
+        )
+        require_build_rejected(
+            missing_d0_package,
+            root / "missing-d0-overlay.img",
+            "boot package lacks required BCM2712 D0 firmware overlay",
+        )
+
+        empty_d0_package = root / "empty-d0-overlay"
+        shutil.copytree(package, empty_d0_package)
+        replace_hashed_package_file(empty_d0_package, d0_relative, b"")
+        require_build_rejected(
+            empty_d0_package,
+            root / "empty-d0-overlay.img",
+            "boot package has an empty BCM2712 D0 firmware overlay",
+        )
+
+        corrupt_d0_package = root / "corrupt-d0-overlay"
+        shutil.copytree(package, corrupt_d0_package)
+        corrupt_d0_overlay = corrupt_d0_package / d0_relative
+        corrupt_d0_overlay.write_bytes(corrupt_d0_overlay.read_bytes() + b"!")
+        require_build_rejected(
+            corrupt_d0_package,
+            root / "corrupt-d0-overlay.img",
+            "boot package checksum mismatch: overlays/bcm2712d0.dtbo",
+        )
+
         # A checksum only proves package integrity, not that it is safe for
         # the Pi's independent SPI EEPROM rollback domain. Both the payload
         # and immutable factory rescue must keep EEPROM updates disabled.
@@ -965,6 +1007,10 @@ def main() -> int:
             "bcm2712-rpi-5-b.dtb": package / "bcm2712-rpi-5-b.dtb",
             "overlays/dwc2.dtbo": package / "overlays/dwc2.dtbo",
         }
+        require(
+            set(rescue["files"]) == set(rescue_sources),
+            "revision-three selector rescue membership changed",
+        )
         for name, path in rescue_sources.items():
             require(
                 rescue["files"][name]["sha256"]
@@ -1051,6 +1097,13 @@ def main() -> int:
                 == report["boot_slots"]["B"]["files"],
             "fresh A/B slots do not contain the same release",
         )
+        d0_digest = hashlib.sha256((package / d0_relative).read_bytes()).hexdigest()
+        for slot in ("A", "B"):
+            require(
+                report["boot_slots"][slot]["files"][d0_relative]["sha256"]
+                    == d0_digest,
+                f"slot {slot} does not contain the pinned BCM2712 D0 overlay",
+            )
         require(
             report["boot_slots"]["A"]["image_sha256"] == slot_a_raw_digest
                 and report["boot_slots"]["B"]["image_sha256"]

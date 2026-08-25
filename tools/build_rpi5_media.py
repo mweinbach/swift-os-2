@@ -64,6 +64,7 @@ MAXIMUM_BOOT_FILE_COUNT = 4_096
 MAXIMUM_BOOT_FILE_BYTES = 512 * 1_024 * 1_024
 MAXIMUM_TOTAL_BOOT_FILE_BYTES = 512 * 1_024 * 1_024
 MAXIMUM_BOOT_MANIFEST_BYTES = 1 * 1_024 * 1_024
+RPI5_BCM2712D0_OVERLAY_PATH = "overlays/bcm2712d0.dtbo"
 AB_SLOT_VOLUME_ID = 0x5357_4142
 AB_SLOT_VOLUME_LABEL = b"SWIFTOS-AB "
 # Revision three records location-neutral slot digests while requiring each
@@ -1736,6 +1737,17 @@ def package_files(package: Path) -> dict[str, bytes]:
         raise MediaError("boot package has too many files")
     if set(expected) != actual_hashed:
         raise MediaError("boot package checksum membership changed")
+    d0_overlay = files.get(RPI5_BCM2712D0_OVERLAY_PATH)
+    if d0_overlay is None:
+        raise MediaError(
+            "boot package lacks required BCM2712 D0 firmware overlay: "
+            + RPI5_BCM2712D0_OVERLAY_PATH
+        )
+    if not d0_overlay:
+        raise MediaError(
+            "boot package has an empty BCM2712 D0 firmware overlay: "
+            + RPI5_BCM2712D0_OVERLAY_PATH
+        )
     validate_boot_package_eeprom_policy(files)
     return files
 
@@ -2641,11 +2653,24 @@ def verify_fat32_boot_manifest(
     if expected_manifest is not None and manifest != expected_manifest:
         raise MediaError("FAT32 SHA256SUMS differs from the expected manifest")
     expected = parse_sha256sums(manifest)
+    if (
+        canonical_hidden_sectors
+        and RPI5_BCM2712D0_OVERLAY_PATH not in expected
+    ):
+        raise MediaError(
+            "FAT32 SHA256SUMS omits required BCM2712 D0 firmware overlay: "
+            + RPI5_BCM2712D0_OVERLAY_PATH
+        )
     files = reader.files_at_paths(list(expected))
     for path, digest in expected.items():
         if sha256(files[path]) != digest:
             raise MediaError(f"FAT32 required-file checksum mismatch: {path}")
     if canonical_hidden_sectors:
+        if not files[RPI5_BCM2712D0_OVERLAY_PATH]:
+            raise MediaError(
+                "FAT32 required BCM2712 D0 firmware overlay is empty: "
+                + RPI5_BCM2712D0_OVERLAY_PATH
+            )
         # A self-consistent manifest only proves integrity. Revision-three
         # payloads must also preserve the independent SPI EEPROM safety
         # boundary on both ordinary and tryboot paths. Missing configurations
