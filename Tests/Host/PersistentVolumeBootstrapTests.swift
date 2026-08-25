@@ -5,9 +5,10 @@ struct PersistentVolumeBootstrapTests {
     static func main() {
         initializesOnlyBlankOuterVolumes()
         initializesAndRemountsSwiftFS()
+        refusesToFormatBlankSwiftFSWhenReadOnly()
         refusesNonblankUnknownMedia()
         preservesCorruptKnownMedia()
-        print("persistent volume bootstrap host tests: 4 groups passed")
+        print("persistent volume bootstrap host tests: 5 groups passed")
     }
 
     private static func initializesOnlyBlankOuterVolumes() {
@@ -58,6 +59,23 @@ struct PersistentVolumeBootstrapTests {
                 )
             else { fail("SwiftFS volume did not remount") }
         }
+    }
+
+    private static func refusesToFormatBlankSwiftFSWhenReadOnly() {
+        let device = MemoryBlockDevice(blockCount: 80)
+        let before = device.bytes
+        withScratch { scratch in
+            guard case .failure(.mount(.noValidSuperblock)) =
+                SwiftFSPersistentVolumeBootstrap.openOrFormatBlank(
+                    device,
+                    volumeIdentifier: volume(45),
+                    nodeCapacity: 8,
+                    accessMode: .readOnly,
+                    scratch: scratch
+                )
+            else { fail("read-only mount formatted an empty SwiftFS volume") }
+        }
+        expect(device.bytes == before, "read-only bootstrap modified blank media")
     }
 
     private static func refusesNonblankUnknownMedia() {

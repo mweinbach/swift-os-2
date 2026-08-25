@@ -52,7 +52,9 @@ enum SwiftFSPersistentVolumeBootstrap {
             scratch: scratch
         ) {
         case .blank:
-            break
+            guard accessMode == .readWrite else {
+                return .failure(.mount(.noValidSuperblock))
+            }
         case .containsData:
             return .failure(.nonblankMediaWithoutValidSuperblock)
         case .invalidScratch:

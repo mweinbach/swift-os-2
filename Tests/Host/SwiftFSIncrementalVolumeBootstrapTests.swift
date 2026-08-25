@@ -88,7 +88,8 @@ struct SwiftFSIncrementalVolumeBootstrapTests {
         boundsEveryCooperativeStepAndRemounts()
         preservesCorruptNonblankMedia()
         fallsBackFromTheNewestTornSnapshot()
-        print("incremental SwiftFS bootstrap host tests: 3 groups passed")
+        refusesToFormatBlankMediaWhenReadOnly()
+        print("incremental SwiftFS bootstrap host tests: 4 groups passed")
     }
 
     private static func boundsEveryCooperativeStepAndRemounts() {
@@ -213,6 +214,28 @@ struct SwiftFSIncrementalVolumeBootstrapTests {
             else { fail("older valid snapshot did not mount") }
             expect(device.writeCount == 0, "fallback mount rewrote media")
         }
+    }
+
+    private static func refusesToFormatBlankMediaWhenReadOnly() {
+        let device = Device(blockCount: 80)
+        let before = device.bytes
+        withScratch { scratch in
+            var bootstrap = Bootstrap(
+                device: device,
+                volumeIdentifier: volume(74),
+                nodeCapacity: 8,
+                accessMode: .readOnly,
+                scratch: scratch
+            )
+            expect(
+                requireFailure(&bootstrap, device: device)
+                    == .mount(.noValidSuperblock),
+                "read-only cooperative bootstrap formatted blank media"
+            )
+        }
+        expect(device.bytes == before, "read-only cooperative bootstrap changed media")
+        expect(device.writeCount == 0, "read-only bootstrap issued a block write")
+        expect(device.synchronizeCount == 0, "read-only bootstrap synchronized media")
     }
 
     private static func installSecondEmptySnapshot(

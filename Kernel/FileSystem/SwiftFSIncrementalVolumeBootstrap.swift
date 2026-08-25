@@ -280,6 +280,9 @@ struct SwiftFSIncrementalVolumeBootstrap<Device: BlockDevice> {
             guard mediaPrefixIsBlank else {
                 return fail(.nonblankMediaWithoutValidSuperblock)
             }
+            guard accessMode == .readWrite else {
+                return failMount(.noValidSuperblock)
+            }
             phase = .prepareFormat
             return .advanced
         }
