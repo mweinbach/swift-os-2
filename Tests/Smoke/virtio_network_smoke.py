@@ -37,6 +37,14 @@ ECHO_IDENTIFIER = 0x534F
 UDP_ECHO_PORT = 7
 UDP_HOST_PORT = 43434
 UDP_ECHO_PAYLOAD = bytes(range(256)) * 2
+TCP_ECHO_PORT = 7
+TCP_HOST_PORT = 43435
+TCP_HOST_INITIAL_SEQUENCE = 0xFFFFFF80
+TCP_ECHO_PAYLOAD = bytes(reversed(range(256))) * 2
+TCP_FLAG_FIN = 0x01
+TCP_FLAG_SYN = 0x02
+TCP_FLAG_PUSH = 0x08
+TCP_FLAG_ACKNOWLEDGEMENT = 0x10
 PERSISTENCE_DELAY_SECONDS = 0.15
 
 
@@ -94,6 +102,42 @@ def udp_datagram(
     return datagram[:6] + struct.pack("!H", checksum) + datagram[8:]
 
 
+def tcp_segment(
+    source_ipv4: bytes,
+    destination_ipv4: bytes,
+    source_port: int,
+    destination_port: int,
+    sequence_number: int,
+    acknowledgement_number: int,
+    flags: int,
+    payload: bytes = b"",
+    options: bytes = b"",
+) -> bytes:
+    if len(options) % 4 != 0:
+        raise AssertionError("TCP option bytes are not four-byte aligned")
+    header_byte_count = 20 + len(options)
+    segment = struct.pack(
+        "!HHIIBBHHH",
+        source_port,
+        destination_port,
+        sequence_number & 0xFFFFFFFF,
+        acknowledgement_number & 0xFFFFFFFF,
+        (header_byte_count // 4) << 4,
+        flags,
+        512,
+        0,
+        0,
+    ) + options + payload
+    pseudo_header = source_ipv4 + destination_ipv4 + struct.pack(
+        "!BBH",
+        0,
+        6,
+        len(segment),
+    )
+    checksum = internet_checksum(pseudo_header + segment)
+    return segment[:16] + struct.pack("!H", checksum) + segment[18:]
+
+
 def dhcp_options(payload: bytes) -> dict[int, bytes]:
     if len(payload) < 240 or payload[236:240] != DHCP_COOKIE:
         raise AssertionError("guest DHCP packet has an invalid fixed header")
@@ -136,6 +180,11 @@ class RawEthernetPeer:
         self.renewal_request_count = 0
         self.arp_reply_count = 0
         self.udp_echo_count = 0
+        self.tcp_phase = "idle"
+        self.tcp_guest_next_sequence: int | None = None
+        self.tcp_host_next_sequence = TCP_HOST_INITIAL_SEQUENCE
+        self.tcp_echo_count = 0
+        self.tcp_closed = False
         self.echo_replies: list[int] = []
         self.next_echo_at: float | None = None
         self.next_echo_sequence: int | None = None
@@ -223,6 +272,13 @@ class RawEthernetPeer:
                 destination_ipv4,
                 payload,
             )
+        elif packet[9] == 6:
+            self.handle_tcp_segment(
+                destination_mac,
+                source_ipv4,
+                destination_ipv4,
+                payload,
+            )
 
     def handle_udp_frame(
         self,
@@ -273,6 +329,169 @@ class RawEthernetPeer:
                 )
             self.udp_echo_count += 1
             self.complete_if_ready()
+
+    def handle_tcp_segment(
+        self,
+        destination_mac: bytes,
+        source_ipv4: bytes,
+        destination_ipv4: bytes,
+        segment: bytes,
+    ) -> None:
+        if len(segment) < 20:
+            raise AssertionError("guest emitted a truncated TCP segment")
+        (
+            source_port,
+            destination_port,
+            sequence,
+            acknowledgement,
+            data_offset,
+            flags,
+            window,
+            _,
+            urgent_pointer,
+        ) = struct.unpack_from("!HHIIBBHHH", segment)
+        header_byte_count = (data_offset >> 4) * 4
+        if header_byte_count < 20 or header_byte_count > len(segment):
+            raise AssertionError("guest emitted an invalid TCP header length")
+        pseudo_header = source_ipv4 + destination_ipv4 + struct.pack(
+            "!BBH",
+            0,
+            6,
+            len(segment),
+        )
+        if internet_checksum(pseudo_header + segment) != 0:
+            raise AssertionError("guest emitted an invalid TCP pseudo-header checksum")
+        if (
+            destination_mac != HOST_MAC
+            or source_ipv4 != GUEST_IPV4
+            or destination_ipv4 != HOST_IPV4
+            or source_port != TCP_ECHO_PORT
+            or destination_port != TCP_HOST_PORT
+            or window != 512
+            or urgent_pointer != 0
+        ):
+            raise AssertionError("guest TCP segment has an invalid peer or receive window")
+
+        options = segment[20:header_byte_count]
+        payload = segment[header_byte_count:]
+        if self.tcp_phase == "syn_sent":
+            if (
+                flags != TCP_FLAG_SYN | TCP_FLAG_ACKNOWLEDGEMENT
+                or acknowledgement != self.tcp_host_next_sequence
+                or options != bytes((2, 4, 2, 0))
+                or payload
+            ):
+                raise AssertionError("guest TCP SYN-ACK has invalid flags, ACK, or MSS")
+            self.tcp_guest_next_sequence = (sequence + 1) & 0xFFFFFFFF
+            self.tcp_phase = "established"
+            self.send_tcp_segment(
+                sequence=self.tcp_host_next_sequence,
+                acknowledgement=self.tcp_guest_next_sequence,
+                flags=TCP_FLAG_ACKNOWLEDGEMENT,
+            )
+            self.tcp_phase = "data_sent"
+            self.send_tcp_segment(
+                sequence=self.tcp_host_next_sequence,
+                acknowledgement=self.tcp_guest_next_sequence,
+                flags=TCP_FLAG_ACKNOWLEDGEMENT | TCP_FLAG_PUSH,
+                payload=TCP_ECHO_PAYLOAD,
+            )
+            self.tcp_host_next_sequence = (
+                self.tcp_host_next_sequence + len(TCP_ECHO_PAYLOAD)
+            ) & 0xFFFFFFFF
+            return
+
+        if self.tcp_phase == "data_sent":
+            if (
+                flags != TCP_FLAG_ACKNOWLEDGEMENT | TCP_FLAG_PUSH
+                or acknowledgement != self.tcp_host_next_sequence
+                or sequence != self.tcp_guest_next_sequence
+                or options
+                or payload != TCP_ECHO_PAYLOAD
+            ):
+                raise AssertionError(
+                    "guest TCP echo changed its 512-byte payload or rollover ACK"
+                )
+            self.tcp_echo_count += 1
+            self.tcp_guest_next_sequence = (
+                sequence + len(payload)
+            ) & 0xFFFFFFFF
+            self.tcp_phase = "fin_sent"
+            self.send_tcp_segment(
+                sequence=self.tcp_host_next_sequence,
+                acknowledgement=self.tcp_guest_next_sequence,
+                flags=TCP_FLAG_FIN | TCP_FLAG_ACKNOWLEDGEMENT,
+            )
+            self.tcp_host_next_sequence = (
+                self.tcp_host_next_sequence + 1
+            ) & 0xFFFFFFFF
+            return
+
+        if self.tcp_phase == "fin_sent":
+            if (
+                flags != TCP_FLAG_FIN | TCP_FLAG_ACKNOWLEDGEMENT
+                or acknowledgement != self.tcp_host_next_sequence
+                or sequence != self.tcp_guest_next_sequence
+                or options
+                or payload
+            ):
+                raise AssertionError("guest TCP FIN-ACK did not close the exact stream")
+            self.tcp_guest_next_sequence = (sequence + 1) & 0xFFFFFFFF
+            self.send_tcp_segment(
+                sequence=self.tcp_host_next_sequence,
+                acknowledgement=self.tcp_guest_next_sequence,
+                flags=TCP_FLAG_ACKNOWLEDGEMENT,
+            )
+            self.tcp_phase = "closed"
+            self.tcp_closed = True
+            self.complete_if_ready()
+            return
+
+        raise AssertionError(
+            f"guest emitted unexpected TCP flags 0x{flags:02x} in {self.tcp_phase}"
+        )
+
+    def send_tcp_segment(
+        self,
+        sequence: int,
+        acknowledgement: int,
+        flags: int,
+        payload: bytes = b"",
+        options: bytes = b"",
+    ) -> None:
+        segment = tcp_segment(
+            HOST_IPV4,
+            GUEST_IPV4,
+            TCP_HOST_PORT,
+            TCP_ECHO_PORT,
+            sequence,
+            acknowledgement,
+            flags,
+            payload,
+            options,
+        )
+        packet = ipv4_packet(
+            HOST_IPV4,
+            GUEST_IPV4,
+            protocol=6,
+            payload=segment,
+            identification=0x7000 | flags,
+        )
+        self.send(ethernet_frame(GUEST_MAC, ETHERTYPE_IPV4, packet))
+
+    def start_tcp_echo(self) -> None:
+        if self.tcp_phase != "idle":
+            raise AssertionError("TCP echo handshake started more than once")
+        self.tcp_phase = "syn_sent"
+        self.tcp_host_next_sequence = (
+            TCP_HOST_INITIAL_SEQUENCE + 1
+        ) & 0xFFFFFFFF
+        self.send_tcp_segment(
+            sequence=TCP_HOST_INITIAL_SEQUENCE,
+            acknowledgement=0,
+            flags=TCP_FLAG_SYN,
+            options=bytes((2, 4, 2, 0)),
+        )
 
     def handle_dhcp(
         self,
@@ -427,6 +646,7 @@ class RawEthernetPeer:
         self.arp_reply_count += 1
         self.send_udp_echo_probes()
         self.send_echo_request(sequence=1)
+        self.start_tcp_echo()
 
     def send_udp_echo_probes(self) -> None:
         off_subnet_ipv4 = bytes((10, 45, 0, 2))
@@ -532,7 +752,7 @@ class RawEthernetPeer:
         self.complete_if_ready()
 
     def complete_if_ready(self) -> None:
-        if self.udp_echo_count != 1:
+        if self.udp_echo_count != 1 or self.tcp_echo_count != 1 or not self.tcp_closed:
             return
         if self.require_lease_renewal:
             self.completed = (
@@ -699,6 +919,7 @@ def boot_with_raw_ethernet_peer(
                 f"DHCP discover={peer.discover_count}, request={peer.request_count}, "
                 f"renewals={peer.renewal_request_count}, "
                 f"ARP replies={peer.arp_reply_count}, UDP echoes={peer.udp_echo_count}, "
+                f"TCP phase={peer.tcp_phase}, TCP echoes={peer.tcp_echo_count}, "
                 f"ICMP replies={peer.echo_replies!r}\n"
                 + transcript.decode("utf-8", errors="replace")
             )
@@ -777,7 +998,7 @@ def main() -> int:
     cpu_configurations = ", ".join(str(count) for count in arguments.cpus)
     print(
         "VirtIO network smoke: deterministic DHCP, post-READY ARP, checked "
-        f"UDP echo and persistent ICMP ({cpu_configurations} CPUs), modern "
+        f"UDP/TCP echo and persistent ICMP ({cpu_configurations} CPUs), modern "
         "single-buffer RX, and "
         "a renewed two-second DHCP lease passed"
     )
