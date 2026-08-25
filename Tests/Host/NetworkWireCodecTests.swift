@@ -2,6 +2,7 @@
 struct NetworkWireCodecTests {
     static func main() {
         validatesAddressAndChecksumPrimitives()
+        preservesMonotonicDeadlinesAcrossCounterWrap()
         roundTripsEthernetIIFrames()
         validatesARPEthernetIPv4Packets()
         validatesIPv4HeadersAndPackets()
@@ -9,7 +10,7 @@ struct NetworkWireCodecTests {
         validatesICMPEchoMessages()
         composesACompleteEthernetIPv4UDPFrame()
         rejectsInvalidBoundsBeforeAccess()
-        print("network wire codecs: 8 groups passed")
+        print("network wire codecs: 9 groups passed")
     }
 
     private static func validatesAddressAndChecksumPrimitives() {
@@ -67,6 +68,43 @@ struct NetworkWireCodecTests {
                 "odd checksum segment boundary changed the result"
             )
         }
+    }
+
+    private static func preservesMonotonicDeadlinesAcrossCounterWrap() {
+        let start = UInt64.max - 4
+        let deadline = NetworkMonotonicTick.deadline(
+            after: 10,
+            startingAt: start
+        )
+        expect(deadline == 5, "monotonic deadline did not wrap")
+        expect(
+            !NetworkMonotonicTick.hasReached(deadline, nowTicks: UInt64.max),
+            "wrapped deadline fired before counter rollover"
+        )
+        expect(
+            !NetworkMonotonicTick.hasReached(deadline, nowTicks: 4),
+            "wrapped deadline fired before its post-rollover tick"
+        )
+        expect(
+            NetworkMonotonicTick.hasReached(deadline, nowTicks: 5),
+            "wrapped deadline did not fire exactly once due"
+        )
+        expect(
+            NetworkMonotonicTick.elapsed(since: start, nowTicks: 5) == 10,
+            "wrapped elapsed duration changed"
+        )
+        expect(
+            NetworkMonotonicTick.elapsed(
+                since: start,
+                nowTicks: start &- 1
+            ) == nil,
+            "future monotonic start was interpreted as elapsed time"
+        )
+        expect(
+            NetworkMonotonicTick.clampedInterval(UInt64.max)
+                == UInt64.max >> 1,
+            "monotonic deadline accepted an ambiguous half-range interval"
+        )
     }
 
     private static func roundTripsEthernetIIFrames() {
@@ -136,6 +174,24 @@ struct NetworkWireCodecTests {
             guard case .rejected(.frameTooLarge(maximum: 1_514, available: 1_515)) =
                     EthernetIIFrameDecoder.decode($0)
             else { fail("oversized non-VLAN Ethernet frame accepted") }
+        }
+        var multicastSource = output
+        multicastSource[6] |= 1
+        multicastSource.withUnsafeBytes {
+            guard case .rejected(.invalidSourceHardwareAddress) =
+                    EthernetIIFrameDecoder.decode($0)
+            else { fail("multicast Ethernet source address was accepted") }
+        }
+        var unspecifiedSource = output
+        var sourceIndex = 6
+        while sourceIndex < 12 {
+            unspecifiedSource[sourceIndex] = 0
+            sourceIndex += 1
+        }
+        unspecifiedSource.withUnsafeBytes {
+            guard case .rejected(.invalidSourceHardwareAddress) =
+                    EthernetIIFrameDecoder.decode($0)
+            else { fail("unspecified Ethernet source address was accepted") }
         }
         let oversizedPayload = [UInt8](repeating: 0, count: 1_501)
         var largeOutput = [UInt8](repeating: 0, count: 1_515)

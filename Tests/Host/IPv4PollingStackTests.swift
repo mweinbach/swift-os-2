@@ -17,9 +17,11 @@ struct IPv4PollingStackTests {
         validatesDHCPRetryDeadlinesAndOptions()
         resolvesARPAndComposesUDPFrames()
         answersARPRequestsAndBoundsTheCache()
+        preservesDeadlinesAndNeighborAgeAcrossCounterWrap()
+        rejectsForeignDHCPServersAndUnsolicitedARP()
         answersICMPEchoRequests()
         deliversInboundUDPAndRejectsInvalidBounds()
-        print("IPv4 polling stack: 6 groups passed")
+        print("IPv4 polling stack: 8 groups passed")
     }
 
     private static func drivesDHCPDiscoverOfferRequestAndAck() {
@@ -423,6 +425,276 @@ struct IPv4PollingStackTests {
             ) == nil,
             "stale ARP entry did not expire"
         )
+    }
+
+    private static func preservesDeadlinesAndNeighborAgeAcrossCounterWrap() {
+        let startedAt = UInt64.max - 4
+        var client = DHCPv4Client(
+            hardwareAddress: localMAC,
+            transactionIdentifier: 19,
+            retryPolicy: timing.dhcpRetryPolicy
+        )
+        client.start(nowTicks: startedAt)
+        expect(
+            client.actionDue(nowTicks: startedAt &- 1) == nil,
+            "DHCP fired before its initial wrapping deadline"
+        )
+        expect(
+            client.actionDue(nowTicks: startedAt) == .sendDiscover,
+            "DHCP did not start near counter rollover"
+        )
+        client.noteTransmitted(action: .sendDiscover, nowTicks: startedAt)
+        expect(client.nextRetryDeadlineTicks == 5, "DHCP deadline did not wrap")
+        expect(
+            client.actionDue(nowTicks: UInt64.max) == nil,
+            "DHCP fired before counter rollover"
+        )
+        expect(
+            client.actionDue(nowTicks: 4) == nil,
+            "DHCP fired before its post-rollover deadline"
+        )
+        expect(
+            client.actionDue(nowTicks: 5) == .sendDiscover,
+            "DHCP stalled after counter rollover"
+        )
+
+        let expiringAddress = IPv4Address(10, 2, 0, 42)
+        var expiring = BoundedARPNeighborCache()
+        expiring.insert(
+            protocolAddress: expiringAddress,
+            hardwareAddress: peerMAC,
+            nowTicks: UInt64.max - 5
+        )
+        expect(
+            expiring.hardwareAddress(
+                for: expiringAddress,
+                nowTicks: 3,
+                lifetimeTicks: 10
+            ) == peerMAC,
+            "ARP entry expired before its wrapping lifetime"
+        )
+        expect(
+            expiring.hardwareAddress(
+                for: expiringAddress,
+                nowTicks: 4,
+                lifetimeTicks: 10
+            ) == nil,
+            "ARP entry never expired after counter rollover"
+        )
+
+        var cache = BoundedARPNeighborCache()
+        var index = 0
+        while index < BoundedARPNeighborCache.capacity {
+            cache.insert(
+                protocolAddress: IPv4Address(10, 3, 0, UInt8(index + 1)),
+                hardwareAddress: MACAddress(0x02, 0, 0, 0, 2, UInt8(index + 1)),
+                nowTicks: (UInt64.max - 3) &+ UInt64(index)
+            )
+            index += 1
+        }
+        cache.insert(
+            protocolAddress: IPv4Address(10, 3, 0, 99),
+            hardwareAddress: MACAddress(0x02, 0, 0, 0, 2, 99),
+            nowTicks: 4
+        )
+        expect(
+            cache.hardwareAddress(
+                for: IPv4Address(10, 3, 0, 1),
+                nowTicks: 4,
+                lifetimeTicks: 1_000
+            ) == nil,
+            "ARP eviction selected the numerically lowest wrapped tick"
+        )
+        expect(
+            cache.hardwareAddress(
+                for: IPv4Address(10, 3, 0, 5),
+                nowTicks: 4,
+                lifetimeTicks: 1_000
+            ) != nil,
+            "ARP eviction discarded a newer post-rollover entry"
+        )
+
+        let peerAddress = IPv4Address(10, 4, 0, 20)
+        var stack = staticallyConfiguredStack(address: IPv4Address(10, 4, 0, 10))
+        var link = FakeNetworkLink(macAddress: localMAC)
+        var transmit = [UInt8](repeating: 0, count: 1_514)
+        let initialProbe = sendUDP(
+            &stack,
+            link: &link,
+            destinationAddress: peerAddress,
+            sourcePort: 1,
+            destinationPort: 2,
+            payload: [1],
+            nowTicks: startedAt,
+            transmit: &transmit
+        )
+        expect(initialProbe == .arpRequestSent(target: peerAddress),
+               "ARP probe did not start near counter rollover")
+        expect(
+            sendUDP(
+                &stack,
+                link: &link,
+                destinationAddress: peerAddress,
+                sourcePort: 1,
+                destinationPort: 2,
+                payload: [1],
+                nowTicks: 14,
+                transmit: &transmit
+            ) == .awaitingARP(target: peerAddress, retryAtTicks: 15),
+            "ARP probe deadline was not preserved across counter rollover"
+        )
+        expect(
+            sendUDP(
+                &stack,
+                link: &link,
+                destinationAddress: peerAddress,
+                sourcePort: 1,
+                destinationPort: 2,
+                payload: [1],
+                nowTicks: 15,
+                transmit: &transmit
+            ) == .arpRequestSent(target: peerAddress),
+            "ARP probe stalled after its wrapping deadline"
+        )
+    }
+
+    private static func rejectsForeignDHCPServersAndUnsolicitedARP() {
+        let offeredAddress = IPv4Address(10, 5, 0, 22)
+        let server = IPv4Address(10, 5, 0, 1)
+        let foreignServer = IPv4Address(10, 5, 0, 2)
+        var client = DHCPv4Client(
+            hardwareAddress: localMAC,
+            transactionIdentifier: 23,
+            retryPolicy: timing.dhcpRetryPolicy
+        )
+        client.start(nowTicks: 0)
+
+        let invalidServerOffer = makeDHCPReply(
+            messageType: .offer,
+            transactionIdentifier: 23,
+            clientHardwareAddress: localMAC,
+            offeredAddress: offeredAddress,
+            serverIdentifier: .unspecified
+        )
+        let invalidServerResult = invalidServerOffer.withUnsafeBytes {
+            client.receive($0, nowTicks: 1)
+        }
+        expect(
+            invalidServerResult == .rejected(.invalidServerIdentifier),
+            "DHCP accepted an unspecified server identifier"
+        )
+        expect(client.phase == .selecting, "invalid offer changed DHCP phase")
+
+        let validOffer = makeDHCPReply(
+            messageType: .offer,
+            transactionIdentifier: 23,
+            clientHardwareAddress: localMAC,
+            offeredAddress: offeredAddress,
+            serverIdentifier: server
+        )
+        let offerResult = validOffer.withUnsafeBytes {
+            client.receive($0, nowTicks: 2)
+        }
+        guard case .offered = offerResult else {
+            fail("valid DHCP offer was rejected")
+        }
+
+        let foreignNegativeAcknowledgement = makeDHCPReply(
+            messageType: .negativeAcknowledgement,
+            transactionIdentifier: 23,
+            clientHardwareAddress: localMAC,
+            offeredAddress: .unspecified,
+            serverIdentifier: foreignServer
+        )
+        let foreignResult = foreignNegativeAcknowledgement.withUnsafeBytes {
+            client.receive($0, nowTicks: 3)
+        }
+        expect(
+            foreignResult == .rejected(.serverIdentifierMismatch),
+            "foreign DHCPNAK reset the selected transaction"
+        )
+        expect(client.phase == .requesting,
+               "foreign DHCPNAK changed the selected transaction")
+
+        let anonymousNegativeAcknowledgement = makeDHCPReply(
+            messageType: .negativeAcknowledgement,
+            transactionIdentifier: 23,
+            clientHardwareAddress: localMAC,
+            offeredAddress: .unspecified,
+            serverIdentifier: nil
+        )
+        let anonymousResult = anonymousNegativeAcknowledgement.withUnsafeBytes {
+            client.receive($0, nowTicks: 4)
+        }
+        expect(
+            anonymousResult == .rejected(.missingServerIdentifier),
+            "anonymous DHCPNAK reset the selected transaction"
+        )
+        expect(client.phase == .requesting,
+               "anonymous DHCPNAK changed the selected transaction")
+
+        let selectedNegativeAcknowledgement = makeDHCPReply(
+            messageType: .negativeAcknowledgement,
+            transactionIdentifier: 23,
+            clientHardwareAddress: localMAC,
+            offeredAddress: .unspecified,
+            serverIdentifier: server
+        )
+        let selectedResult = selectedNegativeAcknowledgement.withUnsafeBytes {
+            client.receive($0, nowTicks: 5)
+        }
+        expect(
+            selectedResult == .restartedAfterNegativeAcknowledgement,
+            "selected DHCP server could not restart its transaction"
+        )
+
+        let localAddress = IPv4Address(10, 6, 0, 10)
+        let claimedAddress = IPv4Address(10, 6, 0, 1)
+        var stack = staticallyConfiguredStack(address: localAddress)
+        var link = FakeNetworkLink(macAddress: localMAC)
+        var receive = [UInt8](repeating: 0, count: 1_514)
+        var transmit = [UInt8](repeating: 0, count: 1_514)
+        link.inboundFrame = makeARPFrame(
+            operation: .request,
+            senderHardwareAddress: peerMAC,
+            senderProtocolAddress: claimedAddress,
+            targetHardwareAddress: .zero,
+            targetProtocolAddress: IPv4Address(10, 6, 0, 99),
+            ethernetDestination: .broadcast
+        )
+        let foreignARPRequest = poll(
+            &stack,
+            link: &link,
+            nowTicks: 10,
+            receive: &receive,
+            transmit: &transmit
+        )
+        guard case .packetIgnored = foreignARPRequest else {
+            fail("ARP request for another host poisoned the neighbor cache")
+        }
+        expect(stack.neighbors.count == 0,
+               "foreign ARP request populated the neighbor cache")
+
+        link.inboundFrame = makeARPFrame(
+            operation: .reply,
+            senderHardwareAddress: peerMAC,
+            senderProtocolAddress: claimedAddress,
+            targetHardwareAddress: localMAC,
+            targetProtocolAddress: localAddress,
+            ethernetDestination: localMAC
+        )
+        let unsolicitedReply = poll(
+            &stack,
+            link: &link,
+            nowTicks: 11,
+            receive: &receive,
+            transmit: &transmit
+        )
+        guard case .packetIgnored = unsolicitedReply else {
+            fail("unsolicited ARP reply poisoned the neighbor cache")
+        }
+        expect(stack.neighbors.count == 0,
+               "unsolicited ARP reply populated the neighbor cache")
     }
 
     private static func answersICMPEchoRequests() {

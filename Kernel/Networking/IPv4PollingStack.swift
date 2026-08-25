@@ -104,7 +104,8 @@ struct BoundedARPNeighborCache {
         )
         var firstEmpty: Int?
         var oldestIndex = 0
-        var oldestTicks = UInt64.max
+        var oldestAge: UInt64 = 0
+        var foundOldest = false
         var index = 0
         while index < Self.capacity {
             if let candidate = entry(at: index) {
@@ -112,9 +113,11 @@ struct BoundedARPNeighborCache {
                     setEntry(replacement, at: index)
                     return
                 }
-                if candidate.learnedAtTicks < oldestTicks {
-                    oldestTicks = candidate.learnedAtTicks
+                let candidateAge = nowTicks &- candidate.learnedAtTicks
+                if !foundOldest || candidateAge > oldestAge {
+                    oldestAge = candidateAge
                     oldestIndex = index
+                    foundOldest = true
                 }
             } else if firstEmpty == nil {
                 firstEmpty = index
@@ -165,8 +168,11 @@ struct BoundedARPNeighborCache {
         lifetimeTicks: UInt64
     ) -> Bool {
         guard lifetimeTicks != UInt64.max else { return false }
-        guard nowTicks >= entry.learnedAtTicks else { return false }
-        return nowTicks - entry.learnedAtTicks >= lifetimeTicks
+        guard let age = NetworkMonotonicTick.elapsed(
+            since: entry.learnedAtTicks,
+            nowTicks: nowTicks
+        ) else { return false }
+        return age >= lifetimeTicks
     }
 
     private func isUsableUnicast(_ address: IPv4Address) -> Bool {
@@ -187,9 +193,9 @@ struct IPv4PollingStackTiming: Equatable {
         dhcpRetryPolicy: DHCPv4RetryPolicy
     ) {
         self.arpEntryLifetimeTicks = arpEntryLifetimeTicks
-        self.arpProbeIntervalTicks = arpProbeIntervalTicks == 0
-            ? 1
-            : arpProbeIntervalTicks
+        self.arpProbeIntervalTicks = NetworkMonotonicTick.clampedInterval(
+            arpProbeIntervalTicks == 0 ? 1 : arpProbeIntervalTicks
+        )
         self.dhcpRetryPolicy = dhcpRetryPolicy
     }
 }
@@ -429,7 +435,10 @@ struct IPv4PollingStack {
             ) {
                 destinationHardwareAddress = resolved
             } else if pendingARPAddress == nextHop,
-                      nowTicks < nextARPProbeDeadlineTicks
+                      !NetworkMonotonicTick.hasReached(
+                          nextARPProbeDeadlineTicks,
+                          nowTicks: nowTicks
+                      )
             {
                 return .awaitingARP(
                     target: nextHop,
@@ -445,9 +454,9 @@ struct IPv4PollingStack {
                 switch outcome {
                 case .sent:
                     pendingARPAddress = nextHop
-                    nextARPProbeDeadlineTicks = Self.saturatingAdd(
-                        nowTicks,
-                        timing.arpProbeIntervalTicks
+                    nextARPProbeDeadlineTicks = NetworkMonotonicTick.deadline(
+                        after: timing.arpProbeIntervalTicks,
+                        startingAt: nowTicks
                     )
                     return .arpRequestSent(target: nextHop)
                 case .scratchTooSmall(let required):
@@ -612,8 +621,9 @@ struct IPv4PollingStack {
         let replyTargetsUs = packet.operation == .reply
             && targetsUs
             && packet.targetHardwareAddress == hardwareAddress
+            && pendingARPAddress == packet.senderProtocolAddress
         let learned = canLearn
-            && (packet.operation == .request || replyTargetsUs)
+            && (packet.operation == .request && targetsUs || replyTargetsUs)
         if learned
         {
             neighbors.insert(
@@ -1118,8 +1128,4 @@ struct IPv4PollingStack {
         )
     }
 
-    private static func saturatingAdd(_ left: UInt64, _ right: UInt64) -> UInt64 {
-        let (sum, overflow) = left.addingReportingOverflow(right)
-        return overflow ? UInt64.max : sum
-    }
 }

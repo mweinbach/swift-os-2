@@ -144,6 +144,39 @@ enum NetworkWire {
     }
 }
 
+/// Monotonic hardware counters wrap naturally. Deadlines remain unambiguous
+/// when every scheduled interval occupies less than half the counter range.
+enum NetworkMonotonicTick {
+    static let maximumInterval = UInt64.max >> 1
+
+    @inline(__always)
+    static func clampedInterval(_ interval: UInt64) -> UInt64 {
+        interval > maximumInterval ? maximumInterval : interval
+    }
+
+    @inline(__always)
+    static func deadline(
+        after interval: UInt64,
+        startingAt startTicks: UInt64
+    ) -> UInt64 {
+        startTicks &+ clampedInterval(interval)
+    }
+
+    @inline(__always)
+    static func hasReached(_ deadline: UInt64, nowTicks: UInt64) -> Bool {
+        nowTicks &- deadline <= maximumInterval
+    }
+
+    @inline(__always)
+    static func elapsed(
+        since startTicks: UInt64,
+        nowTicks: UInt64
+    ) -> UInt64? {
+        let duration = nowTicks &- startTicks
+        return duration <= maximumInterval ? duration : nil
+    }
+}
+
 /// Six-octet IEEE 802 hardware address with no storage allocation.
 struct MACAddress: Equatable {
     static let byteCount = 6

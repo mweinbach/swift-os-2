@@ -122,6 +122,7 @@ enum EthernetIIDecodeRejection: Equatable {
     case invalidInputBuffer
     case frameTooShort(minimum: Int, available: Int)
     case frameTooLarge(maximum: Int, available: Int)
+    case invalidSourceHardwareAddress(MACAddress)
     case notEthernetII(typeOrLength: UInt16)
 }
 
@@ -164,6 +165,9 @@ enum EthernetIIFrameDecoder {
               let rawEtherType = NetworkWire.readUInt16BE(input, at: 12)
         else {
             return .rejected(.invalidInputBuffer)
+        }
+        guard source.isUnicast else {
+            return .rejected(.invalidSourceHardwareAddress(source))
         }
         guard let etherType = EtherType(rawValue: rawEtherType) else {
             return .rejected(.notEthernetII(typeOrLength: rawEtherType))

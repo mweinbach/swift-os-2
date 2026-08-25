@@ -32,10 +32,13 @@ struct DHCPv4RetryPolicy: Equatable {
     let maximumRetryTicks: UInt64
 
     init(initialRetryTicks: UInt64, maximumRetryTicks: UInt64) {
-        self.initialRetryTicks = initialRetryTicks == 0 ? 1 : initialRetryTicks
-        self.maximumRetryTicks = maximumRetryTicks < self.initialRetryTicks
-            ? self.initialRetryTicks
-            : maximumRetryTicks
+        let initial = initialRetryTicks == 0 ? 1 : initialRetryTicks
+        self.initialRetryTicks = NetworkMonotonicTick.clampedInterval(initial)
+        self.maximumRetryTicks = NetworkMonotonicTick.clampedInterval(
+            maximumRetryTicks < self.initialRetryTicks
+                ? self.initialRetryTicks
+                : maximumRetryTicks
+        )
     }
 }
 
@@ -71,6 +74,7 @@ enum DHCPv4ReceiveRejection: Equatable {
     case unexpectedMessageType(DHCPv4MessageType)
     case invalidOfferedAddress
     case missingServerIdentifier
+    case invalidServerIdentifier
     case serverIdentifierMismatch
     case acknowledgedAddressMismatch
 }
@@ -489,7 +493,10 @@ struct DHCPv4Client {
     }
 
     func actionDue(nowTicks: UInt64) -> DHCPv4ClientAction? {
-        guard nowTicks >= nextRetryDeadlineTicks else { return nil }
+        guard NetworkMonotonicTick.hasReached(
+            nextRetryDeadlineTicks,
+            nowTicks: nowTicks
+        ) else { return nil }
         switch phase {
         case .selecting:
             return .sendDiscover
@@ -535,7 +542,10 @@ struct DHCPv4Client {
             return
         }
         let interval = retryInterval(attempt: retryAttempt)
-        nextRetryDeadlineTicks = saturatingAdd(nowTicks, interval)
+        nextRetryDeadlineTicks = NetworkMonotonicTick.deadline(
+            after: interval,
+            startingAt: nowTicks
+        )
         if retryAttempt != UInt8.max { retryAttempt &+= 1 }
     }
 
@@ -571,6 +581,9 @@ struct DHCPv4Client {
             }
             guard let serverIdentifier = parsed.serverIdentifier else {
                 return .rejected(.missingServerIdentifier)
+            }
+            guard isUsableUnicast(serverIdentifier) else {
+                return .rejected(.invalidServerIdentifier)
             }
             let offer = DHCPv4Offer(
                 address: parsed.offeredAddress,
@@ -617,7 +630,15 @@ struct DHCPv4Client {
             return .bound(boundLease)
 
         case .negativeAcknowledgement:
-            guard phase == .requesting else { return .ignored }
+            guard phase == .requesting, let offer = selectedOffer else {
+                return .ignored
+            }
+            guard let responseServer = parsed.serverIdentifier else {
+                return .rejected(.missingServerIdentifier)
+            }
+            guard responseServer == offer.serverIdentifier else {
+                return .rejected(.serverIdentifierMismatch)
+            }
             phase = .selecting
             selectedOffer = nil
             lease = nil
@@ -648,8 +669,9 @@ struct DHCPv4Client {
             : interval
     }
 
-    private func saturatingAdd(_ left: UInt64, _ right: UInt64) -> UInt64 {
-        let (sum, overflow) = left.addingReportingOverflow(right)
-        return overflow ? UInt64.max : sum
+    private func isUsableUnicast(_ address: IPv4Address) -> Bool {
+        !address.isUnspecified
+            && !address.isLimitedBroadcast
+            && !address.isMulticast
     }
 }
