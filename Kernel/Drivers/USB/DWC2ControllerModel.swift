@@ -445,7 +445,7 @@ struct DWC2ReceiveStatus: Equatable {
         self.byteCount = byteCount
         self.dataPID = dataPID
         self.packetStatus = packetStatus
-        frameNumber = UInt8((rawValue >> 25) & 0x7f)
+        frameNumber = UInt8((rawValue >> 21) & 0x0f)
     }
 }
 

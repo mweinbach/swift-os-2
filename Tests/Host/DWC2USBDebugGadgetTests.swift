@@ -430,7 +430,7 @@ struct DWC2USBDebugGadgetTests {
 
                 let invalidEndpointZeroReceiveStatus = UInt32(
                     DWC2ReceivePacketStatus.outTransferComplete.rawValue
-                ) << 17
+                ) << 17 | 12 << 21
                 bank.words[Int(DWC2RegisterLayout.receiveStatusPop / 4)]
                     = invalidEndpointZeroReceiveStatus
                 bank.injectGlobal(DWC2CoreBits.receiveFIFOLevelInterrupt)

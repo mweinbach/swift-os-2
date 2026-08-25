@@ -786,7 +786,7 @@ struct DWC2USBDebugGadget<Registers: DWC2RegisterAccess> {
             | UInt32(status.byteCount) << 4
             | UInt32(status.dataPID) << 15
             | UInt32(status.packetStatus.rawValue) << 17
-            | UInt32(status.frameNumber) << 25
+            | UInt32(status.frameNumber) << 21
     }
 
     private mutating func handleReceivePacket(

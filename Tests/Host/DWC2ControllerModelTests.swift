@@ -203,7 +203,7 @@ struct DWC2ControllerModelTests {
     }
 
     private static func parsesReceiveStatusEntries() {
-        let setupRaw: UInt32 = 8 << 4 | 2 << 15 | 6 << 17 | 12 << 25
+        let setupRaw: UInt32 = 8 << 4 | 2 << 15 | 6 << 17 | 12 << 21
         guard let setup = DWC2ReceiveStatus(rawValue: setupRaw) else {
             fail("valid setup receive status rejected")
         }
@@ -212,6 +212,11 @@ struct DWC2ControllerModelTests {
         expect(setup.dataPID == 2, "setup PID changed")
         expect(setup.frameNumber == 12, "frame number changed")
         expect(setup.packetStatus == .setupDataReceived, "wrong setup status")
+        expect(
+            DWC2ReceiveStatus(rawValue: setupRaw | 0x7f << 25)?
+                .frameNumber == 12,
+            "reserved receive-status bits leaked into the four-bit frame number"
+        )
 
         let outRaw: UInt32 = 3 | 512 << 4 | 2 << 17
         expect(
