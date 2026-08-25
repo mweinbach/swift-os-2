@@ -591,6 +591,9 @@ struct SDHCIBlockDevice<Registers: SDHCIRegisterAccess, Board: SDCardBoardContro
               )
         else { return faultTransfer() }
         if response.word0 & SDHCIBit.writeProtectViolation != 0 {
+            let strongerErrors = response.word0
+                & (SDHCIBit.cardStatusErrors & ~SDHCIBit.writeProtectViolation)
+            guard strongerErrors == 0 else { return faultTransfer() }
             guard recoverCommandAndDataLines() else {
                 state = .faulted
                 return .transportFailure
@@ -639,12 +642,15 @@ struct SDHCIBlockDevice<Registers: SDHCIRegisterAccess, Board: SDCardBoardContro
         guard let destination = output.baseAddress else { return }
         if UInt(bitPattern: destination)
             & UInt(MemoryLayout<UInt32>.alignment - 1) == 0 {
-            let words = destination.assumingMemoryBound(to: UInt32.self)
             var index = 0
             while index < 128 {
-                words[index] = registers.read32(
-                    at: SDHCIRegisterLayout.bufferData
-                ).littleEndian
+                destination.storeBytes(
+                    of: registers.read32(
+                        at: SDHCIRegisterLayout.bufferData
+                    ).littleEndian,
+                    toByteOffset: index * MemoryLayout<UInt32>.stride,
+                    as: UInt32.self
+                )
                 index += 1
             }
             return
@@ -668,11 +674,14 @@ struct SDHCIBlockDevice<Registers: SDHCIRegisterAccess, Board: SDCardBoardContro
         guard let source = input.baseAddress else { return }
         if UInt(bitPattern: source)
             & UInt(MemoryLayout<UInt32>.alignment - 1) == 0 {
-            let words = source.assumingMemoryBound(to: UInt32.self)
             var index = 0
             while index < 128 {
+                let value = source.load(
+                    fromByteOffset: index * MemoryLayout<UInt32>.stride,
+                    as: UInt32.self
+                )
                 registers.write32(
-                    UInt32(littleEndian: words[index]),
+                    UInt32(littleEndian: value),
                     at: SDHCIRegisterLayout.bufferData
                 )
                 index += 1

@@ -689,6 +689,16 @@ struct VirtIOBlockDevice<Registers: VirtIOBlockRegisterAccess>: BlockDevice {
         else {
             return failAndReset()
         }
+        // Geometry is sampled before queue publication, but the host may
+        // resize the device while this descriptor is in flight. Never claim
+        // completion, durability, or publish read bytes under stale bounds.
+        let completionInterrupts = registers.read32(
+            at: VirtIOBlockMMIORegisterLayout.interruptStatus
+        )
+        guard completionInterrupts & Interrupt.configurationChanged == 0 else {
+            Self.acknowledgeInterrupts(registers, mask: Interrupt.known)
+            return failAndReset()
+        }
         usedIndex = observedUsedIndex
         Self.acknowledgeInterrupts(registers, mask: Interrupt.usedBuffer)
 

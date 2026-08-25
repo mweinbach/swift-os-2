@@ -255,11 +255,12 @@ struct SDHCIBlockDeviceTests {
         rejectsOCRAndCSDAddressingContradictions()
         restrictsOCRNegotiationToTheFixedThreeVoltRail()
         quarantinesWriteProtectionWhenLineRecoveryFails()
+        rejectsWriteProtectionCombinedWithFatalCardErrors()
         consumesBusyCompletionAndErrors()
         honorsTransferCompletePriorityAtTimeoutBoundary()
         rejectsHostAndApplicationCommandAmbiguity()
         quiescesFirmwareHostBeforeBoardPowerCycle()
-        print("SDHCI block device: 15 groups passed")
+        print("SDHCI block device: 16 groups passed")
     }
 
     private static func selectsBoundedVersion3ClockDivisors() {
@@ -688,6 +689,39 @@ struct SDHCIBlockDeviceTests {
         expect(
             stuck.commands.count == commandCount,
             "quarantined SD transport issued another card command"
+        )
+    }
+
+    private static func rejectsWriteProtectionCombinedWithFatalCardErrors() {
+        let hardware = TestSDHCIHardware()
+        var device = makeDevice(
+            hardware: hardware,
+            board: TestSDCardBoard()
+        )
+        expect(device.initialize() == .ready, "mixed SD status fixture setup")
+        // WRITE_PROTECT_VIOLATION cannot mask an unrelated ADDRESS_OUT_OF_RANGE.
+        hardware.writeResponseStatus = (1 << 26) | (1 << 31)
+        let input = [UInt8](repeating: 0xc7, count: 512)
+        expect(
+            input.withUnsafeBytes { device.writeBlock(at: 1, from: $0) }
+                == .transportFailure,
+            "fatal card status was downgraded to recoverable write protection"
+        )
+        let commandCount = hardware.commands.count
+        var output = [UInt8](repeating: 0, count: 512)
+        expect(
+            output.withUnsafeMutableBytes {
+                device.readBlock(at: 1, into: $0)
+            } == .transportFailure,
+            "mixed fatal SD status left the transport available"
+        )
+        expect(
+            device.synchronize() == .transportFailure,
+            "uncertain fatal SD write was reported durably clean"
+        )
+        expect(
+            hardware.commands.count == commandCount,
+            "faulted mixed-status SD transport issued another command"
         )
     }
 

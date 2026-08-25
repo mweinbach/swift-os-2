@@ -20,6 +20,7 @@ private final class VirtIOBlockTestHardware {
     var interruptStatus: UInt32 = 0
     var interruptStatusAfterReset: UInt32?
     var capacityChangeOnInterruptRead: UInt64?
+    var capacityChangeOnRequestCompletion: UInt64?
     var interruptAcknowledgeWrites: [UInt32] = []
     var registerReads: [UInt] = []
     var configurationGeneration: UInt32 = 4
@@ -142,6 +143,11 @@ private final class VirtIOBlockTestHardware {
         usedDeviceIndex &+= 1
         PhysicalBytes.writeLE16(usedDeviceIndex, at: usedAddress + 2)
         interruptStatus |= 1
+        if let changedCapacity = capacityChangeOnRequestCompletion {
+            capacityChangeOnRequestCompletion = nil
+            capacity = changedCapacity
+            interruptStatus |= 2
+        }
     }
 }
 
@@ -306,8 +312,9 @@ struct VirtIOBlockDeviceTests {
         rejectsInvalidInitializationContracts()
         failsClosedOnTimedOutAndMalformedCompletions()
         rejectsConfigurationMutationAfterPublication()
+        rejectsConfigurationMutationDuringRequestCompletion()
         mapsDeviceReportedErrors()
-        print("VirtIO block device host tests: 15 groups passed")
+        print("VirtIO block device host tests: 16 groups passed")
     }
 
     private static func discoversMMIOIdentityInRequiredOrder() {
@@ -939,6 +946,97 @@ struct VirtIOBlockDeviceTests {
                 device.dmaStorageDisposition == .safeToRelease,
                 "configuration fault did not reset queue"
             )
+        }
+    }
+
+    private static func rejectsConfigurationMutationDuringRequestCompletion() {
+        withDMAStorage { storage in
+            let hardware = VirtIOBlockTestHardware()
+            hardware.offeredFeatures = VirtIOTransportFeature.version1
+            guard case .ready(var device) =
+                    VirtIOBlockDevice<VirtIOBlockTestRegisters>.initialize(
+                        registers: VirtIOBlockTestRegisters(hardware: hardware),
+                        storage: storage
+                    )
+            else { fail("in-flight configuration read initialization") }
+            hardware.capacityChangeOnRequestCompletion = 16
+            var output = [UInt8](repeating: 0xa5, count: 512)
+            expect(
+                output.withUnsafeMutableBytes {
+                    device.readBlock(at: 1, into: $0)
+                } == .transportFailure,
+                "capacity mutation during completed read reported success"
+            )
+            expect(
+                output.allSatisfy { $0 == 0xa5 },
+                "stale-geometry read escaped the private bounce buffer"
+            )
+            expect(hardware.notifications == 1, "in-flight read request count")
+            expect(
+                device.dmaStorageDisposition == .safeToRelease,
+                "in-flight configuration read did not reset DMA ownership"
+            )
+            expect(
+                device.synchronize() == .transportFailure,
+                "reset stale-geometry read device remained available"
+            )
+        }
+
+        withDMAStorage { storage in
+            let hardware = VirtIOBlockTestHardware()
+            hardware.offeredFeatures = VirtIOTransportFeature.version1
+                | (UInt64(1) << 9)
+            guard case .ready(var device) =
+                    VirtIOBlockDevice<VirtIOBlockTestRegisters>.initialize(
+                        registers: VirtIOBlockTestRegisters(hardware: hardware),
+                        storage: storage
+                    )
+            else { fail("in-flight configuration write initialization") }
+            hardware.capacityChangeOnRequestCompletion = 16
+            let block = [UInt8](repeating: 0x5b, count: 512)
+            expect(
+                block.withUnsafeBytes { device.writeBlock(at: 2, from: $0) }
+                    == .transportFailure,
+                "capacity mutation during completed write reported success"
+            )
+            expect(
+                hardware.disk[2 * 512] == 0x5b,
+                "uncertain in-flight write fixture did not reach media"
+            )
+            expect(
+                device.synchronize() == .transportFailure,
+                "uncertain stale-geometry write was reported durably clean"
+            )
+            expect(hardware.flushCount == 0, "reset device issued a stale flush")
+            expect(hardware.notifications == 1, "reset device reused stale geometry")
+        }
+
+        withDMAStorage { storage in
+            let hardware = VirtIOBlockTestHardware()
+            hardware.offeredFeatures = VirtIOTransportFeature.version1
+                | (UInt64(1) << 9)
+            guard case .ready(var device) =
+                    VirtIOBlockDevice<VirtIOBlockTestRegisters>.initialize(
+                        registers: VirtIOBlockTestRegisters(hardware: hardware),
+                        storage: storage
+                    )
+            else { fail("in-flight configuration flush initialization") }
+            let block = [UInt8](repeating: 0x61, count: 512)
+            expect(
+                block.withUnsafeBytes { device.writeBlock(at: 3, from: $0) }
+                    == .success,
+                "in-flight flush dirty write"
+            )
+            hardware.capacityChangeOnRequestCompletion = 16
+            expect(
+                device.synchronize() == .transportFailure,
+                "capacity mutation during completed flush reported durability"
+            )
+            expect(
+                device.synchronize() == .transportFailure,
+                "failed stale-geometry flush cleared its dirty epoch"
+            )
+            expect(hardware.flushCount == 1, "in-flight flush request count")
         }
     }
 
