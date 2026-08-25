@@ -58,6 +58,7 @@ struct DHCPv4Offer: Equatable {
     let router: IPv4Address?
     let domainNameServer: IPv4Address?
     let serverIdentifier: IPv4Address
+    let relayAgentAddress: IPv4Address?
     let leaseDurationSeconds: UInt32?
 }
 
@@ -76,6 +77,10 @@ enum DHCPv4ReceiveRejection: Equatable {
     case missingServerIdentifier
     case invalidServerIdentifier
     case serverIdentifierMismatch
+    case invalidRelayAgent
+    case relayAgentMismatch
+    case serverSourceMismatch
+    case invalidReplyDestination
     case acknowledgedAddressMismatch
 }
 
@@ -103,6 +108,7 @@ private struct DHCPv4ParsedReply {
     let transactionIdentifier: UInt32
     let clientHardwareAddress: MACAddress
     let offeredAddress: IPv4Address
+    let relayAgentAddress: IPv4Address
     let messageType: DHCPv4MessageType
     let subnetMask: IPv4Address?
     let router: IPv4Address?
@@ -172,6 +178,7 @@ private enum DHCPv4Wire {
                   at: 4
               ),
               let offeredAddress = IPv4Address.decode(from: input, at: 16),
+              let relayAgentAddress = IPv4Address.decode(from: input, at: 24),
               let clientHardwareAddress = MACAddress.decode(from: input, at: 28),
               let magicCookie = NetworkWire.readUInt32BE(input, at: 236)
         else {
@@ -274,6 +281,7 @@ private enum DHCPv4Wire {
                 transactionIdentifier: transactionIdentifier,
                 clientHardwareAddress: clientHardwareAddress,
                 offeredAddress: offeredAddress,
+                relayAgentAddress: relayAgentAddress,
                 messageType: messageType,
                 subnetMask: subnetMask,
                 router: router,
@@ -551,7 +559,9 @@ struct DHCPv4Client {
 
     mutating func receive(
         _ input: UnsafeRawBufferPointer,
-        nowTicks: UInt64
+        nowTicks: UInt64,
+        sourceAddress: IPv4Address? = nil,
+        destinationAddress: IPv4Address? = nil
     ) -> DHCPv4ReceiveResult {
         let parsed: DHCPv4ParsedReply
         switch DHCPv4Wire.decodeReply(input) {
@@ -585,12 +595,32 @@ struct DHCPv4Client {
             guard isUsableUnicast(serverIdentifier) else {
                 return .rejected(.invalidServerIdentifier)
             }
+            let relayAgentAddress: IPv4Address?
+            if parsed.relayAgentAddress.isUnspecified {
+                relayAgentAddress = nil
+            } else {
+                guard isUsableUnicast(parsed.relayAgentAddress) else {
+                    return .rejected(.invalidRelayAgent)
+                }
+                relayAgentAddress = parsed.relayAgentAddress
+            }
+            if let rejection = validateReplyEnvelope(
+                parsed,
+                serverIdentifier: serverIdentifier,
+                expectedRelayAgentAddress: relayAgentAddress,
+                expectedDestination: parsed.offeredAddress,
+                sourceAddress: sourceAddress,
+                destinationAddress: destinationAddress
+            ) {
+                return .rejected(rejection)
+            }
             let offer = DHCPv4Offer(
                 address: parsed.offeredAddress,
                 subnetMask: parsed.subnetMask,
                 router: parsed.router,
                 domainNameServer: parsed.domainNameServer,
                 serverIdentifier: serverIdentifier,
+                relayAgentAddress: relayAgentAddress,
                 leaseDurationSeconds: parsed.leaseDurationSeconds
             )
             selectedOffer = offer
@@ -611,6 +641,16 @@ struct DHCPv4Client {
             }
             guard parsed.offeredAddress == offer.address else {
                 return .rejected(.acknowledgedAddressMismatch)
+            }
+            if let rejection = validateReplyEnvelope(
+                parsed,
+                serverIdentifier: offer.serverIdentifier,
+                expectedRelayAgentAddress: offer.relayAgentAddress,
+                expectedDestination: offer.address,
+                sourceAddress: sourceAddress,
+                destinationAddress: destinationAddress
+            ) {
+                return .rejected(rejection)
             }
             let boundLease = DHCPv4Lease(
                 address: parsed.offeredAddress,
@@ -638,6 +678,16 @@ struct DHCPv4Client {
             }
             guard responseServer == offer.serverIdentifier else {
                 return .rejected(.serverIdentifierMismatch)
+            }
+            if let rejection = validateReplyEnvelope(
+                parsed,
+                serverIdentifier: offer.serverIdentifier,
+                expectedRelayAgentAddress: offer.relayAgentAddress,
+                expectedDestination: offer.address,
+                sourceAddress: sourceAddress,
+                destinationAddress: destinationAddress
+            ) {
+                return .rejected(rejection)
             }
             phase = .selecting
             selectedOffer = nil
@@ -667,6 +717,34 @@ struct DHCPv4Client {
         return interval > retryPolicy.maximumRetryTicks
             ? retryPolicy.maximumRetryTicks
             : interval
+    }
+
+    private func validateReplyEnvelope(
+        _ parsed: DHCPv4ParsedReply,
+        serverIdentifier: IPv4Address,
+        expectedRelayAgentAddress: IPv4Address?,
+        expectedDestination: IPv4Address,
+        sourceAddress: IPv4Address?,
+        destinationAddress: IPv4Address?
+    ) -> DHCPv4ReceiveRejection? {
+        let actualRelayAgentAddress = parsed.relayAgentAddress.isUnspecified
+            ? nil
+            : parsed.relayAgentAddress
+        guard actualRelayAgentAddress == expectedRelayAgentAddress else {
+            return .relayAgentMismatch
+        }
+        if let sourceAddress,
+           sourceAddress != (expectedRelayAgentAddress ?? serverIdentifier)
+        {
+            return .serverSourceMismatch
+        }
+        if let destinationAddress,
+           !destinationAddress.isLimitedBroadcast,
+           destinationAddress != expectedDestination
+        {
+            return .invalidReplyDestination
+        }
+        return nil
     }
 
     private func isUsableUnicast(_ address: IPv4Address) -> Bool {

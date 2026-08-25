@@ -18,10 +18,11 @@ struct IPv4PollingStackTests {
         resolvesARPAndComposesUDPFrames()
         answersARPRequestsAndBoundsTheCache()
         preservesDeadlinesAndNeighborAgeAcrossCounterWrap()
+        rejectsSpoofedDHCPEnvelopesAndAcceptsRelays()
         rejectsForeignDHCPServersAndUnsolicitedARP()
         answersICMPEchoRequests()
         deliversInboundUDPAndRejectsInvalidBounds()
-        print("IPv4 polling stack: 8 groups passed")
+        print("IPv4 polling stack: 9 groups passed")
     }
 
     private static func drivesDHCPDiscoverOfferRequestAndAck() {
@@ -558,6 +559,164 @@ struct IPv4PollingStackTests {
         )
     }
 
+    private static func rejectsSpoofedDHCPEnvelopesAndAcceptsRelays() {
+        let transaction: UInt32 = 0x4850_4350
+        let offeredAddress = IPv4Address(10, 9, 0, 42)
+        let server = IPv4Address(10, 20, 0, 2)
+        let relay = IPv4Address(10, 9, 0, 1)
+        let attacker = IPv4Address(10, 9, 0, 99)
+        var stack = IPv4PollingStack(
+            hardwareAddress: localMAC,
+            dhcpTransactionIdentifier: transaction,
+            timing: timing
+        )
+        var link = FakeNetworkLink(macAddress: localMAC)
+        var receive = [UInt8](repeating: 0, count: 1_514)
+        var transmit = [UInt8](repeating: 0, count: 1_514)
+
+        guard case .dhcpDiscoverSent = poll(
+            &stack,
+            link: &link,
+            nowTicks: 0,
+            receive: &receive,
+            transmit: &transmit
+        ) else {
+            fail("DHCP envelope regression did not start its discovery")
+        }
+
+        let directOffer = makeDHCPReply(
+            messageType: .offer,
+            transactionIdentifier: transaction,
+            clientHardwareAddress: localMAC,
+            offeredAddress: offeredAddress,
+            serverIdentifier: server
+        )
+        link.inboundFrame = makeUDPFrame(
+            sourceHardwareAddress: peerMAC,
+            destinationHardwareAddress: .broadcast,
+            sourceAddress: attacker,
+            destinationAddress: .limitedBroadcast,
+            sourcePort: 67,
+            destinationPort: 68,
+            payload: directOffer
+        )
+        guard case .dhcpRejected(.serverSourceMismatch) = poll(
+            &stack,
+            link: &link,
+            nowTicks: 1,
+            receive: &receive,
+            transmit: &transmit
+        ) else {
+            fail("DHCP offer trusted a server identifier from another IP source")
+        }
+        expect(stack.dhcpClient.phase == .selecting,
+               "spoofed DHCP offer changed the discovery phase")
+
+        link.inboundFrame = makeUDPFrame(
+            sourceHardwareAddress: peerMAC,
+            destinationHardwareAddress: localMAC,
+            sourceAddress: server,
+            destinationAddress: IPv4Address(10, 9, 0, 88),
+            sourcePort: 67,
+            destinationPort: 68,
+            payload: directOffer
+        )
+        guard case .dhcpRejected(.invalidReplyDestination) = poll(
+            &stack,
+            link: &link,
+            nowTicks: 2,
+            receive: &receive,
+            transmit: &transmit
+        ) else {
+            fail("DHCP offer addressed to another IPv4 host was accepted")
+        }
+        expect(stack.dhcpClient.phase == .selecting,
+               "foreign-destination offer changed the discovery phase")
+
+        let relayedOffer = makeDHCPReply(
+            messageType: .offer,
+            transactionIdentifier: transaction,
+            clientHardwareAddress: localMAC,
+            offeredAddress: offeredAddress,
+            serverIdentifier: server,
+            relayAgentAddress: relay
+        )
+        link.inboundFrame = makeUDPFrame(
+            sourceHardwareAddress: routerMAC,
+            destinationHardwareAddress: .broadcast,
+            sourceAddress: relay,
+            destinationAddress: .limitedBroadcast,
+            sourcePort: 67,
+            destinationPort: 68,
+            payload: relayedOffer
+        )
+        guard case .dhcpRequestSent = poll(
+            &stack,
+            link: &link,
+            nowTicks: 3,
+            receive: &receive,
+            transmit: &transmit
+        ) else {
+            fail("a DHCP relay matching giaddr could not forward an offer")
+        }
+
+        let directAcknowledgement = makeDHCPReply(
+            messageType: .acknowledgement,
+            transactionIdentifier: transaction,
+            clientHardwareAddress: localMAC,
+            offeredAddress: offeredAddress,
+            serverIdentifier: server,
+            relayAgentAddress: relay
+        )
+        link.inboundFrame = makeUDPFrame(
+            sourceHardwareAddress: peerMAC,
+            destinationHardwareAddress: localMAC,
+            sourceAddress: attacker,
+            destinationAddress: offeredAddress,
+            sourcePort: 67,
+            destinationPort: 68,
+            payload: directAcknowledgement
+        )
+        guard case .dhcpRejected(.serverSourceMismatch) = poll(
+            &stack,
+            link: &link,
+            nowTicks: 4,
+            receive: &receive,
+            transmit: &transmit
+        ) else {
+            fail("DHCP ACK trusted the selected server ID from a spoofed IP")
+        }
+        expect(stack.dhcpClient.phase == .requesting,
+               "spoofed DHCP acknowledgement bound the interface")
+
+        let relayedAcknowledgement = makeDHCPReply(
+            messageType: .acknowledgement,
+            transactionIdentifier: transaction,
+            clientHardwareAddress: localMAC,
+            offeredAddress: offeredAddress,
+            serverIdentifier: server,
+            relayAgentAddress: relay
+        )
+        link.inboundFrame = makeUDPFrame(
+            sourceHardwareAddress: routerMAC,
+            destinationHardwareAddress: localMAC,
+            sourceAddress: relay,
+            destinationAddress: offeredAddress,
+            sourcePort: 67,
+            destinationPort: 68,
+            payload: relayedAcknowledgement
+        )
+        guard case .dhcpConfigured(let lease) = poll(
+            &stack,
+            link: &link,
+            nowTicks: 5,
+            receive: &receive,
+            transmit: &transmit
+        ), lease.address == offeredAddress else {
+            fail("a DHCP relay matching giaddr could not forward an ACK")
+        }
+    }
+
     private static func rejectsForeignDHCPServersAndUnsolicitedARP() {
         let offeredAddress = IPv4Address(10, 5, 0, 22)
         let server = IPv4Address(10, 5, 0, 1)
@@ -896,7 +1055,8 @@ struct IPv4PollingStackTests {
         subnetMask: IPv4Address? = nil,
         router: IPv4Address? = nil,
         domainNameServer: IPv4Address? = nil,
-        leaseDurationSeconds: UInt32? = nil
+        leaseDurationSeconds: UInt32? = nil,
+        relayAgentAddress: IPv4Address? = nil
     ) -> [UInt8] {
         var result = [UInt8](repeating: 0, count: 300)
         result[0] = 2
@@ -914,6 +1074,9 @@ struct IPv4PollingStackTests {
             expect(offeredAddress.encode(to: output, at: 16), "DHCP yiaddr")
             if let serverIdentifier {
                 expect(serverIdentifier.encode(to: output, at: 20), "DHCP siaddr")
+            }
+            if let relayAgentAddress {
+                expect(relayAgentAddress.encode(to: output, at: 24), "DHCP giaddr")
             }
             expect(clientHardwareAddress.encode(to: output, at: 28),
                    "DHCP chaddr")

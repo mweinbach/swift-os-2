@@ -545,6 +545,8 @@ struct IPv4PollingStack {
             if datagram.sourcePort == 67, datagram.destinationPort == 68 {
                 return processDHCPDatagram(
                     datagram.payload,
+                    sourceAddress: packet.header.source,
+                    destinationAddress: packet.header.destination,
                     link: &link,
                     nowTicks: nowTicks,
                     transmitScratch: transmitScratch
@@ -659,11 +661,18 @@ struct IPv4PollingStack {
 
     private mutating func processDHCPDatagram<Link: NetworkLink>(
         _ payload: UnsafeRawBufferPointer,
+        sourceAddress: IPv4Address,
+        destinationAddress: IPv4Address,
         link: inout Link,
         nowTicks: UInt64,
         transmitScratch: UnsafeMutableRawBufferPointer
     ) -> IPv4PollingStackEvent {
-        switch dhcpClient.receive(payload, nowTicks: nowTicks) {
+        switch dhcpClient.receive(
+            payload,
+            nowTicks: nowTicks,
+            sourceAddress: sourceAddress,
+            destinationAddress: destinationAddress
+        ) {
         case .ignored:
             return .packetIgnored
         case .rejected(let rejection):
