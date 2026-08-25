@@ -34,6 +34,9 @@ ETHERTYPE_IPV4 = 0x0800
 ETHERTYPE_ARP = 0x0806
 DHCP_COOKIE = bytes.fromhex("63825363")
 ECHO_IDENTIFIER = 0x534F
+UDP_ECHO_PORT = 7
+UDP_HOST_PORT = 43434
+UDP_ECHO_PAYLOAD = bytes(range(256)) * 2
 PERSISTENCE_DELAY_SECONDS = 0.15
 
 
@@ -72,6 +75,23 @@ def ipv4_packet(
 
 def ethernet_frame(destination: bytes, ether_type: int, payload: bytes) -> bytes:
     return destination + HOST_MAC + struct.pack("!H", ether_type) + payload
+
+
+def udp_datagram(
+    source_ipv4: bytes,
+    destination_ipv4: bytes,
+    source_port: int,
+    destination_port: int,
+    payload: bytes,
+) -> bytes:
+    length = 8 + len(payload)
+    datagram = struct.pack("!HHHH", source_port, destination_port, length, 0)
+    datagram += payload
+    pseudo_header = source_ipv4 + destination_ipv4 + struct.pack("!BBH", 0, 17, length)
+    checksum = internet_checksum(pseudo_header + datagram)
+    if checksum == 0:
+        checksum = 0xFFFF
+    return datagram[:6] + struct.pack("!H", checksum) + datagram[8:]
 
 
 def dhcp_options(payload: bytes) -> dict[int, bytes]:
@@ -115,6 +135,7 @@ class RawEthernetPeer:
         self.request_count = 0
         self.renewal_request_count = 0
         self.arp_reply_count = 0
+        self.udp_echo_count = 0
         self.echo_replies: list[int] = []
         self.next_echo_at: float | None = None
         self.next_echo_sequence: int | None = None
@@ -194,7 +215,7 @@ class RawEthernetPeer:
         destination_ipv4 = packet[16:20]
         payload = packet[20:total_length]
         if packet[9] == 17:
-            self.handle_dhcp(destination_mac, source_ipv4, destination_ipv4, payload)
+            self.handle_udp_frame(destination_mac, source_ipv4, destination_ipv4, payload)
         elif packet[9] == 1:
             self.handle_echo_reply(
                 destination_mac,
@@ -202,6 +223,56 @@ class RawEthernetPeer:
                 destination_ipv4,
                 payload,
             )
+
+    def handle_udp_frame(
+        self,
+        destination_mac: bytes,
+        source_ipv4: bytes,
+        destination_ipv4: bytes,
+        datagram: bytes,
+    ) -> None:
+        if len(datagram) < 8:
+            raise AssertionError("guest emitted a truncated UDP envelope")
+        source_port, destination_port, length, checksum = struct.unpack_from(
+            "!HHHH",
+            datagram,
+        )
+        if length != len(datagram):
+            raise AssertionError("guest emitted an invalid UDP datagram length")
+        if checksum != 0:
+            pseudo_header = source_ipv4 + destination_ipv4 + struct.pack(
+                "!BBH",
+                0,
+                17,
+                length,
+            )
+            if internet_checksum(pseudo_header + datagram) != 0:
+                raise AssertionError("guest emitted an invalid UDP checksum")
+        if (source_port, destination_port) == (68, 67):
+            self.handle_dhcp(
+                destination_mac,
+                source_ipv4,
+                destination_ipv4,
+                datagram,
+            )
+        elif source_port == UDP_ECHO_PORT:
+            if (
+                not self.ready_observed
+                or self.arp_reply_count != 1
+                or self.udp_echo_count != 0
+                or checksum == 0
+                or destination_mac != HOST_MAC
+                or source_ipv4 != GUEST_IPV4
+                or destination_ipv4 != HOST_IPV4
+                or destination_port != UDP_HOST_PORT
+                or datagram[8:] != UDP_ECHO_PAYLOAD
+            ):
+                raise AssertionError(
+                    "guest UDP echo amplified unsafe input or changed its "
+                    "address, ports, checksum, or exact 512-byte payload"
+                )
+            self.udp_echo_count += 1
+            self.complete_if_ready()
 
     def handle_dhcp(
         self,
@@ -354,7 +425,63 @@ class RawEthernetPeer:
         if self.arp_reply_count != 0:
             raise AssertionError("guest emitted a duplicate ARP response")
         self.arp_reply_count += 1
+        self.send_udp_echo_probes()
         self.send_echo_request(sequence=1)
+
+    def send_udp_echo_probes(self) -> None:
+        off_subnet_ipv4 = bytes((10, 45, 0, 2))
+        self.send_udp_probe(
+            source_ipv4=off_subnet_ipv4,
+            destination_ipv4=GUEST_IPV4,
+            destination_mac=GUEST_MAC,
+            source_port=UDP_HOST_PORT + 1,
+            payload=b"off-subnet input must not be amplified",
+        )
+        self.send_udp_probe(
+            source_ipv4=HOST_IPV4,
+            destination_ipv4=BROADCAST_IPV4,
+            destination_mac=BROADCAST_MAC,
+            source_port=UDP_HOST_PORT + 2,
+            payload=b"broadcast input must not be amplified",
+        )
+        self.send_udp_probe(
+            source_ipv4=HOST_IPV4,
+            destination_ipv4=GUEST_IPV4,
+            destination_mac=GUEST_MAC,
+            source_port=UDP_HOST_PORT + 3,
+            payload=UDP_ECHO_PAYLOAD + b"!",
+        )
+        self.send_udp_probe(
+            source_ipv4=HOST_IPV4,
+            destination_ipv4=GUEST_IPV4,
+            destination_mac=GUEST_MAC,
+            source_port=UDP_HOST_PORT,
+            payload=UDP_ECHO_PAYLOAD,
+        )
+
+    def send_udp_probe(
+        self,
+        source_ipv4: bytes,
+        destination_ipv4: bytes,
+        destination_mac: bytes,
+        source_port: int,
+        payload: bytes,
+    ) -> None:
+        datagram = udp_datagram(
+            source_ipv4,
+            destination_ipv4,
+            source_port,
+            UDP_ECHO_PORT,
+            payload,
+        )
+        packet = ipv4_packet(
+            source_ipv4,
+            destination_ipv4,
+            protocol=17,
+            payload=datagram,
+            identification=source_port,
+        )
+        self.send(ethernet_frame(destination_mac, ETHERTYPE_IPV4, packet))
 
     def send_echo_request(self, sequence: int) -> None:
         payload = self.echo_payload(sequence)
@@ -397,14 +524,23 @@ class RawEthernetPeer:
         if sequence == 1:
             self.schedule_echo(sequence=2, delay=PERSISTENCE_DELAY_SECONDS)
         elif sequence == 2:
-            if not self.require_lease_renewal:
-                self.completed = True
-            elif self.renewal_request_count == 1:
+            if self.require_lease_renewal and self.renewal_request_count == 1:
                 self.schedule_echo(sequence=3, delay=0.05)
         elif sequence == 3:
             if not self.require_lease_renewal or self.renewal_request_count != 1:
                 raise AssertionError("post-renewal ICMP completed without a renewed lease")
-            self.completed = True
+        self.complete_if_ready()
+
+    def complete_if_ready(self) -> None:
+        if self.udp_echo_count != 1:
+            return
+        if self.require_lease_renewal:
+            self.completed = (
+                self.renewal_request_count == 1
+                and self.echo_replies == [1, 2, 3]
+            )
+        else:
+            self.completed = self.echo_replies == [1, 2]
 
     @staticmethod
     def echo_payload(sequence: int) -> bytes:
@@ -562,7 +698,8 @@ def boot_with_raw_ethernet_peer(
                 f"{cpu_count}-CPU {receive_mode} post-READY network probe timed out: "
                 f"DHCP discover={peer.discover_count}, request={peer.request_count}, "
                 f"renewals={peer.renewal_request_count}, "
-                f"ARP replies={peer.arp_reply_count}, ICMP replies={peer.echo_replies!r}\n"
+                f"ARP replies={peer.arp_reply_count}, UDP echoes={peer.udp_echo_count}, "
+                f"ICMP replies={peer.echo_replies!r}\n"
                 + transcript.decode("utf-8", errors="replace")
             )
         validate(transcript)
@@ -639,8 +776,9 @@ def main() -> int:
         return 1
     cpu_configurations = ", ".join(str(count) for count in arguments.cpus)
     print(
-        "VirtIO network smoke: deterministic DHCP, post-READY ARP, persistent "
-        f"ICMP ({cpu_configurations} CPUs), modern single-buffer RX, and "
+        "VirtIO network smoke: deterministic DHCP, post-READY ARP, checked "
+        f"UDP echo and persistent ICMP ({cpu_configurations} CPUs), modern "
+        "single-buffer RX, and "
         "a renewed two-second DHCP lease passed"
     )
     return 0
