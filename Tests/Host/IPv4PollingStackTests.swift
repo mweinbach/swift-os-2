@@ -21,9 +21,11 @@ struct IPv4PollingStackTests {
         rejectsSpoofedDHCPEnvelopesAndAcceptsRelays()
         rejectsForeignDHCPServersAndUnsolicitedARP()
         rejectsInvalidARPClaimsAndReplyEnvelopes()
+        routesPointToPointAndHostPrefixesWithoutBroadcast()
+        rejectsBroadcastICMPEchoAmplification()
         answersICMPEchoRequests()
         deliversInboundUDPAndRejectsInvalidBounds()
-        print("IPv4 polling stack: 10 groups passed")
+        print("IPv4 polling stack: 12 groups passed")
     }
 
     private static func drivesDHCPDiscoverOfferRequestAndAck() {
@@ -977,6 +979,148 @@ struct IPv4PollingStackTests {
         }
     }
 
+    private static func routesPointToPointAndHostPrefixesWithoutBroadcast() {
+        let pointToPointAddress = IPv4Address(192, 0, 2, 0)
+        let pointToPointPeer = IPv4Address(192, 0, 2, 1)
+        var pointToPoint = staticallyConfiguredStack(
+            address: pointToPointAddress,
+            subnetMask: IPv4Address(255, 255, 255, 254)
+        )
+        var link = FakeNetworkLink(macAddress: localMAC)
+        var transmit = [UInt8](repeating: 0, count: 1_514)
+
+        expect(
+            sendUDP(
+                &pointToPoint,
+                link: &link,
+                destinationAddress: pointToPointPeer,
+                sourcePort: 4_000,
+                destinationPort: 5_000,
+                payload: [1],
+                nowTicks: 1,
+                transmit: &transmit
+            ) == .arpRequestSent(target: pointToPointPeer),
+            "the other /31 endpoint was transmitted as a subnet broadcast"
+        )
+
+        let hostAddress = IPv4Address(192, 0, 2, 9)
+        var hostPrefix = staticallyConfiguredStack(
+            address: hostAddress,
+            subnetMask: IPv4Address(255, 255, 255, 255)
+        )
+        guard case .sent = sendUDP(
+            &hostPrefix,
+            link: &link,
+            destinationAddress: hostAddress,
+            sourcePort: 4_000,
+            destinationPort: 5_000,
+            payload: [2],
+            nowTicks: 2,
+            transmit: &transmit
+        ) else {
+            fail("the /32 host could not send to its own address")
+        }
+        expectUDPFrame(
+            link.transmittedFrame,
+            sourceHardwareAddress: localMAC,
+            destinationHardwareAddress: localMAC,
+            sourceAddress: hostAddress,
+            destinationAddress: hostAddress,
+            sourcePort: 4_000,
+            destinationPort: 5_000,
+            payload: [2]
+        )
+
+        let subnetAddress = IPv4Address(198, 51, 100, 10)
+        var ordinarySubnet = staticallyConfiguredStack(address: subnetAddress)
+        let networkAddress = IPv4Address(198, 51, 100, 0)
+        expect(
+            sendUDP(
+                &ordinarySubnet,
+                link: &link,
+                destinationAddress: networkAddress,
+                sourcePort: 4_000,
+                destinationPort: 5_000,
+                payload: [3],
+                nowTicks: 3,
+                transmit: &transmit
+            ) == .noRoute(destination: networkAddress),
+            "the reserved /24 network address triggered neighbor resolution"
+        )
+
+        let remoteAddress = IPv4Address(203, 0, 113, 8)
+        var invalidGateway = staticallyConfiguredStack(
+            address: subnetAddress,
+            router: IPv4Address(203, 0, 113, 1)
+        )
+        expect(
+            sendUDP(
+                &invalidGateway,
+                link: &link,
+                destinationAddress: remoteAddress,
+                sourcePort: 4_000,
+                destinationPort: 5_000,
+                payload: [4],
+                nowTicks: 4,
+                transmit: &transmit
+            ) == .noRoute(destination: remoteAddress),
+            "an off-link default router triggered an impossible ARP probe"
+        )
+    }
+
+    private static func rejectsBroadcastICMPEchoAmplification() {
+        let localAddress = IPv4Address(172, 20, 0, 10)
+        let peerAddress = IPv4Address(172, 20, 0, 20)
+        var stack = staticallyConfiguredStack(address: localAddress)
+        var link = FakeNetworkLink(macAddress: localMAC)
+        var receive = [UInt8](repeating: 0, count: 1_514)
+        var transmit = [UInt8](repeating: 0, count: 1_514)
+
+        link.inboundFrame = makeICMPEchoFrame(
+            sourceHardwareAddress: peerMAC,
+            destinationHardwareAddress: .broadcast,
+            sourceAddress: peerAddress,
+            destinationAddress: localAddress,
+            type: .request,
+            identifier: 1,
+            sequenceNumber: 1,
+            payload: [1]
+        )
+        guard case .packetIgnored = poll(
+            &stack,
+            link: &link,
+            nowTicks: 1,
+            receive: &receive,
+            transmit: &transmit
+        ) else {
+            fail("broadcast-layer ICMP echo request triggered an amplified reply")
+        }
+        expect(link.transmittedFrame.isEmpty,
+               "broadcast-layer ICMP echo request emitted a reply")
+
+        link.inboundFrame = makeICMPEchoFrame(
+            sourceHardwareAddress: peerMAC,
+            destinationHardwareAddress: MACAddress(1, 0, 0x5e, 0, 0, 1),
+            sourceAddress: peerAddress,
+            destinationAddress: localAddress,
+            type: .request,
+            identifier: 1,
+            sequenceNumber: 2,
+            payload: [2]
+        )
+        guard case .packetIgnored = poll(
+            &stack,
+            link: &link,
+            nowTicks: 2,
+            receive: &receive,
+            transmit: &transmit
+        ) else {
+            fail("multicast-layer ICMP echo request triggered an amplified reply")
+        }
+        expect(link.transmittedFrame.isEmpty,
+               "multicast-layer ICMP echo request emitted a reply")
+    }
+
     private static func answersICMPEchoRequests() {
         let localAddress = IPv4Address(172, 16, 0, 10)
         let peerAddress = IPv4Address(172, 16, 0, 20)
@@ -1105,7 +1249,8 @@ struct IPv4PollingStackTests {
 
     private static func staticallyConfiguredStack(
         address: IPv4Address,
-        router: IPv4Address? = nil
+        router: IPv4Address? = nil,
+        subnetMask: IPv4Address = IPv4Address(255, 255, 255, 0)
     ) -> IPv4PollingStack {
         var stack = IPv4PollingStack(
             hardwareAddress: localMAC,
@@ -1115,7 +1260,7 @@ struct IPv4PollingStackTests {
         stack.configureStatically(
             IPv4NetworkConfiguration(
                 address: address,
-                subnetMask: IPv4Address(255, 255, 255, 0),
+                subnetMask: subnetMask,
                 defaultRouter: router,
                 domainNameServer: nil
             )

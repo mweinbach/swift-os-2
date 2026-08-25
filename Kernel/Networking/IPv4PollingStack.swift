@@ -19,6 +19,10 @@ struct IPv4NetworkConfiguration: Equatable {
             == (address.rawValue & subnetMask.rawValue)
     }
 
+    func isDirectedBroadcastAddress(_ other: IPv4Address) -> Bool {
+        ~subnetMask.rawValue > 1 && other == directedBroadcastAddress
+    }
+
     func isUsableNeighbor(_ other: IPv4Address) -> Bool {
         guard other != address, isOnLocalSubnet(other) else { return false }
         let hostMask = ~subnetMask.rawValue
@@ -418,22 +422,26 @@ struct IPv4PollingStack {
         }
 
         let destinationHardwareAddress: MACAddress
-        if destinationAddress.isLimitedBroadcast
-            || destinationAddress == configuration.directedBroadcastAddress
+        if destinationAddress == configuration.address {
+            destinationHardwareAddress = hardwareAddress
+        } else if destinationAddress.isLimitedBroadcast
+            || configuration.isDirectedBroadcastAddress(destinationAddress)
         {
             destinationHardwareAddress = .broadcast
         } else if destinationAddress.isMulticast {
             destinationHardwareAddress = Self.multicastMAC(
                 for: destinationAddress
             )
-        } else if destinationAddress == configuration.address {
-            destinationHardwareAddress = hardwareAddress
         } else {
             let nextHop: IPv4Address
             if configuration.isOnLocalSubnet(destinationAddress) {
+                guard configuration.isUsableNeighbor(destinationAddress) else {
+                    return .noRoute(destination: destinationAddress)
+                }
                 nextHop = destinationAddress
             } else if let router = configuration.defaultRouter,
-                      !router.isUnspecified
+                      Self.isUsableUnicast(router),
+                      configuration.isUsableNeighbor(router)
             {
                 nextHop = router
             } else {
@@ -580,6 +588,7 @@ struct IPv4PollingStack {
 
         guard packet.header.protocolNumber == IPv4Protocol.icmp,
               let configuration = networkConfiguration,
+              frame.destination == hardwareAddress,
               packet.header.destination == configuration.address,
               Self.isUsableUnicast(packet.header.source)
         else {
@@ -1074,7 +1083,7 @@ struct IPv4PollingStack {
         guard let configuration = networkConfiguration else { return false }
         return address == configuration.address
             || address.isLimitedBroadcast
-            || address == configuration.directedBroadcastAddress
+            || configuration.isDirectedBroadcastAddress(address)
             || address.isMulticast
     }
 
