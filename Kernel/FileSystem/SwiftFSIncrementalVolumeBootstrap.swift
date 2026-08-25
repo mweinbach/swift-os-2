@@ -70,6 +70,7 @@ struct SwiftFSIncrementalVolumeBootstrap<Device: BlockDevice> {
     private var mediaPrefixIsBlank = true
     private var packedDataBlock: UInt64 = 0
     private var highestOccupiedSlot: UInt32 = 0
+    private var firstFreeSlotHint: UInt32?
     private var formatLayout: SwiftFSLayout?
     private var didFormat = false
 
@@ -243,6 +244,7 @@ struct SwiftFSIncrementalVolumeBootstrap<Device: BlockDevice> {
             fallbackCandidate = nil
             mediaPrefixIsBlank = true
             highestOccupiedSlot = 0
+            firstFreeSlotHint = nil
             formatLayout = nil
             phase = .readSuperblock(0)
             return .advanced
@@ -350,6 +352,7 @@ struct SwiftFSIncrementalVolumeBootstrap<Device: BlockDevice> {
         }
         packedDataBlock = 0
         highestOccupiedSlot = 0
+        firstFreeSlotHint = nil
         phase = .validateMetadata(1)
         return .advanced
     }
@@ -383,6 +386,7 @@ struct SwiftFSIncrementalVolumeBootstrap<Device: BlockDevice> {
             guard slot != SwiftFSOnDisk.rootSlot else {
                 return rejectActiveSnapshot()
             }
+            if firstFreeSlotHint == nil { firstFreeSlotHint = slot }
             phase = .validateMetadata(slot + 1)
         case .node(let record):
             guard let creationEpoch = SwiftFSOnDisk.nodeIncarnationEpoch(
@@ -617,7 +621,9 @@ struct SwiftFSIncrementalVolumeBootstrap<Device: BlockDevice> {
                     device: device,
                     superblock: superblock,
                     accessMode: accessMode,
-                    scratch: scratch
+                    scratch: scratch,
+                    highestOccupiedSlot: highestOccupiedSlot,
+                    firstFreeSlotHint: firstFreeSlotHint
                 )
         else { return rejectActiveSnapshot() }
         phase = .resolved
@@ -704,6 +710,7 @@ struct SwiftFSIncrementalVolumeBootstrap<Device: BlockDevice> {
             self.fallbackCandidate = nil
             packedDataBlock = 0
             highestOccupiedSlot = 0
+            firstFreeSlotHint = nil
             phase = .validateMetadata(1)
             return .advanced
         }

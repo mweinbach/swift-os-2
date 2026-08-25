@@ -107,7 +107,8 @@ struct SwiftFSIncrementalVolumeBootstrapTests {
         recoversTheOlderSnapshotAfterAFutureNodeIncarnation()
         elidesPreverifiedEmptyMetadataWrites()
         preservesFirstFormatPublicationBarriersOnWriteFailures()
-        print("incremental SwiftFS bootstrap host tests: 12 groups passed")
+        preservesNestedMutationsAndRetiredIdentifiersAcrossRemount()
+        print("incremental SwiftFS bootstrap host tests: 13 groups passed")
     }
 
     private static func boundsEveryCooperativeStepAndRemounts() {
@@ -276,7 +277,7 @@ struct SwiftFSIncrementalVolumeBootstrapTests {
                 nodeCapacity: capacity,
                 scratch: scratch
             )
-            _ = requireReady(
+            var provider = requireReady(
                 &bootstrap,
                 device: device,
                 expectedState: .mounted
@@ -287,6 +288,44 @@ struct SwiftFSIncrementalVolumeBootstrapTests {
                     + "\(device.readCount) reads for \(capacity) slots"
             )
             expect(device.writeCount == 0, "sparse remount rewrote media")
+
+            device.resetCounts()
+            withValidatedName("absent") { name in
+                guard case .failure(.notFound) = provider.lookup(
+                          parent: provider.rootNodeIdentifier,
+                          name: name
+                      )
+                else { fail("empty-volume lookup did not report its missing node") }
+            }
+            expect(
+                device.readCount == 1,
+                "validated sparse mount lost its occupied-slot watermark: "
+                    + "\(device.readCount) reads for \(capacity) slots"
+            )
+
+            device.resetCounts()
+            withValidatedName("first") { name in
+                guard case .created = provider.create(
+                          parent: provider.rootNodeIdentifier,
+                          name: name,
+                          kind: .regularFile,
+                          timestamp: VFSTimestamp(
+                              secondsSinceUnixEpoch: 1,
+                              nanoseconds: 0
+                          )!
+                      )
+                else { fail("validated first-free hint prevented file creation") }
+            }
+            expect(
+                device.readCount == Int(capacity) * 2 + 2,
+                "validated first-free hint triggered an avoidable metadata scan: "
+                    + "\(device.readCount) reads for \(capacity) slots"
+            )
+            print(
+                "SwiftFS cooperative sparse handoff: missing lookup 1 read; "
+                    + "first create \(device.readCount) reads "
+                    + "for \(capacity) slots"
+            )
         }
     }
 
@@ -467,6 +506,16 @@ struct SwiftFSIncrementalVolumeBootstrapTests {
                 on: device,
                 layout: layout,
                 bank: 1,
+                slot: 2,
+                name: "transient",
+                epoch: 2,
+                scratch: scratch
+            )
+            installTaggedNode(
+                on: device,
+                layout: layout,
+                bank: 1,
+                slot: 4,
                 epoch: 3,
                 scratch: scratch
             )
@@ -505,7 +554,244 @@ struct SwiftFSIncrementalVolumeBootstrapTests {
                 device.writeCount == 0,
                 "future-incarnation fallback modified either committed snapshot"
             )
+
+            device.resetCounts()
+            withValidatedName("missing") { name in
+                guard case .failure(.notFound) = provider.lookup(
+                          parent: provider.rootNodeIdentifier,
+                          name: name
+                      )
+                else { fail("fallback watermark lookup result") }
+            }
+            expect(
+                device.readCount == 1,
+                "invalid newer snapshot leaked its occupied watermark into fallback"
+            )
+
+            withValidatedName("recovered") { name in
+                guard case .created(let created) = provider.create(
+                          parent: provider.rootNodeIdentifier,
+                          name: name,
+                          kind: .regularFile,
+                          timestamp: VFSTimestamp(
+                              secondsSinceUnixEpoch: 1,
+                              nanoseconds: 0
+                          )!
+                      )
+                else { fail("fallback first-free hint prevented recovery") }
+                expect(
+                    created.identifier.localValue & 0x7ff == 2,
+                    "invalid newer snapshot leaked its first-free hint into fallback"
+                )
+            }
         }
+    }
+
+    private static func preservesNestedMutationsAndRetiredIdentifiersAcrossRemount() {
+        let device = Device(blockCount: 160)
+        var staleFileIdentifier: VFSNodeIdentifier?
+        var replacementIdentifier: VFSNodeIdentifier?
+        let expectedBytes: [UInt8] = [0x53, 0x57, 0x46, 0x53]
+
+        withScratch { scratch in
+            var bootstrap = Bootstrap(
+                device: device,
+                volumeIdentifier: volume(83),
+                nodeCapacity: 16,
+                scratch: scratch
+            )
+            var provider = requireReady(
+                &bootstrap,
+                device: device,
+                expectedState: .formatted
+            )
+            let root = provider.rootNodeIdentifier
+            let stale = withValidatedName("draft") { name -> VFSNodeIdentifier in
+                guard case .created(let metadata) = provider.create(
+                          parent: root,
+                          name: name,
+                          kind: .regularFile,
+                          timestamp: timestamp(11)
+                      )
+                else { fail("nested-mutation file creation") }
+                return metadata.identifier
+            }
+            [UInt8(0x44), 0x55].withUnsafeBytes { bytes in
+                expect(
+                    provider.write(node: stale, at: 0, from: bytes)
+                        == .transferred(byteCount: 2),
+                    "nested-mutation initial file write"
+                )
+            }
+
+            let directory = withValidatedName("Documents") {
+                name -> VFSNodeIdentifier in
+                guard case .created(let metadata) = provider.create(
+                          parent: root,
+                          name: name,
+                          kind: .directory,
+                          timestamp: timestamp(13)
+                      )
+                else { fail("nested-mutation directory creation") }
+                return metadata.identifier
+            }
+            withValidatedName("draft") { source in
+                withValidatedName("report") { destination in
+                    expect(
+                        provider.rename(
+                            sourceParent: root,
+                            sourceName: source,
+                            destinationParent: directory,
+                            destinationName: destination,
+                            timestamp: timestamp(14)
+                        ) == .completed,
+                        "cross-directory durable rename failed"
+                    )
+                }
+            }
+
+            guard case .metadata(let moved) = provider.metadata(for: stale),
+                  case .metadata(let movedParent) = provider.metadata(for: directory),
+                  case .metadata(let rootAfterRename) = provider.metadata(for: root)
+            else { fail("renamed node or parent metadata disappeared") }
+            expect(moved.identifier == stale, "rename changed durable node identity")
+            expect(
+                moved.modifiedAt == timestamp(14)
+                    && movedParent.modifiedAt == timestamp(14)
+                    && rootAfterRename.modifiedAt == timestamp(14),
+                "rename did not update the moved node and both parent timestamps"
+            )
+            expect(rootAfterRename.generation == 4, "rename lost a parent generation")
+
+            withValidatedName("Documents") { name in
+                expect(
+                    provider.remove(
+                        parent: root,
+                        name: name,
+                        timestamp: timestamp(15)
+                    ) == .failure(.directoryNotEmpty),
+                    "nonempty directory removal was accepted"
+                )
+            }
+            withValidatedName("report") { name in
+                expect(
+                    provider.remove(
+                        parent: directory,
+                        name: name,
+                        timestamp: timestamp(15)
+                    ) == .completed,
+                    "nested file removal failed"
+                )
+            }
+            guard case .failure(.notFound) = provider.metadata(for: stale)
+            else { fail("removed node identity remained addressable") }
+            withValidatedName("Documents") { name in
+                expect(
+                    provider.remove(
+                        parent: root,
+                        name: name,
+                        timestamp: timestamp(16)
+                    ) == .completed,
+                    "empty directory removal failed"
+                )
+            }
+
+            let replacement = withValidatedName("replacement") {
+                name -> VFSNodeIdentifier in
+                guard case .created(let metadata) = provider.create(
+                          parent: root,
+                          name: name,
+                          kind: .regularFile,
+                          timestamp: timestamp(17)
+                      )
+                else { fail("removed slot was not reused") }
+                return metadata.identifier
+            }
+            expect(
+                stale.localValue & 0x7ff == replacement.localValue & 0x7ff,
+                "nested-mutation fixture did not recycle the physical metadata slot"
+            )
+            expect(stale != replacement, "slot reuse revived a retired identity")
+            expectedBytes.withUnsafeBytes { bytes in
+                expect(
+                    provider.write(
+                        node: replacement,
+                        at: 0,
+                        from: bytes,
+                        modifiedAt: timestamp(18)
+                    ) == .transferred(byteCount: expectedBytes.count),
+                    "replacement payload was not durably committed"
+                )
+            }
+            staleFileIdentifier = stale
+            replacementIdentifier = replacement
+        }
+
+        device.resetCounts()
+        withScratch { scratch in
+            var bootstrap = Bootstrap(
+                device: device,
+                volumeIdentifier: volume(83),
+                nodeCapacity: 16,
+                scratch: scratch
+            )
+            var provider = requireReady(
+                &bootstrap,
+                device: device,
+                expectedState: .mounted
+            )
+            let root = provider.rootNodeIdentifier
+            guard case .failure(.notFound) = provider.metadata(
+                      for: staleFileIdentifier!
+                  )
+            else { fail("incremental remount revived a retired node identity") }
+            withValidatedName("Documents") { name in
+                guard case .failure(.notFound) = provider.lookup(
+                          parent: root,
+                          name: name
+                      )
+                else { fail("incremental remount revived a removed directory") }
+            }
+            withValidatedName("replacement") { name in
+                guard case .node(let metadata) = provider.lookup(
+                          parent: root,
+                          name: name
+                      )
+                else { fail("incremental remount lost the replacement file") }
+                expect(
+                    metadata.identifier == replacementIdentifier,
+                    "replacement identity changed across incremental remount"
+                )
+                expect(
+                    metadata.createdAt == timestamp(17)
+                        && metadata.modifiedAt == timestamp(18),
+                    "replacement timestamps changed across incremental remount"
+                )
+            }
+            var read = [UInt8](repeating: 0, count: expectedBytes.count)
+            read.withUnsafeMutableBytes { output in
+                expect(
+                    provider.read(
+                        node: replacementIdentifier!,
+                        at: 0,
+                        into: output
+                    ) == .transferred(byteCount: expectedBytes.count),
+                    "replacement payload was unreadable after incremental remount"
+                )
+            }
+            expect(read == expectedBytes, "replacement payload changed on remount")
+            guard case .metadata(let rootMetadata) = provider.metadata(for: root)
+            else { fail("root metadata vanished after incremental remount") }
+            expect(
+                rootMetadata.generation == 6
+                    && rootMetadata.modifiedAt == timestamp(17),
+                "incremental remount lost durable root generation or timestamp"
+            )
+        }
+        print(
+            "SwiftFS cooperative mutation replay: nested create, rename, "
+                + "remove, slot reuse, and remount verified"
+        )
     }
 
     private static func elidesPreverifiedEmptyMetadataWrites() {
@@ -602,6 +888,8 @@ struct SwiftFSIncrementalVolumeBootstrapTests {
         on device: Device,
         layout: SwiftFSLayout,
         bank: UInt8,
+        slot: UInt32 = 2,
+        name: String = "future",
         epoch: UInt64,
         scratch: UnsafeMutableRawBufferPointer
     ) {
@@ -609,13 +897,13 @@ struct SwiftFSIncrementalVolumeBootstrapTests {
             start: scratch.baseAddress,
             count: device.geometry.logicalBlockByteCount
         )
-        let rawName = Array("future".utf8)
+        let rawName = Array(name.utf8)
         rawName.withUnsafeBytes { raw in
             guard case .name(let name) = VFSNameValidator.validate(raw)
             else { fail("future-incarnation fixture name") }
             let timestamp = VFSTimestamp(secondsSinceUnixEpoch: 0, nanoseconds: 0)!
             let record = SwiftFSNodeRecord(
-                slot: 2,
+                slot: slot,
                 kind: .regularFile,
                 parentSlot: SwiftFSOnDisk.rootSlot,
                 nameByteCount: UInt16(name.byteCount),
@@ -630,7 +918,7 @@ struct SwiftFSIncrementalVolumeBootstrapTests {
             SwiftFSOnDisk.encodeNode(record, name: name, into: block)
         }
         guard device.writeBlock(
-                  at: layout.metadataBlock(for: 2, bank: bank)!,
+                  at: layout.metadataBlock(for: slot, bank: bank)!,
                   from: UnsafeRawBufferPointer(block)
               ) == .success
         else { fail("future-incarnation fixture metadata write") }
@@ -758,6 +1046,22 @@ struct SwiftFSIncrementalVolumeBootstrapTests {
 
     private static func volume(_ rawValue: UInt64) -> VFSVolumeIdentifier {
         VFSVolumeIdentifier(rawValue: rawValue)!
+    }
+
+    private static func withValidatedName<Value>(
+        _ string: String,
+        _ body: (VFSNameView) -> Value
+    ) -> Value {
+        let bytes = Array(string.utf8)
+        return bytes.withUnsafeBytes { raw in
+            guard case .name(let name) = VFSNameValidator.validate(raw)
+            else { fail("invalid incremental-bootstrap fixture name") }
+            return body(name)
+        }
+    }
+
+    private static func timestamp(_ second: Int64) -> VFSTimestamp {
+        VFSTimestamp(secondsSinceUnixEpoch: second, nanoseconds: 0)!
     }
 
     private static func expect(
