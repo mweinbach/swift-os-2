@@ -631,26 +631,25 @@ struct SwiftFSIncrementalVolumeBootstrap<Device: BlockDevice> {
         slot: UInt32
     ) -> SwiftFSIncrementalVolumeBootstrapStep<Device> {
         guard let layout = formatLayout,
+              slot == SwiftFSOnDisk.rootSlot,
               let block = layout.metadataBlock(for: slot, bank: 0)
         else { return fail(.format(.invalidLayout)) }
-        if slot == SwiftFSOnDisk.rootSlot {
-            SwiftFSOnDisk.encodeNode(
-                SwiftFSOnDisk.initialRootRecord(),
-                name: nil,
-                into: firstScratch
-            )
-        } else {
-            SwiftFSOnDisk.zero(firstScratch)
-        }
+
+        // The preceding blank proof inspected both complete metadata banks.
+        // Every non-root slot is therefore already durably zero; rewriting
+        // those blocks only adds SD wear without changing the first snapshot.
+        SwiftFSOnDisk.encodeNode(
+            SwiftFSOnDisk.initialRootRecord(),
+            name: nil,
+            into: firstScratch
+        )
         let result = writeFirstScratch(to: block)
         guard result == .success else {
             return fail(
                 .format(.writeFailed(block: block, result: result))
             )
         }
-        phase = slot < layout.nodeCapacity
-            ? .formatMetadata(slot + 1)
-            : .formatSynchronizeSnapshot
+        phase = .formatSynchronizeSnapshot
         return .advanced
     }
 

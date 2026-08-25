@@ -4,7 +4,10 @@ private final class IncrementalBootstrapBlockDevice: BlockDevice {
     private(set) var readCount = 0
     private(set) var writeCount = 0
     private(set) var synchronizeCount = 0
+    private(set) var attemptedWriteBlocks: [UInt64] = []
+    private(set) var synchronizationWriteCounts: [Int] = []
     var failedReadBlock: UInt64?
+    var failedWriteOrdinal: Int?
 
     init(blockCount: UInt64, blockByteCount: Int = 512) {
         geometry = BlockDeviceGeometry(
@@ -25,6 +28,8 @@ private final class IncrementalBootstrapBlockDevice: BlockDevice {
         readCount = 0
         writeCount = 0
         synchronizeCount = 0
+        attemptedWriteBlocks.removeAll(keepingCapacity: true)
+        synchronizationWriteCounts.removeAll(keepingCapacity: true)
     }
 
     func readBlock(
@@ -54,6 +59,8 @@ private final class IncrementalBootstrapBlockDevice: BlockDevice {
         from input: UnsafeRawBufferPointer
     ) -> BlockDeviceIOResult {
         writeCount += 1
+        attemptedWriteBlocks.append(logicalBlock)
+        if writeCount == failedWriteOrdinal { return .transportFailure }
         guard logicalBlock < geometry.logicalBlockCount else {
             return .invalidBlock
         }
@@ -72,6 +79,7 @@ private final class IncrementalBootstrapBlockDevice: BlockDevice {
 
     func synchronize() -> BlockDeviceIOResult {
         synchronizeCount += 1
+        synchronizationWriteCounts.append(writeCount)
         return .success
     }
 
@@ -97,7 +105,9 @@ struct SwiftFSIncrementalVolumeBootstrapTests {
         reportsBoundedBlankProbeFailuresWithoutWrites()
         rejectsNodeIncarnationsBeyondTheCommittedSnapshot()
         recoversTheOlderSnapshotAfterAFutureNodeIncarnation()
-        print("incremental SwiftFS bootstrap host tests: 10 groups passed")
+        elidesPreverifiedEmptyMetadataWrites()
+        preservesFirstFormatPublicationBarriersOnWriteFailures()
+        print("incremental SwiftFS bootstrap host tests: 12 groups passed")
     }
 
     private static func boundsEveryCooperativeStepAndRemounts() {
@@ -494,6 +504,96 @@ struct SwiftFSIncrementalVolumeBootstrapTests {
             expect(
                 device.writeCount == 0,
                 "future-incarnation fallback modified either committed snapshot"
+            )
+        }
+    }
+
+    private static func elidesPreverifiedEmptyMetadataWrites() {
+        let capacity: UInt32 = 32
+        let device = Device(blockCount: 96)
+        let layout = SwiftFSLayout(
+            geometry: device.geometry,
+            nodeCapacity: capacity
+        )!
+
+        withScratch { scratch in
+            var bootstrap = Bootstrap(
+                device: device,
+                volumeIdentifier: volume(81),
+                nodeCapacity: capacity,
+                scratch: scratch
+            )
+            _ = requireReady(
+                &bootstrap,
+                device: device,
+                expectedState: .formatted
+            )
+        }
+
+        expect(
+            device.writeCount == 4,
+            "blank first format rewrote preverified zero metadata slots: "
+                + "\(device.writeCount) writes for \(capacity) slots"
+        )
+        expect(
+            device.attemptedWriteBlocks == [
+                0,
+                1,
+                layout.metadataBank0StartBlock,
+                0,
+            ],
+            "first format touched blocks outside its invalidation/root/publication set"
+        )
+        expect(
+            device.synchronizationWriteCounts == [2, 3, 4],
+            "first format changed invalidation, snapshot, or publication barriers"
+        )
+        print(
+            "SwiftFS cooperative first format: \(device.writeCount) writes "
+                + "instead of \(capacity + 3), with three durability barriers"
+        )
+    }
+
+    private static func preservesFirstFormatPublicationBarriersOnWriteFailures() {
+        let cases: [(failedOrdinal: Int, failedBlock: UInt64, barriers: [Int])] = [
+            (3, 2, [2]),
+            (4, 0, [2, 3]),
+        ]
+
+        for failureCase in cases {
+            let device = Device(blockCount: 96)
+            device.failedWriteOrdinal = failureCase.failedOrdinal
+            withScratch { scratch in
+                var bootstrap = Bootstrap(
+                    device: device,
+                    volumeIdentifier: volume(82),
+                    nodeCapacity: 32,
+                    scratch: scratch
+                )
+                expect(
+                    requireFailure(&bootstrap, device: device)
+                        == .format(
+                            .writeFailed(
+                                block: failureCase.failedBlock,
+                                result: .transportFailure
+                            )
+                        ),
+                    "first-format write failure lost its exact block identity"
+                )
+                guard case .failure(.noValidSuperblock) = Provider.mount(
+                          device,
+                          expectedVolumeIdentifier: volume(82),
+                          scratch: scratch
+                      )
+                else { fail("failed first-format write published a valid snapshot") }
+            }
+            expect(
+                device.synchronizationWriteCounts == failureCase.barriers,
+                "failed root/publication write crossed a later durability barrier"
+            )
+            expect(
+                device.writeCount == failureCase.failedOrdinal,
+                "first-format write failure did not stop later block writes"
             )
         }
     }
