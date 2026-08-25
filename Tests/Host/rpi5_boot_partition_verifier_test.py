@@ -387,6 +387,60 @@ def enable_manifested_bootloader_update(
                 target.write(padded[start:start + reader.cluster_bytes])
 
 
+def enable_selector_rescue_bootloader_update(image: Path) -> None:
+    """Keep the rescue manifest self-consistent while enabling EEPROM updates."""
+
+    with image.open("r+b") as target:
+        mbr = target.read(512)
+        selector_start, selector_count = struct.unpack_from("<II", mbr, 454)
+        partition = {
+            "start_block": selector_start,
+            "block_count": selector_count,
+        }
+        files = media.FAT12SelectorVolume.read_files(target, partition)
+        original = files["config.txt"]
+        rewritten = original.replace(
+            b"bootloader_update=0",
+            b"bootloader_update=1",
+            1,
+        )
+        require(
+            rewritten != original and len(rewritten) == len(original),
+            "selector rescue configuration has no replaceable EEPROM setting",
+        )
+
+        selector = media.FAT12SelectorVolume
+        data_start = (
+            selector_start
+            + selector.reserved_sectors
+            + selector.fat_count * selector.fat_sectors
+            + selector.root_directory_sectors
+        )
+        config_cluster = selector.first_file_cluster + 1
+        config_offset = (
+            data_start + config_cluster - selector.first_file_cluster
+        ) * 512
+        target.seek(config_offset)
+        target.write(rewritten)
+
+        target.seek(selector_start * 512)
+        boot = bytearray(target.read(512))
+        manifest_start = selector.rescue_manifest_offset
+        digest_start = manifest_start + 32
+        boot[digest_start:digest_start + 32] = hashlib.sha256(
+            rewritten
+        ).digest()
+        struct.pack_into(
+            "<I",
+            boot,
+            manifest_start + 188,
+            zlib.crc32(boot[manifest_start:manifest_start + 188])
+                & 0xFFFF_FFFF,
+        )
+        target.seek(selector_start * 512)
+        target.write(boot)
+
+
 def rewrite_as_legacy_v1(image: Path) -> None:
     with image.open("r+b") as target:
         mbr = bytearray(target.read(512))
@@ -571,6 +625,15 @@ def main() -> int:
                 "an unmanifested firmware-visible EEPROM updater was accepted",
             )
 
+        unsafe_rescue = root / "selector-rescue-eeprom-update-enabled.img"
+        shutil.copyfile(pristine, unsafe_rescue)
+        enable_selector_rescue_bootloader_update(unsafe_rescue)
+        error = verify(unsafe_rescue, should_succeed=False)
+        require(
+            "unsafe EEPROM update policy in selector config.txt" in error,
+            "self-consistent factory rescue configuration enabled EEPROM updates",
+        )
+
         wrong_selector = root / "selector-journal-disagreement.img"
         shutil.copyfile(pristine, wrong_selector)
         set_selector_default_b(wrong_selector)
@@ -739,7 +802,7 @@ def main() -> int:
             "boot verifier did not explicitly refuse legacy A/B media",
         )
 
-    print("Raspberry Pi 5 boot partition verifier: 16 groups passed")
+    print("Raspberry Pi 5 boot partition verifier: 17 groups passed")
     return 0
 
 

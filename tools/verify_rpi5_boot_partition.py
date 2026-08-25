@@ -207,7 +207,12 @@ def read_mbr_boot_partitions(
         return entries, {"A": layout["boot"]}, None, None
     boot_control = require_current_ab_layout(image, layout)
     selector = layout["selector"]
-    autoboot = media.FAT12SelectorVolume.read_autoboot(image, selector)
+    selector_files = media.FAT12SelectorVolume.read_files(image, selector)
+    media.validate_eeprom_update_policy(
+        selector_files["config.txt"],
+        "selector config.txt",
+    )
+    autoboot = selector_files["autoboot.txt"]
     selector_default = "A" if autoboot == media.SELECTOR_AUTOBOOT_A else "B"
     return entries, {
         "A": layout["slot_a"],
