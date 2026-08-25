@@ -148,6 +148,7 @@ enum GPUSubmissionEnqueueRejection: Equatable {
     case wrongQueue
     case sequenceNotIncreasing
     case signalNotIncreasing
+    case selfWaitBeyondSignaledWork
     case capacityExhausted
 }
 
@@ -207,6 +208,12 @@ struct GPUOrderedSubmissionQueue {
         if let signal = metadata.signal,
            signal.value <= lastAcceptedSignalValue {
             return .rejected(.signalNotIncreasing)
+        }
+        if let selfWait = metadata.waits.fence(for: queue),
+           selfWait.value > lastAcceptedSignalValue {
+            // FIFO execution cannot reach this submission's signal while it
+            // is blocked on a same-queue fence no earlier work can produce.
+            return .rejected(.selfWaitBeyondSignaledWork)
         }
         guard count < capacity else {
             return .rejected(.capacityExhausted)

@@ -13,7 +13,8 @@ struct GPUCommandIRTests {
         ordersAndCoalescesFenceWaits()
         validatesSubmissionMetadata()
         preservesSubmissionFIFOAndFenceOrder()
-        print("GPU command IR host tests: 12 groups passed")
+        rejectsFutureSelfQueueFenceWaits()
+        print("GPU command IR host tests: 13 groups passed")
     }
 
     private static func validatesFixedGeometryAndIdentifiers() {
@@ -490,6 +491,89 @@ struct GPUCommandIRTests {
         )
         expect(fifo.lastAcceptedSignalValue == 11, "signal watermark")
         _ = copy.dequeue()
+    }
+
+    private static func rejectsFutureSelfQueueFenceWaits() {
+        var fifo = requireSubmissionQueue(queueID: 1, capacity: 4)
+        var firstWaits = requireWaitSet()
+        _ = firstWaits.add(fence(queue: 1, value: 5))
+        let firstDeadlock = GPUCommandSubmission(
+            commandBuffer: commandBufferID(201),
+            metadata: requireMetadata(
+                queueID: 1,
+                sequence: 1,
+                frameID: 1,
+                waits: firstWaits,
+                signalValue: 6
+            )
+        )
+        expect(
+            fifo.enqueue(firstDeadlock)
+                == .rejected(.selfWaitBeyondSignaledWork),
+            "queue accepted a wait on its own unsignaled first fence"
+        )
+        expect(
+            fifo.count == 0
+                && fifo.lastAcceptedSequenceNumber == 0
+                && fifo.lastAcceptedSignalValue == 0,
+            "self-deadlocking rejection mutated queue ownership"
+        )
+
+        expect(
+            fifo.enqueue(
+                submission(bufferID: 202, queueID: 1, sequence: 1, signal: 5)
+            ) == .enqueued(index: 0),
+            "initial fence signal was not published"
+        )
+        let satisfiedSelfWait = GPUCommandSubmission(
+            commandBuffer: commandBufferID(203),
+            metadata: requireMetadata(
+                queueID: 1,
+                sequence: 2,
+                frameID: 2,
+                waits: firstWaits,
+                signalValue: 6
+            )
+        )
+        expect(
+            fifo.enqueue(satisfiedSelfWait) == .enqueued(index: 1),
+            "wait on an earlier same-queue signal was rejected"
+        )
+
+        var futureWaits = requireWaitSet()
+        _ = futureWaits.add(fence(queue: 1, value: 7))
+        let futureDeadlock = GPUCommandSubmission(
+            commandBuffer: commandBufferID(204),
+            metadata: requireMetadata(
+                queueID: 1,
+                sequence: 3,
+                frameID: 3,
+                waits: futureWaits,
+                signalValue: 8
+            )
+        )
+        expect(
+            fifo.enqueue(futureDeadlock)
+                == .rejected(.selfWaitBeyondSignaledWork),
+            "queue accepted a same-queue wait ahead of prior signal watermark"
+        )
+
+        var foreignWaits = requireWaitSet()
+        _ = foreignWaits.add(fence(queue: 2, value: 999))
+        let crossQueueWait = GPUCommandSubmission(
+            commandBuffer: commandBufferID(205),
+            metadata: requireMetadata(
+                queueID: 1,
+                sequence: 3,
+                frameID: 3,
+                waits: foreignWaits,
+                signalValue: 7
+            )
+        )
+        expect(
+            fifo.enqueue(crossQueueWait) == .enqueued(index: 2),
+            "independent queue dependency was rejected"
+        )
     }
 
     private static func fixed(_ value: Int) -> GPUFixed16 {
