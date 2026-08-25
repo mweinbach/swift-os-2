@@ -67,6 +67,47 @@ private enum VirtIONetworkDeviceState: UInt8 {
     case faulted
 }
 
+/// Up to 256 inline descriptor-ownership bits keep used-ring validation
+/// allocation-free while distinguishing completed, pending, and recycled IDs.
+private struct VirtIONetworkReceiveDescriptorOwnership {
+    private var word0: UInt64 = 0
+    private var word1: UInt64 = 0
+    private var word2: UInt64 = 0
+    private var word3: UInt64 = 0
+
+    mutating func publish(_ descriptorID: UInt16) {
+        let bit = UInt64(1) << UInt64(descriptorID & 63)
+        switch descriptorID >> 6 {
+        case 0: word0 |= bit
+        case 1: word1 |= bit
+        case 2: word2 |= bit
+        case 3: word3 |= bit
+        default: break
+        }
+    }
+
+    mutating func claimCompletion(_ descriptorID: UInt16) -> Bool {
+        let bit = UInt64(1) << UInt64(descriptorID & 63)
+        switch descriptorID >> 6 {
+        case 0:
+            guard word0 & bit != 0 else { return false }
+            word0 &= ~bit
+        case 1:
+            guard word1 & bit != 0 else { return false }
+            word1 &= ~bit
+        case 2:
+            guard word2 & bit != 0 else { return false }
+            word2 &= ~bit
+        case 3:
+            guard word3 & bit != 0 else { return false }
+            word3 &= ~bit
+        default:
+            return false
+        }
+        return true
+    }
+}
+
 enum VirtIONetworkFeature {
     static let mtu: UInt64 = 1 << 3
     static let mac: UInt64 = 1 << 5
@@ -247,7 +288,10 @@ struct VirtIONetworkDevice<Registers: VirtIONetworkRegisterAccess>: NetworkLink 
     private let maximumPollCount: UInt64
     private var state: VirtIONetworkDeviceState = .cold
     private var receiveUsedIndex: UInt16 = 0
+    private var receiveValidatedUsedIndex: UInt16 = 0
     private var receiveAvailableIndex: UInt16 = 0
+    private var receiveDescriptorOwnership =
+        VirtIONetworkReceiveDescriptorOwnership()
     private var transmitUsedIndex: UInt16 = 0
     private var transmitAvailableIndex: UInt16 = 0
 
@@ -404,12 +448,23 @@ struct VirtIONetworkDevice<Registers: VirtIONetworkRegisterAccess>: NetworkLink 
             at: queue.cpuPhysicalAddress + layout.usedOffset + 2
         )
         let pending = observedUsedIndex &- receiveUsedIndex
-        guard pending > 0 else { return .noPacket }
-        guard pending <= layout.size else {
+        let previouslyValidated = receiveValidatedUsedIndex &- receiveUsedIndex
+        guard pending <= layout.size,
+              previouslyValidated <= pending
+        else {
             faultDevice()
             return .deviceFault
         }
+        guard pending > 0 else { return .noPacket }
         registers.synchronizeDMA()
+        guard validateReceiveCompletions(
+                  observedUsedIndex: observedUsedIndex,
+                  previouslyValidated: previouslyValidated
+              )
+        else {
+            faultDevice()
+            return .deviceFault
+        }
 
         let usedSlot = UInt64(receiveUsedIndex % layout.size)
         let usedElement = queue.cpuPhysicalAddress
@@ -720,6 +775,7 @@ struct VirtIONetworkDevice<Registers: VirtIONetworkRegisterAccess>: NetworkLink 
     private mutating func prepareReceiveDescriptors() {
         let queue = storage.receiveQueue
         let layout = storage.receiveQueueLayout
+        var ownership = VirtIONetworkReceiveDescriptorOwnership()
         var index: UInt16 = 0
         PhysicalBytes.writeLE16(
             1,
@@ -743,6 +799,7 @@ struct VirtIONetworkDevice<Registers: VirtIONetworkRegisterAccess>: NetworkLink 
                 at: queue.cpuPhysicalAddress
                     + layout.availableOffset + 4 + UInt64(index) * 2
             )
+            ownership.publish(index)
             index &+= 1
         }
         registers.synchronizeDMA()
@@ -752,6 +809,7 @@ struct VirtIONetworkDevice<Registers: VirtIONetworkRegisterAccess>: NetworkLink 
             at: queue.cpuPhysicalAddress + layout.availableOffset + 2
         )
         registers.synchronizeDMA()
+        receiveDescriptorOwnership = ownership
     }
 
     private func prepareTransmitQueue() {
@@ -778,6 +836,48 @@ struct VirtIONetworkDevice<Registers: VirtIONetworkRegisterAccess>: NetworkLink 
         PhysicalBytes.writeLE16(0, at: address + 14)
     }
 
+    private mutating func validateReceiveCompletions(
+        observedUsedIndex: UInt16,
+        previouslyValidated: UInt16
+    ) -> Bool {
+        let queue = storage.receiveQueue
+        let layout = storage.receiveQueueLayout
+        let unvalidated = observedUsedIndex &- receiveValidatedUsedIndex
+        guard unvalidated <= layout.size - previouslyValidated else {
+            return false
+        }
+
+        // Snapshot the complete newly published prefix before exposing a
+        // packet or recycling its descriptor. Already validated completions
+        // retain their claimed bits across the one-packet polling boundary.
+        var ownership = receiveDescriptorOwnership
+        var offset: UInt16 = 0
+        while offset < unvalidated {
+            let usedSlot = UInt64(
+                (receiveValidatedUsedIndex &+ offset) % layout.size
+            )
+            let usedElement = queue.cpuPhysicalAddress
+                + layout.usedOffset + 4 + usedSlot * 8
+            let descriptorID = PhysicalBytes.readLE32(at: usedElement)
+            let totalByteCount = PhysicalBytes.readLE32(at: usedElement + 4)
+            guard descriptorID < UInt32(layout.size),
+                  totalByteCount >= UInt32(
+                      VirtIONetworkConfiguration.virtioHeaderByteCount
+                          + VirtIONetworkConfiguration.ethernetHeaderByteCount
+                  ),
+                  UInt64(totalByteCount)
+                      <= VirtIONetworkConfiguration.packetBufferByteCount,
+                  ownership.claimCompletion(UInt16(descriptorID))
+            else {
+                return false
+            }
+            offset &+= 1
+        }
+        receiveDescriptorOwnership = ownership
+        receiveValidatedUsedIndex = observedUsedIndex
+        return true
+    }
+
     private mutating func recycleReceiveDescriptor(_ descriptorID: UInt16) {
         let queue = storage.receiveQueue
         let layout = storage.receiveQueueLayout
@@ -794,6 +894,7 @@ struct VirtIONetworkDevice<Registers: VirtIONetworkRegisterAccess>: NetworkLink 
             at: queue.cpuPhysicalAddress + layout.availableOffset + 2
         )
         registers.synchronizeDMA()
+        receiveDescriptorOwnership.publish(descriptorID)
         registers.write32(0, at: VirtIONetworkMMIORegisterLayout.queueNotify)
     }
 

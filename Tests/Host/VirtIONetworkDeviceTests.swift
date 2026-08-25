@@ -257,10 +257,11 @@ struct VirtIONetworkDeviceTests {
         negotiatesModernNetworkFeaturesAndTwoQueues()
         receivesAndRecyclesPackets()
         consumesPacketsWhenOutputIsTooSmall()
+        rejectsCorruptedReceiveOwnershipBeforePublication()
         transmitsThroughQueueOne()
         rejectsUnsupportedDevicesAndConfigurations()
         faultsOnMalformedCompletionsAndTimeouts()
-        print("VirtIO network device: 7 groups passed")
+        print("VirtIO network device: 8 groups passed")
     }
 
     private static func validatesSplitQueueAndCallerOwnedStorage() {
@@ -502,6 +503,160 @@ struct VirtIONetworkDeviceTests {
         }
     }
 
+    private static func rejectsCorruptedReceiveOwnershipBeforePublication() {
+        withFixture { device, hardware, storage in
+            require(device.initialize() == .ready, "fixture did not initialize")
+            let frame = [UInt8](repeating: 0x71, count: 60)
+            injectReceivePacket(
+                descriptorID: 2,
+                frame: frame,
+                storage: storage,
+                hardware: hardware
+            )
+            injectReceivePacket(
+                descriptorID: 2,
+                frame: [UInt8](repeating: 0x72, count: frame.count),
+                storage: storage,
+                hardware: hardware
+            )
+            let availableIndexAddress = storage.receiveQueue.cpuPhysicalAddress
+                + storage.receiveQueueLayout.availableOffset + 2
+            let notifications = hardware.notificationQueues.count
+            var output = [UInt8](repeating: 0xa5, count: frame.count)
+            require(
+                output.withUnsafeMutableBytes { device.pollReceive(into: $0) }
+                    == .deviceFault,
+                "duplicate RX completion already present in the used ring was accepted"
+            )
+            require(
+                PhysicalBytes.readLE16(at: availableIndexAddress) == 4,
+                "duplicate RX completion recycled a descriptor before validation"
+            )
+            require(
+                output == [UInt8](repeating: 0xa5, count: frame.count),
+                "duplicate RX completion exposed a partially validated packet"
+            )
+            require(
+                hardware.notificationQueues.count == notifications
+                    && hardware.status & 128 != 0,
+                "duplicate RX completion changed published ownership before faulting"
+            )
+        }
+
+        withFixture { device, hardware, storage in
+            require(device.initialize() == .ready, "fixture did not initialize")
+            let frame = [UInt8](repeating: 0x73, count: 60)
+            injectReceivePacket(
+                descriptorID: 1,
+                frame: frame,
+                storage: storage,
+                hardware: hardware
+            )
+            injectReceivePacket(
+                descriptorID: 3,
+                frame: frame,
+                storage: storage,
+                hardware: hardware
+            )
+            let usedAddress = storage.receiveQueue.cpuPhysicalAddress
+                + storage.receiveQueueLayout.usedOffset
+            PhysicalBytes.writeLE32(
+                UInt32(storage.receiveQueueLayout.size),
+                at: usedAddress + 12
+            )
+            var output = [UInt8](repeating: 0xa6, count: frame.count)
+            require(
+                output.withUnsafeMutableBytes { device.pollReceive(into: $0) }
+                    == .deviceFault,
+                "out-of-range RX descriptor hidden after a valid completion was accepted"
+            )
+            require(
+                PhysicalBytes.readLE16(
+                    at: storage.receiveQueue.cpuPhysicalAddress
+                        + storage.receiveQueueLayout.availableOffset + 2
+                ) == 4
+                    && output == [UInt8](repeating: 0xa6, count: frame.count),
+                "invalid RX completion partially published or exposed its valid prefix"
+            )
+        }
+
+        withFixture { device, hardware, storage in
+            require(device.initialize() == .ready, "fixture did not initialize")
+            let first = [UInt8](repeating: 0x74, count: 60)
+            let second = [UInt8](repeating: 0x75, count: 60)
+            injectReceivePacket(
+                descriptorID: 1,
+                frame: first,
+                storage: storage,
+                hardware: hardware
+            )
+            injectReceivePacket(
+                descriptorID: 2,
+                frame: second,
+                storage: storage,
+                hardware: hardware
+            )
+            var output = [UInt8](repeating: 0, count: first.count)
+            require(
+                output.withUnsafeMutableBytes { device.pollReceive(into: $0) }
+                    == .received(byteCount: first.count),
+                "valid RX prefix did not remain consumable"
+            )
+            require(output == first, "valid RX prefix payload changed")
+            injectReceivePacket(
+                descriptorID: 2,
+                frame: [UInt8](repeating: 0x76, count: second.count),
+                storage: storage,
+                hardware: hardware
+            )
+            output = [UInt8](repeating: 0xa7, count: first.count)
+            require(
+                output.withUnsafeMutableBytes { device.pollReceive(into: $0) }
+                    == .deviceFault,
+                "duplicate RX completion spanning bounded polls was accepted"
+            )
+            require(
+                PhysicalBytes.readLE16(
+                    at: storage.receiveQueue.cpuPhysicalAddress
+                        + storage.receiveQueueLayout.availableOffset + 2
+                ) == 5
+                    && output == [UInt8](repeating: 0xa7, count: first.count),
+                "cross-poll RX corruption recycled or exposed its pending descriptor"
+            )
+        }
+
+        withFixture(receiveQueueSize: 256) { device, hardware, storage in
+            require(device.initialize() == .ready, "maximum RX queue was rejected")
+            let descriptorIDs: [UInt16] = [63, 64, 127, 128, 191, 192, 255]
+            for descriptorID in descriptorIDs {
+                injectReceivePacket(
+                    descriptorID: descriptorID,
+                    frame: [UInt8](
+                        repeating: UInt8(truncatingIfNeeded: descriptorID),
+                        count: 60
+                    ),
+                    storage: storage,
+                    hardware: hardware
+                )
+            }
+            for descriptorID in descriptorIDs {
+                var output = [UInt8](repeating: 0, count: 60)
+                require(
+                    output.withUnsafeMutableBytes { device.pollReceive(into: $0) }
+                        == .received(byteCount: output.count),
+                    "maximum RX queue lost a descriptor across an ownership word"
+                )
+                require(
+                    output == [UInt8](
+                        repeating: UInt8(truncatingIfNeeded: descriptorID),
+                        count: output.count
+                    ),
+                    "maximum RX queue returned the wrong descriptor payload"
+                )
+            }
+        }
+    }
+
     private static func transmitsThroughQueueOne() {
         withFixture { device, hardware, storage in
             require(device.initialize() == .ready, "fixture did not initialize")
@@ -711,6 +866,7 @@ struct VirtIONetworkDeviceTests {
 
     private static func withFixture(
         maximumPollCount: UInt64 = 8,
+        receiveQueueSize: UInt16 = 4,
         configure: (VirtIONetworkTestHardware) -> Void = { _ in },
         _ body: (
             inout TestVirtIONetworkDevice,
@@ -718,9 +874,25 @@ struct VirtIONetworkDeviceTests {
             VirtIONetworkDMAStorage
         ) -> Void
     ) {
-        var receiveQueueBytes = [UInt8](repeating: 0, count: 4_096)
+        guard let receiveQueueLayout = VirtIONetworkSplitQueueLayout(
+                  size: receiveQueueSize
+              )
+        else {
+            fail("invalid fixture receive queue size")
+        }
+        let receiveQueueByteCount = max(
+            4_096,
+            Int(receiveQueueLayout.requiredByteCount)
+        )
+        var receiveQueueBytes = [UInt8](
+            repeating: 0,
+            count: receiveQueueByteCount
+        )
         var transmitQueueBytes = [UInt8](repeating: 0, count: 4_096)
-        var receiveBufferBytes = [UInt8](repeating: 0, count: 4 * 1_536)
+        var receiveBufferBytes = [UInt8](
+            repeating: 0,
+            count: Int(receiveQueueSize) * 1_536
+        )
         var transmitBufferBytes = [UInt8](repeating: 0, count: 1_536)
         receiveQueueBytes.withUnsafeMutableBytes { receiveQueue in
             transmitQueueBytes.withUnsafeMutableBytes { transmitQueue in
@@ -743,7 +915,7 @@ struct VirtIONetworkDeviceTests {
                                       device: receiveQueueValue,
                                       bytes: UInt64(receiveQueue.count)
                                   ),
-                                  receiveQueueSize: 4,
+                                  receiveQueueSize: receiveQueueSize,
                                   transmitQueue: mapping(
                                       cpu: transmitQueueValue,
                                       device: transmitQueueValue,
@@ -765,6 +937,7 @@ struct VirtIONetworkDeviceTests {
                             fail("valid fixture storage was rejected")
                         }
                         let hardware = VirtIONetworkTestHardware()
+                        hardware.queueMaximum[0] = UInt32(receiveQueueSize)
                         configure(hardware)
                         var device = TestVirtIONetworkDevice(
                             registers: VirtIONetworkTestRegisters(
