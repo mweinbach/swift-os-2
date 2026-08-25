@@ -1555,6 +1555,16 @@ def is_forbidden_eeprom_update_name(name: str) -> bool:
     )
 
 
+def pi5_firmware_boot_modes(section: str) -> tuple[bool, bool] | None:
+    if section in ("all", "pi5"):
+        return True, True
+    if section == "tryboot":
+        return False, True
+    if section in NON_RPI5_CONFIG_SECTIONS:
+        return False, False
+    return None
+
+
 def validate_eeprom_update_policy(contents: bytes, relative: str) -> None:
     """Keep EEPROM updates disabled on Pi 5 normal and one-shot trial boots."""
 
@@ -1568,15 +1578,6 @@ def validate_eeprom_update_policy(contents: bytes, relative: str) -> None:
     trial: str | None = None
     section = "all"
 
-    def active_boot_modes() -> tuple[bool, bool] | None:
-        if section in ("all", "pi5"):
-            return True, True
-        if section == "tryboot":
-            return False, True
-        if section in NON_RPI5_CONFIG_SECTIONS:
-            return False, False
-        return None
-
     for raw_line in lines:
         line = raw_line.partition("#")[0].strip()
         if not line:
@@ -1589,7 +1590,7 @@ def validate_eeprom_update_policy(contents: bytes, relative: str) -> None:
 
         keyword = line.split(maxsplit=1)[0].casefold()
         if keyword == "include":
-            modes = active_boot_modes()
+            modes = pi5_firmware_boot_modes(section)
             if modes is None or any(modes):
                 raise MediaError(
                     f"{failure}: configuration includes are unsupported"
@@ -1599,7 +1600,7 @@ def validate_eeprom_update_policy(contents: bytes, relative: str) -> None:
         key, separator, value = line.partition("=")
         if not separator or key.strip().casefold() != "bootloader_update":
             continue
-        modes = active_boot_modes()
+        modes = pi5_firmware_boot_modes(section)
         if modes is None:
             raise MediaError(
                 f"{failure}: ambiguous conditional section [{section}]"
@@ -1613,6 +1614,60 @@ def validate_eeprom_update_policy(contents: bytes, relative: str) -> None:
         raise MediaError(failure)
 
 
+def validate_rollback_watchdog_policy(
+    contents: bytes,
+    relative: str,
+    *,
+    rescue: bool,
+) -> None:
+    """Require a 15-second partition-zero watchdog only for candidate tryboot."""
+
+    failure = f"unsafe rollback watchdog policy in {relative}"
+    try:
+        lines = contents.decode("utf-8").splitlines()
+    except UnicodeDecodeError as error:
+        raise MediaError(f"{failure}: configuration is not UTF-8") from error
+
+    section = "all"
+    normal: dict[str, str] = {}
+    trial: dict[str, str] = {}
+    watchdog_keys = {"kernel_watchdog_timeout", "kernel_watchdog_partition"}
+    for raw_line in lines:
+        line = raw_line.partition("#")[0].strip()
+        if not line:
+            continue
+        if line.startswith("["):
+            if not line.endswith("]") or len(line) <= 2:
+                raise MediaError(f"{failure}: malformed conditional section")
+            section = line[1:-1].strip().casefold()
+            continue
+
+        key, separator, value = line.partition("=")
+        key = key.strip().casefold()
+        if not separator or key not in watchdog_keys:
+            continue
+        modes = pi5_firmware_boot_modes(section)
+        if modes is None:
+            raise MediaError(
+                f"{failure}: ambiguous conditional section [{section}]"
+            )
+        if modes[0]:
+            normal[key] = value.strip()
+        if modes[1]:
+            trial[key] = value.strip()
+
+    if rescue:
+        if normal or trial:
+            raise MediaError(failure)
+        return
+    if (
+        normal
+        or trial.get("kernel_watchdog_timeout") != "15"
+        or trial.get("kernel_watchdog_partition") != "0"
+    ):
+        raise MediaError(failure)
+
+
 def validate_boot_package_eeprom_policy(files: dict[str, bytes]) -> None:
     for relative in ("config.txt", "RESCUE-CONFIG.txt"):
         contents = files.get(relative)
@@ -1621,6 +1676,11 @@ def validate_boot_package_eeprom_policy(files: dict[str, bytes]) -> None:
                 f"unsafe EEPROM update policy in {relative}: configuration is missing"
             )
         validate_eeprom_update_policy(contents, relative)
+        validate_rollback_watchdog_policy(
+            contents,
+            relative,
+            rescue=relative == "RESCUE-CONFIG.txt",
+        )
 
 
 def package_files(package: Path) -> dict[str, bytes]:
@@ -2589,6 +2649,11 @@ def verify_fat32_boot_manifest(
             contents = files.get(relative)
             if contents is not None:
                 validate_eeprom_update_policy(contents, relative)
+                validate_rollback_watchdog_policy(
+                    contents,
+                    relative,
+                    rescue=relative == "RESCUE-CONFIG.txt",
+                )
     return {
         "format": "swiftos-rpi5-boot-verification-v1",
         "manifest": {
@@ -3551,6 +3616,11 @@ def inspect_image(path: Path) -> dict[str, object]:
                 validate_eeprom_update_policy(
                     selector_files["config.txt"],
                     "selector config.txt",
+                )
+                validate_rollback_watchdog_policy(
+                    selector_files["config.txt"],
+                    "selector config.txt",
+                    rescue=True,
                 )
             slot_reports = {
                 "A": inspect_ab_boot_slot(

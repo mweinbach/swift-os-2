@@ -735,6 +735,60 @@ def main() -> int:
             "unsafe EEPROM update policy in config.txt",
         )
 
+        rescue_config = (package / "RESCUE-CONFIG.txt").read_bytes()
+        unsafe_watchdog_configs = (
+            (
+                "missing-trial-timeout",
+                "config.txt",
+                original_config.replace(b"kernel_watchdog_timeout=15\n", b""),
+            ),
+            (
+                "unencodable-trial-timeout",
+                "config.txt",
+                original_config.replace(
+                    b"kernel_watchdog_timeout=15\n",
+                    b"kernel_watchdog_timeout=16\n",
+                ),
+            ),
+            (
+                "wrong-reset-partition",
+                "config.txt",
+                original_config.replace(
+                    b"kernel_watchdog_partition=0\n",
+                    b"kernel_watchdog_partition=2\n",
+                ),
+            ),
+            (
+                "stable-boot-watchdog",
+                "config.txt",
+                original_config
+                    + b"\n[all]\nkernel_watchdog_timeout=15\n"
+                    + b"kernel_watchdog_partition=0\n",
+            ),
+            (
+                "ambiguous-watchdog-condition",
+                "config.txt",
+                original_config
+                    + b"\n[EDID=unverified]\nkernel_watchdog_partition=2\n",
+            ),
+            (
+                "rescue-boot-watchdog",
+                "RESCUE-CONFIG.txt",
+                rescue_config
+                    + b"\n[all]\nkernel_watchdog_timeout=15\n"
+                    + b"kernel_watchdog_partition=0\n",
+            ),
+        )
+        for label, relative, contents in unsafe_watchdog_configs:
+            watchdog_package = root / f"watchdog-{label}"
+            shutil.copytree(package, watchdog_package)
+            replace_hashed_package_file(watchdog_package, relative, contents)
+            require_build_rejected(
+                watchdog_package,
+                root / f"watchdog-{label}.img",
+                f"unsafe rollback watchdog policy in {relative}",
+            )
+
         duplicate_manifest_package = root / "duplicate-manifest"
         shutil.copytree(package, duplicate_manifest_package)
         manifest_path = duplicate_manifest_package / "SHA256SUMS"
@@ -758,7 +812,9 @@ def main() -> int:
             "config.txt",
             original_config
                 + b"\n[pi4]\nbootloader_update=1\n"
-                + b"[none]\nbootloader_update=1\n",
+                + b"kernel_watchdog_timeout=99\n"
+                + b"[none]\nbootloader_update=1\n"
+                + b"kernel_watchdog_partition=3\n",
         )
         inactive_policy_image = root / "inactive-eeprom-policy.img"
         build(inactive_package, inactive_policy_image)
