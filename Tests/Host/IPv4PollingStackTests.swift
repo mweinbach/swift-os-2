@@ -19,6 +19,9 @@ struct IPv4PollingStackTests {
         answersARPRequestsAndBoundsTheCache()
         preservesDeadlinesAndNeighborAgeAcrossCounterWrap()
         rejectsMalformedDHCPLeaseParameters()
+        drivesDHCPRenewalRebindingAndExpiry()
+        drivesDHCPMaintenancePacketsAndRevokesExpiredAddresses()
+        preservesDHCPLeaseDeadlinesAcrossCounterWrap()
         rejectsSpoofedDHCPEnvelopesAndAcceptsRelays()
         rejectsForeignDHCPServersAndUnsolicitedARP()
         rejectsInvalidARPClaimsAndReplyEnvelopes()
@@ -26,7 +29,7 @@ struct IPv4PollingStackTests {
         rejectsBroadcastICMPEchoAmplification()
         answersICMPEchoRequests()
         deliversInboundUDPAndRejectsInvalidBounds()
-        print("IPv4 polling stack: 13 groups passed")
+        print("IPv4 polling stack: 16 groups passed")
     }
 
     private static func drivesDHCPDiscoverOfferRequestAndAck() {
@@ -201,7 +204,7 @@ struct IPv4PollingStackTests {
         )
         expect(readOption(61, from: encoded)?.count == 7,
                "client identifier option")
-        expect(readOption(55, from: encoded)?.count == 5,
+        expect(readOption(55, from: encoded)?.count == 7,
                "parameter request list")
 
         var malformedReply = makeDHCPReply(
@@ -738,6 +741,516 @@ struct IPv4PollingStackTests {
         else {
             fail("valid /31 DHCP acknowledgement was rejected")
         }
+    }
+
+    private static func drivesDHCPRenewalRebindingAndExpiry() {
+        let transaction: UInt32 = 0x1ea5_e002
+        let address = IPv4Address(10, 13, 0, 22)
+        let server = IPv4Address(10, 13, 0, 1)
+        var client = DHCPv4Client(
+            hardwareAddress: localMAC,
+            transactionIdentifier: transaction,
+            retryPolicy: timing.dhcpRetryPolicy
+        )
+        client.start(nowTicks: 0)
+        let offer = makeDHCPReply(
+            messageType: .offer,
+            transactionIdentifier: transaction,
+            clientHardwareAddress: localMAC,
+            offeredAddress: address,
+            serverIdentifier: server,
+            subnetMask: IPv4Address(255, 255, 255, 0),
+            leaseDurationSeconds: 8,
+            renewalTimeSeconds: 2,
+            rebindingTimeSeconds: 6
+        )
+        let offerResult = offer.withUnsafeBytes {
+            client.receive($0, nowTicks: 0)
+        }
+        guard case .offered = offerResult else {
+            fail("DHCP lifecycle regression could not select its finite lease")
+        }
+        let acknowledgement = makeDHCPReply(
+            messageType: .acknowledgement,
+            transactionIdentifier: transaction,
+            clientHardwareAddress: localMAC,
+            offeredAddress: address,
+            serverIdentifier: server,
+            subnetMask: IPv4Address(255, 255, 255, 0),
+            leaseDurationSeconds: 8,
+            renewalTimeSeconds: 2,
+            rebindingTimeSeconds: 6
+        )
+        let acknowledgementResult = acknowledgement.withUnsafeBytes {
+            client.receive($0, nowTicks: 0)
+        }
+        guard case .bound = acknowledgementResult else {
+            fail("DHCP lifecycle regression could not bind its finite lease")
+        }
+        expect(client.actionDue(nowTicks: 1) == nil,
+               "finite DHCP lease renewed before its configured T1")
+        expect(client.actionDue(nowTicks: 2) == .sendRenewal,
+               "finite DHCP lease never entered renewal at configured T1")
+        expect(client.phase == .renewing,
+               "finite DHCP lease did not enter the renewing phase")
+        expect(client.renewalDeadlineTicks == 2,
+               "DHCP option 58 did not select the renewal deadline")
+        expect(client.rebindingDeadlineTicks == 6,
+               "DHCP option 59 did not select the rebinding deadline")
+        expect(client.leaseExpirationDeadlineTicks == 8,
+               "DHCP finite lease expiration deadline changed")
+
+        var encoded = [UInt8](repeating: 0, count: 300)
+        let renewalResult = encoded.withUnsafeMutableBytes {
+            client.encode(action: .sendRenewal, into: $0)
+        }
+        expect(renewalResult == .encoded(byteCount: 300),
+               "DHCP renewal request could not be encoded")
+        expect(encoded[10] == 0 && encoded[11] == 0,
+               "unicast DHCP renewal retained the broadcast flag")
+        encoded.withUnsafeBytes {
+            expect(IPv4Address.decode(from: $0, at: 12) == address,
+                   "DHCP renewal did not populate ciaddr")
+        }
+        expect(readOption(50, from: encoded) == nil,
+               "DHCP renewal retained the selecting requested-address option")
+        expect(readOption(54, from: encoded) == nil,
+               "DHCP renewal retained the selecting server-id option")
+        client.noteTransmitted(action: .sendRenewal, nowTicks: 2)
+        expect(client.actionDue(nowTicks: 5) == nil,
+               "DHCP renewal retried before its bounded retry interval")
+        expect(client.actionDue(nowTicks: 6) == .sendRebind,
+               "DHCP renewal did not transition to rebind at configured T2")
+        expect(client.phase == .rebinding,
+               "finite DHCP lease did not enter the rebinding phase")
+        let rebindingResult = encoded.withUnsafeMutableBytes {
+            client.encode(action: .sendRebind, into: $0)
+        }
+        expect(rebindingResult == .encoded(byteCount: 300),
+               "DHCP rebinding request could not be encoded")
+        expect(encoded[10] == 0x80 && encoded[11] == 0,
+               "broadcast DHCP rebinding cleared its broadcast flag")
+        expect(readOption(50, from: encoded) == nil,
+               "DHCP rebinding retained the requested-address option")
+        expect(readOption(54, from: encoded) == nil,
+               "DHCP rebinding retained the selected-server option")
+
+        let replacementServer = IPv4Address(10, 13, 0, 2)
+        let replacementAcknowledgement = makeDHCPReply(
+            messageType: .acknowledgement,
+            transactionIdentifier: transaction,
+            clientHardwareAddress: localMAC,
+            offeredAddress: address,
+            serverIdentifier: replacementServer,
+            subnetMask: IPv4Address(255, 255, 255, 0),
+            leaseDurationSeconds: 12,
+            renewalTimeSeconds: 3,
+            rebindingTimeSeconds: 9
+        )
+        let replacementResult = replacementAcknowledgement.withUnsafeBytes {
+            client.receive(
+                $0,
+                nowTicks: 6,
+                sourceAddress: replacementServer,
+                destinationAddress: address
+            )
+        }
+        guard case .bound(let replacementLease) = replacementResult,
+              replacementLease.serverIdentifier == replacementServer
+        else {
+            fail("DHCP rebinding rejected a valid replacement server")
+        }
+        expect(client.phase == .bound,
+               "DHCP rebinding acknowledgement did not restore bound state")
+        expect(client.renewalDeadlineTicks == 9,
+               "replacement DHCP ACK did not restart T1 from receipt time")
+        expect(client.leaseExpirationDeadlineTicks == 18,
+               "replacement DHCP ACK did not restart lease expiry")
+        expect(client.actionDue(nowTicks: 9) == .sendRenewal,
+               "replacement DHCP lease did not begin renewal")
+
+        let foreignNegativeAcknowledgement = makeDHCPReply(
+            messageType: .negativeAcknowledgement,
+            transactionIdentifier: transaction,
+            clientHardwareAddress: localMAC,
+            offeredAddress: .unspecified,
+            serverIdentifier: server
+        )
+        let foreignNegativeResult = foreignNegativeAcknowledgement.withUnsafeBytes {
+            client.receive(
+                $0,
+                nowTicks: 10,
+                sourceAddress: server,
+                destinationAddress: .limitedBroadcast
+            )
+        }
+        expect(foreignNegativeResult == .rejected(.serverIdentifierMismatch),
+               "a foreign DHCPNAK revoked an actively renewing lease")
+        expect(client.lease != nil,
+               "a foreign DHCPNAK cleared the active renewing lease")
+
+        let selectedNegativeAcknowledgement = makeDHCPReply(
+            messageType: .negativeAcknowledgement,
+            transactionIdentifier: transaction,
+            clientHardwareAddress: localMAC,
+            offeredAddress: .unspecified,
+            serverIdentifier: replacementServer
+        )
+        let selectedNegativeResult = selectedNegativeAcknowledgement.withUnsafeBytes {
+            client.receive(
+                $0,
+                nowTicks: 11,
+                sourceAddress: replacementServer,
+                destinationAddress: .limitedBroadcast
+            )
+        }
+        expect(selectedNegativeResult == .restartedAfterNegativeAcknowledgement,
+               "the selected renewal server could not revoke its lease")
+        expect(client.lease == nil && client.phase == .selecting,
+               "a valid DHCPNAK retained the revoked lease")
+        expect(client.actionDue(nowTicks: 11) == .sendDiscover,
+               "a valid DHCPNAK did not restart discovery immediately")
+    }
+
+    private static func drivesDHCPMaintenancePacketsAndRevokesExpiredAddresses() {
+        let transaction: UInt32 = 0x1ea5_e003
+        let address = IPv4Address(10, 14, 0, 22)
+        let server = IPv4Address(10, 14, 0, 1)
+        let lifecycleTiming = IPv4PollingStackTiming(
+            arpEntryLifetimeTicks: 1_000,
+            arpProbeIntervalTicks: 2,
+            dhcpRetryPolicy: DHCPv4RetryPolicy(
+                initialRetryTicks: 4,
+                maximumRetryTicks: 8
+            ),
+            counterFrequency: 10
+        )
+        var stack = IPv4PollingStack(
+            hardwareAddress: localMAC,
+            dhcpTransactionIdentifier: transaction,
+            timing: lifecycleTiming
+        )
+        var link = FakeNetworkLink(macAddress: localMAC)
+        var receive = [UInt8](repeating: 0, count: 1_514)
+        var transmit = [UInt8](repeating: 0, count: 1_514)
+        guard case .dhcpDiscoverSent = poll(
+            &stack,
+            link: &link,
+            nowTicks: 0,
+            receive: &receive,
+            transmit: &transmit
+        ) else {
+            fail("DHCP stack lifecycle did not start discovery")
+        }
+
+        let offer = makeDHCPReply(
+            messageType: .offer,
+            transactionIdentifier: transaction,
+            clientHardwareAddress: localMAC,
+            offeredAddress: address,
+            serverIdentifier: server,
+            subnetMask: IPv4Address(255, 255, 255, 0),
+            leaseDurationSeconds: 2
+        )
+        link.inboundFrame = makeUDPFrame(
+            sourceHardwareAddress: routerMAC,
+            destinationHardwareAddress: .broadcast,
+            sourceAddress: server,
+            destinationAddress: .limitedBroadcast,
+            sourcePort: 67,
+            destinationPort: 68,
+            payload: offer
+        )
+        guard case .dhcpRequestSent = poll(
+            &stack,
+            link: &link,
+            nowTicks: 1,
+            receive: &receive,
+            transmit: &transmit
+        ) else {
+            fail("DHCP stack lifecycle did not request its finite lease")
+        }
+        let acknowledgement = makeDHCPReply(
+            messageType: .acknowledgement,
+            transactionIdentifier: transaction,
+            clientHardwareAddress: localMAC,
+            offeredAddress: address,
+            serverIdentifier: server,
+            subnetMask: IPv4Address(255, 255, 255, 0),
+            leaseDurationSeconds: 2
+        )
+        link.inboundFrame = makeUDPFrame(
+            sourceHardwareAddress: routerMAC,
+            destinationHardwareAddress: localMAC,
+            sourceAddress: server,
+            destinationAddress: address,
+            sourcePort: 67,
+            destinationPort: 68,
+            payload: acknowledgement
+        )
+        guard case .dhcpConfigured = poll(
+            &stack,
+            link: &link,
+            nowTicks: 2,
+            receive: &receive,
+            transmit: &transmit
+        ) else {
+            fail("DHCP stack lifecycle did not bind its finite lease")
+        }
+        expect(stack.dhcpClient.renewalDeadlineTicks == 12,
+               "two-second lease did not schedule T1 at exactly one second")
+        expect(stack.dhcpClient.rebindingDeadlineTicks == 19,
+               "two-second lease did not schedule subsecond 87.5 percent T2")
+
+        link.inboundFrame = makeARPFrame(
+            operation: .request,
+            senderHardwareAddress: routerMAC,
+            senderProtocolAddress: server,
+            targetHardwareAddress: .zero,
+            targetProtocolAddress: address,
+            ethernetDestination: .broadcast
+        )
+        guard case .arpReplySent = poll(
+            &stack,
+            link: &link,
+            nowTicks: 3,
+            receive: &receive,
+            transmit: &transmit
+        ) else {
+            fail("DHCP stack lifecycle could not cache its unicast server")
+        }
+        expectIdle(
+            poll(
+                &stack,
+                link: &link,
+                nowTicks: 11,
+                receive: &receive,
+                transmit: &transmit
+            ),
+            "finite DHCP stack lease renewed before T1"
+        )
+        guard case .dhcpRenewalSent = poll(
+            &stack,
+            link: &link,
+            nowTicks: 12,
+            receive: &receive,
+            transmit: &transmit
+        ) else {
+            fail("finite DHCP stack lease did not transmit a renewal")
+        }
+        expectDHCPMaintenanceFrame(
+            link.transmittedFrame,
+            transactionIdentifier: transaction,
+            leasedAddress: address,
+            destinationAddress: server,
+            destinationHardwareAddress: routerMAC,
+            broadcast: false
+        )
+
+        guard case .dhcpRebindSent = poll(
+            &stack,
+            link: &link,
+            nowTicks: 19,
+            receive: &receive,
+            transmit: &transmit
+        ) else {
+            fail("unanswered DHCP renewal did not broadcast at T2")
+        }
+        expectDHCPMaintenanceFrame(
+            link.transmittedFrame,
+            transactionIdentifier: transaction,
+            leasedAddress: address,
+            destinationAddress: .limitedBroadcast,
+            destinationHardwareAddress: .broadcast,
+            broadcast: true
+        )
+        guard case .sent = sendUDP(
+            &stack,
+            link: &link,
+            destinationAddress: .limitedBroadcast,
+            sourcePort: 4_000,
+            destinationPort: 5_000,
+            payload: [1],
+            nowTicks: 21,
+            transmit: &transmit
+        ) else {
+            fail("DHCP rebinding revoked a still-valid lease before expiration")
+        }
+        guard case .dhcpDiscoverSent = poll(
+            &stack,
+            link: &link,
+            nowTicks: 22,
+            receive: &receive,
+            transmit: &transmit
+        ) else {
+            fail("expired DHCP lease did not immediately restart discovery")
+        }
+        expect(stack.networkConfiguration == nil && stack.dhcpClient.lease == nil,
+               "expired DHCP lease retained the interface IPv4 address")
+        expect(stack.neighbors.count == 0,
+               "expired DHCP lease retained stale ARP neighbors")
+        expectDHCPFrame(
+            link.transmittedFrame,
+            messageType: .discover,
+            transactionIdentifier: transaction,
+            requestedAddress: nil,
+            serverIdentifier: nil
+        )
+
+        link.inboundFrame = makeUDPFrame(
+            sourceHardwareAddress: routerMAC,
+            destinationHardwareAddress: .broadcast,
+            sourceAddress: server,
+            destinationAddress: .limitedBroadcast,
+            sourcePort: 67,
+            destinationPort: 68,
+            payload: offer
+        )
+        guard case .dhcpRequestSent = poll(
+            &stack,
+            link: &link,
+            nowTicks: 23,
+            receive: &receive,
+            transmit: &transmit
+        ) else {
+            fail("post-expiration DHCP discovery did not accept a fresh offer")
+        }
+        link.inboundFrame = makeUDPFrame(
+            sourceHardwareAddress: routerMAC,
+            destinationHardwareAddress: localMAC,
+            sourceAddress: server,
+            destinationAddress: address,
+            sourcePort: 67,
+            destinationPort: 68,
+            payload: acknowledgement
+        )
+        guard case .dhcpConfigured = poll(
+            &stack,
+            link: &link,
+            nowTicks: 24,
+            receive: &receive,
+            transmit: &transmit
+        ) else {
+            fail("post-expiration DHCP acknowledgement did not rebind")
+        }
+        link.inboundFrame = makeARPFrame(
+            operation: .request,
+            senderHardwareAddress: routerMAC,
+            senderProtocolAddress: server,
+            targetHardwareAddress: .zero,
+            targetProtocolAddress: address,
+            ethernetDestination: .broadcast
+        )
+        guard case .arpReplySent = poll(
+            &stack,
+            link: &link,
+            nowTicks: 25,
+            receive: &receive,
+            transmit: &transmit
+        ) else {
+            fail("renewal NAK regression could not cache the selected server")
+        }
+        guard case .dhcpRenewalSent = poll(
+            &stack,
+            link: &link,
+            nowTicks: 34,
+            receive: &receive,
+            transmit: &transmit
+        ) else {
+            fail("renewal NAK regression did not enter active renewal")
+        }
+        let negativeAcknowledgement = makeDHCPReply(
+            messageType: .negativeAcknowledgement,
+            transactionIdentifier: transaction,
+            clientHardwareAddress: localMAC,
+            offeredAddress: .unspecified,
+            serverIdentifier: server
+        )
+        link.inboundFrame = makeUDPFrame(
+            sourceHardwareAddress: routerMAC,
+            destinationHardwareAddress: .broadcast,
+            sourceAddress: server,
+            destinationAddress: .limitedBroadcast,
+            sourcePort: 67,
+            destinationPort: 68,
+            payload: negativeAcknowledgement
+        )
+        guard case .dhcpDiscoverSent = poll(
+            &stack,
+            link: &link,
+            nowTicks: 35,
+            receive: &receive,
+            transmit: &transmit
+        ) else {
+            fail("valid renewal DHCPNAK did not restart discovery")
+        }
+        expect(stack.networkConfiguration == nil && stack.dhcpClient.lease == nil,
+               "valid renewal DHCPNAK retained the revoked interface address")
+        expect(stack.neighbors.count == 0,
+               "valid renewal DHCPNAK retained stale ARP neighbors")
+    }
+
+    private static func preservesDHCPLeaseDeadlinesAcrossCounterWrap() {
+        let startTicks = UInt64.max - 5
+        let transaction: UInt32 = 0x1ea5_e004
+        let address = IPv4Address(10, 15, 0, 22)
+        let server = IPv4Address(10, 15, 0, 1)
+        var client = DHCPv4Client(
+            hardwareAddress: localMAC,
+            transactionIdentifier: transaction,
+            retryPolicy: timing.dhcpRetryPolicy,
+            counterFrequency: 10
+        )
+        client.start(nowTicks: startTicks)
+        let offer = makeDHCPReply(
+            messageType: .offer,
+            transactionIdentifier: transaction,
+            clientHardwareAddress: localMAC,
+            offeredAddress: address,
+            serverIdentifier: server,
+            subnetMask: IPv4Address(255, 255, 255, 0),
+            leaseDurationSeconds: 2
+        )
+        let offerResult = offer.withUnsafeBytes {
+            client.receive($0, nowTicks: startTicks)
+        }
+        guard case .offered = offerResult else {
+            fail("wrapping DHCP lifecycle could not select its lease")
+        }
+        let acknowledgement = makeDHCPReply(
+            messageType: .acknowledgement,
+            transactionIdentifier: transaction,
+            clientHardwareAddress: localMAC,
+            offeredAddress: address,
+            serverIdentifier: server,
+            subnetMask: IPv4Address(255, 255, 255, 0),
+            leaseDurationSeconds: 2
+        )
+        let acknowledgementResult = acknowledgement.withUnsafeBytes {
+            client.receive($0, nowTicks: startTicks)
+        }
+        guard case .bound = acknowledgementResult else {
+            fail("wrapping DHCP lifecycle could not bind its lease")
+        }
+        expect(client.renewalDeadlineTicks == 4,
+               "DHCP T1 did not wrap with the monotonic counter")
+        expect(client.rebindingDeadlineTicks == 11,
+               "DHCP T2 did not wrap with the monotonic counter")
+        expect(client.leaseExpirationDeadlineTicks == 14,
+               "DHCP expiration did not wrap with the monotonic counter")
+        expect(client.actionDue(nowTicks: UInt64.max) == nil,
+               "DHCP renewal fired before counter rollover")
+        expect(client.actionDue(nowTicks: 4) == .sendRenewal,
+               "DHCP renewal stalled after counter rollover")
+        client.noteTransmitted(action: .sendRenewal, nowTicks: 4)
+        expect(client.actionDue(nowTicks: 11) == .sendRebind,
+               "DHCP rebinding stalled after counter rollover")
+        expect(client.lease != nil,
+               "DHCP wrapping rebind discarded its still-valid lease")
+        expect(client.actionDue(nowTicks: 14) == .sendDiscover,
+               "DHCP wrapping expiration did not restart discovery")
+        expect(client.lease == nil && client.phase == .selecting,
+               "DHCP wrapping expiration retained the expired lease")
     }
 
     private static func rejectsSpoofedDHCPEnvelopesAndAcceptsRelays() {
@@ -1500,7 +2013,9 @@ struct IPv4PollingStackTests {
         router: IPv4Address? = nil,
         domainNameServer: IPv4Address? = nil,
         leaseDurationSeconds: UInt32? = nil,
-        relayAgentAddress: IPv4Address? = nil
+        relayAgentAddress: IPv4Address? = nil,
+        renewalTimeSeconds: UInt32? = nil,
+        rebindingTimeSeconds: UInt32? = nil
     ) -> [UInt8] {
         var result = [UInt8](repeating: 0, count: 300)
         result[0] = 2
@@ -1549,6 +2064,24 @@ struct IPv4PollingStackTests {
                 UInt8(truncatingIfNeeded: leaseDurationSeconds),
             ]
             appendOption(51, bytes: bytes, to: &result, at: &offset)
+        }
+        if let renewalTimeSeconds {
+            let bytes = [
+                UInt8(truncatingIfNeeded: renewalTimeSeconds >> 24),
+                UInt8(truncatingIfNeeded: renewalTimeSeconds >> 16),
+                UInt8(truncatingIfNeeded: renewalTimeSeconds >> 8),
+                UInt8(truncatingIfNeeded: renewalTimeSeconds),
+            ]
+            appendOption(58, bytes: bytes, to: &result, at: &offset)
+        }
+        if let rebindingTimeSeconds {
+            let bytes = [
+                UInt8(truncatingIfNeeded: rebindingTimeSeconds >> 24),
+                UInt8(truncatingIfNeeded: rebindingTimeSeconds >> 16),
+                UInt8(truncatingIfNeeded: rebindingTimeSeconds >> 8),
+                UInt8(truncatingIfNeeded: rebindingTimeSeconds),
+            ]
+            appendOption(59, bytes: bytes, to: &result, at: &offset)
         }
         result[offset] = 255
         return result
@@ -1727,6 +2260,44 @@ struct IPv4PollingStackTests {
             frameByteCount = count
         }
         return Array(output[0..<frameByteCount])
+    }
+
+    private static func expectDHCPMaintenanceFrame(
+        _ frameBytes: [UInt8],
+        transactionIdentifier: UInt32,
+        leasedAddress: IPv4Address,
+        destinationAddress: IPv4Address,
+        destinationHardwareAddress: MACAddress,
+        broadcast: Bool
+    ) {
+        frameBytes.withUnsafeBytes { bytes in
+            guard case .decoded(let frame) = EthernetIIFrameDecoder.decode(bytes),
+                  frame.destination == destinationHardwareAddress,
+                  frame.source == localMAC,
+                  case .decoded(let packet) = IPv4Decoder.decode(frame.payload),
+                  packet.header.source == leasedAddress,
+                  packet.header.destination == destinationAddress,
+                  case .decoded(let datagram) = UDPDecoder.decode(
+                      packet.payload,
+                      sourceAddress: packet.header.source,
+                      destinationAddress: packet.header.destination
+                  ),
+                  datagram.sourcePort == 68,
+                  datagram.destinationPort == 67,
+                  NetworkWire.readUInt32BE(datagram.payload, at: 4)
+                      == transactionIdentifier,
+                  IPv4Address.decode(from: datagram.payload, at: 12)
+                      == leasedAddress,
+                  NetworkWire.readUInt16BE(datagram.payload, at: 10)
+                      == (broadcast ? 0x8000 : 0),
+                  optionByte(53, in: datagram.payload)
+                      == DHCPv4MessageType.request.rawValue,
+                  optionAddress(50, in: datagram.payload) == nil,
+                  optionAddress(54, in: datagram.payload) == nil
+            else {
+                fail("DHCP lease-maintenance packet used an invalid envelope")
+            }
+        }
     }
 
     private static func expectDHCPFrame(

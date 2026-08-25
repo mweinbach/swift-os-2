@@ -202,17 +202,20 @@ struct IPv4PollingStackTiming: Equatable {
     let arpEntryLifetimeTicks: UInt64
     let arpProbeIntervalTicks: UInt64
     let dhcpRetryPolicy: DHCPv4RetryPolicy
+    let counterFrequency: UInt64
 
     init(
         arpEntryLifetimeTicks: UInt64,
         arpProbeIntervalTicks: UInt64,
-        dhcpRetryPolicy: DHCPv4RetryPolicy
+        dhcpRetryPolicy: DHCPv4RetryPolicy,
+        counterFrequency: UInt64 = 1
     ) {
         self.arpEntryLifetimeTicks = arpEntryLifetimeTicks
         self.arpProbeIntervalTicks = NetworkMonotonicTick.clampedInterval(
             arpProbeIntervalTicks == 0 ? 1 : arpProbeIntervalTicks
         )
         self.dhcpRetryPolicy = dhcpRetryPolicy
+        self.counterFrequency = counterFrequency == 0 ? 1 : counterFrequency
     }
 }
 
@@ -241,6 +244,9 @@ enum IPv4PollingStackEvent {
     case icmpEchoReplySent(destination: IPv4Address)
     case dhcpDiscoverSent
     case dhcpRequestSent
+    case dhcpRenewalSent
+    case dhcpRebindSent
+    case dhcpRenewalARPRequested(IPv4Address)
     case dhcpConfigured(DHCPv4Lease)
     case dhcpRejected(DHCPv4ReceiveRejection)
     case udpDatagram(IPv4InboundUDPDatagram)
@@ -295,7 +301,8 @@ struct IPv4PollingStack {
         dhcpClient = DHCPv4Client(
             hardwareAddress: hardwareAddress,
             transactionIdentifier: dhcpTransactionIdentifier,
-            retryPolicy: timing.dhcpRetryPolicy
+            retryPolicy: timing.dhcpRetryPolicy,
+            counterFrequency: timing.counterFrequency
         )
         dhcpClient.start(nowTicks: startAtTicks)
     }
@@ -331,6 +338,7 @@ struct IPv4PollingStack {
                 actual: link.macAddress
             )
         }
+        let dueDHCPAction = refreshDHCPState(nowTicks: nowTicks)
         switch link.linkState {
         case .down:
             return .linkDown
@@ -343,7 +351,7 @@ struct IPv4PollingStack {
         // Service a due control-plane deadline before consuming another RX
         // frame. Otherwise a continuously busy receive ring could starve DHCP
         // retransmission indefinitely.
-        if dhcpClient.actionDue(nowTicks: nowTicks) != nil {
+        if dueDHCPAction != nil {
             return serviceDHCPDeadline(
                 link: &link,
                 nowTicks: nowTicks,
@@ -395,6 +403,7 @@ struct IPv4PollingStack {
                 actual: link.macAddress
             )
         }
+        _ = refreshDHCPState(nowTicks: nowTicks)
         guard let configuration = networkConfiguration else {
             return .noNetworkConfiguration
         }
@@ -681,6 +690,7 @@ struct IPv4PollingStack {
             if pendingARPAddress == packet.senderProtocolAddress {
                 pendingARPAddress = nil
                 nextARPProbeDeadlineTicks = 0
+                dhcpClient.retryLeaseActionImmediately(nowTicks: nowTicks)
             }
         }
 
@@ -722,6 +732,7 @@ struct IPv4PollingStack {
         case .rejected(let rejection):
             return .dhcpRejected(rejection)
         case .restartedAfterNegativeAcknowledgement:
+            invalidateNetworkConfiguration()
             return serviceDHCPDeadline(
                 link: &link,
                 nowTicks: nowTicks,
@@ -734,7 +745,7 @@ struct IPv4PollingStack {
                 transmitScratch: transmitScratch
             )
         case .bound(let lease):
-            networkConfiguration = IPv4NetworkConfiguration(
+            let renewedConfiguration = IPv4NetworkConfiguration(
                 address: lease.address,
                 subnetMask: lease.subnetMask
                     ?? IPv4Address(255, 255, 255, 255),
@@ -742,9 +753,12 @@ struct IPv4PollingStack {
                 domainNameServer:
                     Self.usableOptionalAddress(lease.domainNameServer)
             )
-            neighbors.removeAll()
-            pendingARPAddress = nil
-            nextARPProbeDeadlineTicks = 0
+            if networkConfiguration != renewedConfiguration {
+                neighbors.removeAll()
+                pendingARPAddress = nil
+                nextARPProbeDeadlineTicks = 0
+            }
+            networkConfiguration = renewedConfiguration
             return .dhcpConfigured(lease)
         }
     }
@@ -756,6 +770,91 @@ struct IPv4PollingStack {
     ) -> IPv4PollingStackEvent {
         guard let action = dhcpClient.actionDue(nowTicks: nowTicks) else {
             return .idle
+        }
+        let sourceAddress: IPv4Address
+        let destinationAddress: IPv4Address
+        let destinationHardwareAddress: MACAddress
+        switch action {
+        case .sendDiscover, .sendRequest:
+            sourceAddress = .unspecified
+            destinationAddress = .limitedBroadcast
+            destinationHardwareAddress = .broadcast
+        case .sendRebind:
+            guard let lease = dhcpClient.lease,
+                  networkConfiguration?.address == lease.address
+            else {
+                return .malformedProtocolPacket
+            }
+            sourceAddress = lease.address
+            destinationAddress = .limitedBroadcast
+            destinationHardwareAddress = .broadcast
+        case .sendRenewal:
+            guard let lease = dhcpClient.lease,
+                  let configuration = networkConfiguration,
+                  configuration.address == lease.address
+            else {
+                return .malformedProtocolPacket
+            }
+            sourceAddress = lease.address
+            destinationAddress = lease.serverIdentifier
+            let nextHop: IPv4Address
+            if configuration.isOnLocalSubnet(destinationAddress) {
+                guard configuration.isUsableNeighbor(destinationAddress) else {
+                    return .malformedProtocolPacket
+                }
+                nextHop = destinationAddress
+            } else if let router = configuration.defaultRouter,
+                      Self.isUsableUnicast(router),
+                      configuration.isUsableNeighbor(router)
+            {
+                nextHop = router
+            } else {
+                dhcpClient.deferAction(
+                    until: NetworkMonotonicTick.deadline(
+                        after: timing.dhcpRetryPolicy.initialRetryTicks,
+                        startingAt: nowTicks
+                    )
+                )
+                return .idle
+            }
+            if let resolved = neighbors.hardwareAddress(
+                for: nextHop,
+                nowTicks: nowTicks,
+                lifetimeTicks: timing.arpEntryLifetimeTicks
+            ) {
+                destinationHardwareAddress = resolved
+            } else if pendingARPAddress == nextHop,
+                      !NetworkMonotonicTick.hasReached(
+                          nextARPProbeDeadlineTicks,
+                          nowTicks: nowTicks
+                      )
+            {
+                dhcpClient.deferAction(until: nextARPProbeDeadlineTicks)
+                return .idle
+            } else {
+                let resolution = transmitARPRequest(
+                    target: nextHop,
+                    sourceAddress: lease.address,
+                    link: &link,
+                    transmitScratch: transmitScratch
+                )
+                switch resolution {
+                case .sent:
+                    pendingARPAddress = nextHop
+                    nextARPProbeDeadlineTicks = NetworkMonotonicTick.deadline(
+                        after: timing.arpProbeIntervalTicks,
+                        startingAt: nowTicks
+                    )
+                    dhcpClient.deferAction(until: nextARPProbeDeadlineTicks)
+                    return .dhcpRenewalARPRequested(nextHop)
+                case .scratchTooSmall(let required):
+                    return .transmitScratchTooSmall(required: required)
+                case .invalidPacket:
+                    return .malformedProtocolPacket
+                case .linkFailure(let failure):
+                    return .transmitFailed(failure)
+                }
+            }
         }
         let payloadOffset = Self.udpPayloadOffset
         let payloadByteCount = 300
@@ -787,21 +886,28 @@ struct IPv4PollingStack {
             return .malformedProtocolPacket
         }
         let outcome = transmitUDPFrame(
-            sourceAddress: .unspecified,
-            destinationAddress: .limitedBroadcast,
+            sourceAddress: sourceAddress,
+            destinationAddress: destinationAddress,
             sourcePort: 68,
             destinationPort: 67,
             payload: payload,
-            destinationHardwareAddress: .broadcast,
+            destinationHardwareAddress: destinationHardwareAddress,
             link: &link,
             transmitScratch: transmitScratch
         )
         switch outcome {
         case .sent:
             dhcpClient.noteTransmitted(action: action, nowTicks: nowTicks)
-            return action == .sendDiscover
-                ? .dhcpDiscoverSent
-                : .dhcpRequestSent
+            switch action {
+            case .sendDiscover:
+                return .dhcpDiscoverSent
+            case .sendRequest:
+                return .dhcpRequestSent
+            case .sendRenewal:
+                return .dhcpRenewalSent
+            case .sendRebind:
+                return .dhcpRebindSent
+            }
         case .scratchTooSmall(let required):
             return .transmitScratchTooSmall(required: required)
         case .invalidPacket:
@@ -809,6 +915,24 @@ struct IPv4PollingStack {
         case .linkFailure(let failure):
             return .transmitFailed(failure)
         }
+    }
+
+    private mutating func refreshDHCPState(
+        nowTicks: UInt64
+    ) -> DHCPv4ClientAction? {
+        let heldLease = dhcpClient.lease != nil
+        let dueAction = dhcpClient.actionDue(nowTicks: nowTicks)
+        if heldLease, dhcpClient.lease == nil {
+            invalidateNetworkConfiguration()
+        }
+        return dueAction
+    }
+
+    private mutating func invalidateNetworkConfiguration() {
+        networkConfiguration = nil
+        neighbors.removeAll()
+        pendingARPAddress = nil
+        nextARPProbeDeadlineTicks = 0
     }
 
     private mutating func transmitARPRequest<Link: NetworkLink>(

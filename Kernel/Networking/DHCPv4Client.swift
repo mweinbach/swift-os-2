@@ -20,11 +20,15 @@ enum DHCPv4ClientPhase: UInt8, Equatable {
     case selecting
     case requesting
     case bound
+    case renewing
+    case rebinding
 }
 
 enum DHCPv4ClientAction: UInt8, Equatable {
     case sendDiscover
     case sendRequest
+    case sendRenewal
+    case sendRebind
 }
 
 struct DHCPv4RetryPolicy: Equatable {
@@ -49,6 +53,8 @@ struct DHCPv4Lease: Equatable {
     let domainNameServer: IPv4Address?
     let serverIdentifier: IPv4Address
     let leaseDurationSeconds: UInt32?
+    let renewalTimeSeconds: UInt32?
+    let rebindingTimeSeconds: UInt32?
     let acquiredAtTicks: UInt64
 }
 
@@ -60,6 +66,8 @@ struct DHCPv4Offer: Equatable {
     let serverIdentifier: IPv4Address
     let relayAgentAddress: IPv4Address?
     let leaseDurationSeconds: UInt32?
+    let renewalTimeSeconds: UInt32?
+    let rebindingTimeSeconds: UInt32?
 }
 
 enum DHCPv4ReceiveRejection: Equatable {
@@ -84,6 +92,7 @@ enum DHCPv4ReceiveRejection: Equatable {
     case invalidSubnetMask
     case invalidRouter
     case invalidLeaseDuration
+    case invalidLeaseTimers
     case acknowledgedAddressMismatch
 }
 
@@ -98,6 +107,7 @@ enum DHCPv4ReceiveResult: Equatable {
 enum DHCPv4EncodeRejection: Equatable {
     case actionDoesNotMatchState
     case missingOffer
+    case missingLease
     case outputBufferTooSmall(required: Int, available: Int)
     case invalidOutputBuffer
 }
@@ -118,6 +128,8 @@ private struct DHCPv4ParsedReply {
     let domainNameServer: IPv4Address?
     let serverIdentifier: IPv4Address?
     let leaseDurationSeconds: UInt32?
+    let renewalTimeSeconds: UInt32?
+    let rebindingTimeSeconds: UInt32?
 }
 
 private enum DHCPv4ReplyDecodeResult {
@@ -149,6 +161,8 @@ private enum DHCPv4Wire {
     static let optionServerIdentifier: UInt8 = 54
     static let optionParameterRequestList: UInt8 = 55
     static let optionMaximumMessageSize: UInt8 = 57
+    static let optionRenewalTime: UInt8 = 58
+    static let optionRebindingTime: UInt8 = 59
     static let optionClientIdentifier: UInt8 = 61
     static let optionEnd: UInt8 = 255
 
@@ -197,6 +211,8 @@ private enum DHCPv4Wire {
         var domainNameServer: IPv4Address?
         var serverIdentifier: IPv4Address?
         var leaseDurationSeconds: UInt32?
+        var renewalTimeSeconds: UInt32?
+        var rebindingTimeSeconds: UInt32?
         var offset = optionsOffset
         var foundEnd = false
 
@@ -269,6 +285,22 @@ private enum DHCPv4Wire {
                     return .rejected(.malformedOptions)
                 }
                 leaseDurationSeconds = decoded
+            case optionRenewalTime:
+                guard length == 4,
+                      renewalTimeSeconds == nil,
+                      let decoded = NetworkWire.readUInt32BE(input, at: offset)
+                else {
+                    return .rejected(.malformedOptions)
+                }
+                renewalTimeSeconds = decoded
+            case optionRebindingTime:
+                guard length == 4,
+                      rebindingTimeSeconds == nil,
+                      let decoded = NetworkWire.readUInt32BE(input, at: offset)
+                else {
+                    return .rejected(.malformedOptions)
+                }
+                rebindingTimeSeconds = decoded
             default:
                 break
             }
@@ -290,7 +322,9 @@ private enum DHCPv4Wire {
                 router: router,
                 domainNameServer: domainNameServer,
                 serverIdentifier: serverIdentifier,
-                leaseDurationSeconds: leaseDurationSeconds
+                leaseDurationSeconds: leaseDurationSeconds,
+                renewalTimeSeconds: renewalTimeSeconds,
+                rebindingTimeSeconds: rebindingTimeSeconds
             )
         )
     }
@@ -300,6 +334,7 @@ private enum DHCPv4Wire {
         transactionIdentifier: UInt32,
         hardwareAddress: MACAddress,
         offer: DHCPv4Offer?,
+        lease: DHCPv4Lease?,
         into output: UnsafeMutableRawBufferPointer
     ) -> DHCPv4EncodeResult {
         let required = clientPacketByteCount
@@ -319,6 +354,9 @@ private enum DHCPv4Wire {
         if action == .sendRequest && offer == nil {
             return .rejected(.missingOffer)
         }
+        if (action == .sendRenewal || action == .sendRebind) && lease == nil {
+            return .rejected(.missingLease)
+        }
 
         output[0] = bootRequest
         output[1] = ethernetHardwareType
@@ -328,11 +366,22 @@ private enum DHCPv4Wire {
                   to: output,
                   at: 4
               ),
-              NetworkWire.writeUInt16BE(0x8000, to: output, at: 10),
+              NetworkWire.writeUInt16BE(
+                  action == .sendRenewal ? 0 : 0x8000,
+                  to: output,
+                  at: 10
+              ),
               hardwareAddress.encode(to: output, at: 28),
               NetworkWire.writeUInt32BE(magicCookie, to: output, at: 236)
         else {
             return .rejected(.invalidOutputBuffer)
+        }
+        if action == .sendRenewal || action == .sendRebind {
+            guard let lease,
+                  lease.address.encode(to: output, at: 12)
+            else {
+                return .rejected(.invalidOutputBuffer)
+            }
         }
 
         var offset = optionsOffset
@@ -353,7 +402,7 @@ private enum DHCPv4Wire {
             return .rejected(.invalidOutputBuffer)
         }
 
-        if let offer {
+        if action == .sendRequest, let offer {
             guard writeOptionAddress(
                       optionRequestedAddress,
                       value: offer.address,
@@ -451,17 +500,19 @@ private enum DHCPv4Wire {
         to output: UnsafeMutableRawBufferPointer,
         offset: inout Int
     ) -> Bool {
-        guard NetworkWire.contains(output, offset: offset, count: 7) else {
+        guard NetworkWire.contains(output, offset: offset, count: 9) else {
             return false
         }
         output[offset] = optionParameterRequestList
-        output[offset + 1] = 5
+        output[offset + 1] = 7
         output[offset + 2] = optionSubnetMask
         output[offset + 3] = optionRouter
         output[offset + 4] = optionDomainNameServer
         output[offset + 5] = optionLeaseTime
         output[offset + 6] = optionServerIdentifier
-        offset += 7
+        output[offset + 7] = optionRenewalTime
+        output[offset + 8] = optionRebindingTime
+        offset += 9
         return true
     }
 }
@@ -470,27 +521,34 @@ struct DHCPv4Client {
     let hardwareAddress: MACAddress
     let transactionIdentifier: UInt32
     let retryPolicy: DHCPv4RetryPolicy
+    let counterFrequency: UInt64
 
     private(set) var phase: DHCPv4ClientPhase = .stopped
     private(set) var nextRetryDeadlineTicks: UInt64 = 0
     private(set) var retryAttempt: UInt8 = 0
     private(set) var selectedOffer: DHCPv4Offer?
     private(set) var lease: DHCPv4Lease?
+    private(set) var renewalDeadlineTicks: UInt64?
+    private(set) var rebindingDeadlineTicks: UInt64?
+    private(set) var leaseExpirationDeadlineTicks: UInt64?
 
     init(
         hardwareAddress: MACAddress,
         transactionIdentifier: UInt32,
-        retryPolicy: DHCPv4RetryPolicy
+        retryPolicy: DHCPv4RetryPolicy,
+        counterFrequency: UInt64 = 1
     ) {
         self.hardwareAddress = hardwareAddress
         self.transactionIdentifier = transactionIdentifier
         self.retryPolicy = retryPolicy
+        self.counterFrequency = counterFrequency == 0 ? 1 : counterFrequency
     }
 
     mutating func start(nowTicks: UInt64) {
         phase = .selecting
         selectedOffer = nil
         lease = nil
+        clearLeaseDeadlines()
         retryAttempt = 0
         nextRetryDeadlineTicks = nowTicks
     }
@@ -499,11 +557,13 @@ struct DHCPv4Client {
         phase = .stopped
         selectedOffer = nil
         lease = nil
+        clearLeaseDeadlines()
         retryAttempt = 0
         nextRetryDeadlineTicks = 0
     }
 
-    func actionDue(nowTicks: UInt64) -> DHCPv4ClientAction? {
+    mutating func actionDue(nowTicks: UInt64) -> DHCPv4ClientAction? {
+        advanceLeaseState(nowTicks: nowTicks)
         guard NetworkMonotonicTick.hasReached(
             nextRetryDeadlineTicks,
             nowTicks: nowTicks
@@ -513,6 +573,10 @@ struct DHCPv4Client {
             return .sendDiscover
         case .requesting:
             return .sendRequest
+        case .renewing:
+            return .sendRenewal
+        case .rebinding:
+            return .sendRebind
         case .stopped, .bound:
             return nil
         }
@@ -529,6 +593,10 @@ struct DHCPv4Client {
             guard selectedOffer != nil else {
                 return .rejected(.missingOffer)
             }
+        case (.renewing, .sendRenewal), (.rebinding, .sendRebind):
+            guard lease != nil else {
+                return .rejected(.missingLease)
+            }
         default:
             return .rejected(.actionDoesNotMatchState)
         }
@@ -537,6 +605,7 @@ struct DHCPv4Client {
             transactionIdentifier: transactionIdentifier,
             hardwareAddress: hardwareAddress,
             offer: selectedOffer,
+            lease: lease,
             into: output
         )
     }
@@ -549,6 +618,8 @@ struct DHCPv4Client {
     ) {
         guard (phase == .selecting && action == .sendDiscover)
                 || (phase == .requesting && action == .sendRequest)
+                || (phase == .renewing && action == .sendRenewal)
+                || (phase == .rebinding && action == .sendRebind)
         else {
             return
         }
@@ -558,6 +629,16 @@ struct DHCPv4Client {
             startingAt: nowTicks
         )
         if retryAttempt != UInt8.max { retryAttempt &+= 1 }
+    }
+
+    mutating func deferAction(until deadlineTicks: UInt64) {
+        guard phase == .renewing || phase == .rebinding else { return }
+        nextRetryDeadlineTicks = deadlineTicks
+    }
+
+    mutating func retryLeaseActionImmediately(nowTicks: UInt64) {
+        guard phase == .renewing || phase == .rebinding else { return }
+        nextRetryDeadlineTicks = nowTicks
     }
 
     mutating func receive(
@@ -602,7 +683,9 @@ struct DHCPv4Client {
                 address: parsed.offeredAddress,
                 subnetMask: parsed.subnetMask,
                 router: parsed.router,
-                leaseDurationSeconds: parsed.leaseDurationSeconds
+                leaseDurationSeconds: parsed.leaseDurationSeconds,
+                renewalTimeSeconds: parsed.renewalTimeSeconds,
+                rebindingTimeSeconds: parsed.rebindingTimeSeconds
             ) {
                 return .rejected(rejection)
             }
@@ -632,7 +715,9 @@ struct DHCPv4Client {
                 domainNameServer: parsed.domainNameServer,
                 serverIdentifier: serverIdentifier,
                 relayAgentAddress: relayAgentAddress,
-                leaseDurationSeconds: parsed.leaseDurationSeconds
+                leaseDurationSeconds: parsed.leaseDurationSeconds,
+                renewalTimeSeconds: parsed.renewalTimeSeconds,
+                rebindingTimeSeconds: parsed.rebindingTimeSeconds
             )
             selectedOffer = offer
             phase = .requesting
@@ -641,22 +726,42 @@ struct DHCPv4Client {
             return .offered(offer)
 
         case .acknowledgement:
-            guard phase == .requesting, let offer = selectedOffer else {
+            guard (phase == .requesting
+                || phase == .renewing
+                || phase == .rebinding),
+                  let offer = selectedOffer
+            else {
                 return .ignored
             }
             guard let responseServer = parsed.serverIdentifier else {
                 return .rejected(.missingServerIdentifier)
             }
-            if responseServer != offer.serverIdentifier {
+            guard isUsableUnicast(responseServer) else {
+                return .rejected(.invalidServerIdentifier)
+            }
+            if phase != .rebinding, responseServer != offer.serverIdentifier {
                 return .rejected(.serverIdentifierMismatch)
             }
             guard parsed.offeredAddress == offer.address else {
                 return .rejected(.acknowledgedAddressMismatch)
             }
+            let responseRelayAgentAddress: IPv4Address?
+            if phase == .rebinding {
+                if parsed.relayAgentAddress.isUnspecified {
+                    responseRelayAgentAddress = nil
+                } else {
+                    guard isUsableUnicast(parsed.relayAgentAddress) else {
+                        return .rejected(.invalidRelayAgent)
+                    }
+                    responseRelayAgentAddress = parsed.relayAgentAddress
+                }
+            } else {
+                responseRelayAgentAddress = offer.relayAgentAddress
+            }
             if let rejection = validateReplyEnvelope(
                 parsed,
-                serverIdentifier: offer.serverIdentifier,
-                expectedRelayAgentAddress: offer.relayAgentAddress,
+                serverIdentifier: responseServer,
+                expectedRelayAgentAddress: responseRelayAgentAddress,
                 expectedDestination: offer.address,
                 sourceAddress: sourceAddress,
                 destinationAddress: destinationAddress
@@ -667,11 +772,17 @@ struct DHCPv4Client {
             let router = parsed.router ?? offer.router
             let leaseDurationSeconds = parsed.leaseDurationSeconds
                 ?? offer.leaseDurationSeconds
+            let renewalTimeSeconds = parsed.renewalTimeSeconds
+                ?? offer.renewalTimeSeconds
+            let rebindingTimeSeconds = parsed.rebindingTimeSeconds
+                ?? offer.rebindingTimeSeconds
             if let rejection = validateLeaseParameters(
                 address: parsed.offeredAddress,
                 subnetMask: subnetMask,
                 router: router,
-                leaseDurationSeconds: leaseDurationSeconds
+                leaseDurationSeconds: leaseDurationSeconds,
+                renewalTimeSeconds: renewalTimeSeconds,
+                rebindingTimeSeconds: rebindingTimeSeconds
             ) {
                 return .rejected(rejection)
             }
@@ -681,41 +792,72 @@ struct DHCPv4Client {
                 router: router,
                 domainNameServer:
                     parsed.domainNameServer ?? offer.domainNameServer,
-                serverIdentifier: offer.serverIdentifier,
+                serverIdentifier: responseServer,
                 leaseDurationSeconds: leaseDurationSeconds,
+                renewalTimeSeconds: renewalTimeSeconds,
+                rebindingTimeSeconds: rebindingTimeSeconds,
                 acquiredAtTicks: nowTicks
             )
             lease = boundLease
+            selectedOffer = DHCPv4Offer(
+                address: boundLease.address,
+                subnetMask: boundLease.subnetMask,
+                router: boundLease.router,
+                domainNameServer: boundLease.domainNameServer,
+                serverIdentifier: responseServer,
+                relayAgentAddress: responseRelayAgentAddress,
+                leaseDurationSeconds: boundLease.leaseDurationSeconds,
+                renewalTimeSeconds: boundLease.renewalTimeSeconds,
+                rebindingTimeSeconds: boundLease.rebindingTimeSeconds
+            )
             phase = .bound
             retryAttempt = 0
-            nextRetryDeadlineTicks = UInt64.max
+            scheduleLeaseDeadlines(for: boundLease)
             return .bound(boundLease)
 
         case .negativeAcknowledgement:
-            guard phase == .requesting, let offer = selectedOffer else {
+            guard (phase == .requesting
+                || phase == .renewing
+                || phase == .rebinding),
+                  let offer = selectedOffer
+            else {
                 return .ignored
             }
             guard let responseServer = parsed.serverIdentifier else {
                 return .rejected(.missingServerIdentifier)
             }
-            guard responseServer == offer.serverIdentifier else {
+            guard isUsableUnicast(responseServer) else {
+                return .rejected(.invalidServerIdentifier)
+            }
+            guard phase == .rebinding
+                    || responseServer == offer.serverIdentifier
+            else {
                 return .rejected(.serverIdentifierMismatch)
+            }
+            let responseRelayAgentAddress: IPv4Address?
+            if phase == .rebinding {
+                if parsed.relayAgentAddress.isUnspecified {
+                    responseRelayAgentAddress = nil
+                } else {
+                    guard isUsableUnicast(parsed.relayAgentAddress) else {
+                        return .rejected(.invalidRelayAgent)
+                    }
+                    responseRelayAgentAddress = parsed.relayAgentAddress
+                }
+            } else {
+                responseRelayAgentAddress = offer.relayAgentAddress
             }
             if let rejection = validateReplyEnvelope(
                 parsed,
-                serverIdentifier: offer.serverIdentifier,
-                expectedRelayAgentAddress: offer.relayAgentAddress,
+                serverIdentifier: responseServer,
+                expectedRelayAgentAddress: responseRelayAgentAddress,
                 expectedDestination: offer.address,
                 sourceAddress: sourceAddress,
                 destinationAddress: destinationAddress
             ) {
                 return .rejected(rejection)
             }
-            phase = .selecting
-            selectedOffer = nil
-            lease = nil
-            retryAttempt = 0
-            nextRetryDeadlineTicks = nowTicks
+            start(nowTicks: nowTicks)
             return .restartedAfterNegativeAcknowledgement
 
         default:
@@ -739,6 +881,105 @@ struct DHCPv4Client {
         return interval > retryPolicy.maximumRetryTicks
             ? retryPolicy.maximumRetryTicks
             : interval
+    }
+
+    private mutating func advanceLeaseState(nowTicks: UInt64) {
+        guard phase == .bound || phase == .renewing || phase == .rebinding,
+              lease != nil,
+              let expirationDeadline = leaseExpirationDeadlineTicks
+        else {
+            return
+        }
+        if NetworkMonotonicTick.hasReached(
+            expirationDeadline,
+            nowTicks: nowTicks
+        ) {
+            start(nowTicks: nowTicks)
+            return
+        }
+        if let rebindingDeadline = rebindingDeadlineTicks,
+           NetworkMonotonicTick.hasReached(
+               rebindingDeadline,
+               nowTicks: nowTicks
+           ),
+           phase != .rebinding
+        {
+            phase = .rebinding
+            retryAttempt = 0
+            nextRetryDeadlineTicks = nowTicks
+            return
+        }
+        if phase == .bound,
+           let renewalDeadline = renewalDeadlineTicks,
+           NetworkMonotonicTick.hasReached(renewalDeadline, nowTicks: nowTicks)
+        {
+            phase = .renewing
+            retryAttempt = 0
+            nextRetryDeadlineTicks = nowTicks
+        }
+    }
+
+    private mutating func clearLeaseDeadlines() {
+        renewalDeadlineTicks = nil
+        rebindingDeadlineTicks = nil
+        leaseExpirationDeadlineTicks = nil
+    }
+
+    private mutating func scheduleLeaseDeadlines(for lease: DHCPv4Lease) {
+        clearLeaseDeadlines()
+        nextRetryDeadlineTicks = UInt64.max
+        guard let leaseDurationSeconds = lease.leaseDurationSeconds,
+              leaseDurationSeconds != UInt32.max
+        else {
+            return
+        }
+        let leaseTicks = ticks(for: leaseDurationSeconds)
+        guard leaseTicks > 0 else { return }
+
+        var renewalTicks = lease.renewalTimeSeconds.map(ticks(for:))
+            ?? leaseTicks / 2
+        if renewalTicks == 0 { renewalTicks = 1 }
+        if renewalTicks >= leaseTicks {
+            renewalTicks = leaseTicks > 1 ? leaseTicks - 1 : leaseTicks
+        }
+
+        var rebindingTicks: UInt64
+        if let rebindingTimeSeconds = lease.rebindingTimeSeconds {
+            rebindingTicks = ticks(for: rebindingTimeSeconds)
+        } else {
+            rebindingTicks = leaseTicks / 8 * 7
+                + leaseTicks % 8 * 7 / 8
+        }
+        if rebindingTicks <= renewalTicks {
+            rebindingTicks = renewalTicks < leaseTicks - 1
+                ? renewalTicks + 1
+                : leaseTicks
+        } else if rebindingTicks >= leaseTicks {
+            rebindingTicks = leaseTicks
+        }
+
+        renewalDeadlineTicks = NetworkMonotonicTick.deadline(
+            after: renewalTicks,
+            startingAt: lease.acquiredAtTicks
+        )
+        rebindingDeadlineTicks = NetworkMonotonicTick.deadline(
+            after: rebindingTicks,
+            startingAt: lease.acquiredAtTicks
+        )
+        leaseExpirationDeadlineTicks = NetworkMonotonicTick.deadline(
+            after: leaseTicks,
+            startingAt: lease.acquiredAtTicks
+        )
+        if let renewalDeadlineTicks {
+            nextRetryDeadlineTicks = renewalDeadlineTicks
+        }
+    }
+
+    private func ticks(for seconds: UInt32) -> UInt64 {
+        let duration = UInt64(seconds)
+        let maximum = NetworkMonotonicTick.maximumInterval
+        guard duration <= maximum / counterFrequency else { return maximum }
+        return duration * counterFrequency
     }
 
     private func validateReplyEnvelope(
@@ -773,10 +1014,33 @@ struct DHCPv4Client {
         address: IPv4Address,
         subnetMask: IPv4Address?,
         router: IPv4Address?,
-        leaseDurationSeconds: UInt32?
+        leaseDurationSeconds: UInt32?,
+        renewalTimeSeconds: UInt32?,
+        rebindingTimeSeconds: UInt32?
     ) -> DHCPv4ReceiveRejection? {
         if let leaseDurationSeconds, leaseDurationSeconds == 0 {
             return .invalidLeaseDuration
+        }
+        if renewalTimeSeconds != nil || rebindingTimeSeconds != nil {
+            guard let leaseDurationSeconds else { return .invalidLeaseTimers }
+            if let renewalTimeSeconds,
+               renewalTimeSeconds == 0
+                    || renewalTimeSeconds >= leaseDurationSeconds
+            {
+                return .invalidLeaseTimers
+            }
+            if let rebindingTimeSeconds,
+               rebindingTimeSeconds == 0
+                    || rebindingTimeSeconds >= leaseDurationSeconds
+            {
+                return .invalidLeaseTimers
+            }
+            if let renewalTimeSeconds,
+               let rebindingTimeSeconds,
+               renewalTimeSeconds >= rebindingTimeSeconds
+            {
+                return .invalidLeaseTimers
+            }
         }
 
         if let subnetMask {
