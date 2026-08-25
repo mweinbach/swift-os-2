@@ -10,11 +10,14 @@ struct USBKernelUpdateRAMStagingRegion: Equatable {
     let byteCount: UInt64
 
     init?(baseAddress: UInt64, byteCount: UInt64) {
-        guard baseAddress <= UInt64(UInt.max),
+        guard baseAddress > 0,
+              baseAddress <= UInt64(UInt.max),
               byteCount > 0,
               byteCount <= Self.maximumByteCount,
               byteCount <= UInt64(Int.max),
-              byteCount <= UInt64.max - baseAddress
+              byteCount <= UInt64.max - baseAddress,
+              byteCount - 1 <= UInt64(UInt.max) - baseAddress,
+              UnsafeMutableRawPointer(bitPattern: UInt(baseAddress)) != nil
         else { return nil }
         self.baseAddress = baseAddress
         self.byteCount = byteCount
@@ -167,10 +170,19 @@ struct USBKernelUpdateStreamReceiver {
         targetMachine: USBKernelUpdateTargetMachine,
         stagingRegion: USBKernelUpdateRAMStagingRegion
     ) {
-        guard storageBaseAddress <= UInt64(UInt.max),
+        guard storageBaseAddress > 0,
+              storageBaseAddress <= UInt64(UInt.max),
               storageByteCount >= UInt64(Self.minimumStorageByteCount),
               storageByteCount <= UInt64(Int.max),
               storageByteCount <= UInt64.max - storageBaseAddress,
+              storageByteCount - 1
+                  <= UInt64(UInt.max) - storageBaseAddress,
+              UnsafeMutableRawPointer(bitPattern: UInt(storageBaseAddress))
+                  != nil,
+              storageBaseAddress + storageByteCount
+                  <= stagingRegion.baseAddress
+                  || stagingRegion.baseAddress + stagingRegion.byteCount
+                      <= storageBaseAddress,
               let receiver = USBKernelUpdateReceiver(
                   targetMachine: targetMachine,
                   maximumArtifactByteCount: stagingRegion.byteCount,

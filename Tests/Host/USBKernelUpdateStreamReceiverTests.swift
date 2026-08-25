@@ -5,7 +5,8 @@ struct USBKernelUpdateStreamReceiverTests {
         resynchronizesCoalescedGarbage()
         drainsTwoCoalescedFramesWithoutAnotherAppend()
         rejectsStructurallyInvalidPiImage()
-        print("USB kernel update stream receiver: 4 groups passed")
+        rejectsInvalidAndAliasedStagingRegions()
+        print("USB kernel update stream receiver: 5 groups passed")
     }
 
     private static func reassemblesFullSpeedPacketsAndResumesAfterReset() {
@@ -190,6 +191,78 @@ struct USBKernelUpdateStreamReceiverTests {
                     && response.status.phase == .rejected
                     && response.committedArtifact == nil,
                 "malformed Pi Image escaped the structural seal gate"
+            )
+        }
+    }
+
+    private static func rejectsInvalidAndAliasedStagingRegions() {
+        expect(
+            USBKernelUpdateRAMStagingRegion(
+                baseAddress: 0,
+                byteCount: 512
+            ) == nil,
+            "null kernel-update staging address was accepted"
+        )
+
+        var workspace = [UInt8](repeating: 0, count: 4_096)
+        workspace.withUnsafeMutableBytes { bytes in
+            guard let base = bytes.baseAddress else {
+                fail("update staging workspace fixture is missing")
+            }
+            let address = UInt64(UInt(bitPattern: base))
+            let overlappingOffsets: [UInt64] = [0, 768, 1_023]
+            for offset in overlappingOffsets {
+                guard let stagingRegion = USBKernelUpdateRAMStagingRegion(
+                          baseAddress: address + offset,
+                          byteCount: 512
+                      )
+                else { fail("overlapping staging fixture was rejected") }
+                expect(
+                    USBKernelUpdateStreamReceiver(
+                        storageBaseAddress: address,
+                        storageByteCount: 1_024,
+                        targetMachine: .raspberryPi5,
+                        stagingRegion: stagingRegion
+                    ) == nil,
+                    "kernel-update staging aliases its live transport buffer"
+                )
+            }
+
+            guard let precedingStage = USBKernelUpdateRAMStagingRegion(
+                      baseAddress: address,
+                      byteCount: 1_024
+                  ),
+                  let adjacentStage = USBKernelUpdateRAMStagingRegion(
+                      baseAddress: address + 1_024,
+                      byteCount: 512
+                  )
+            else { fail("update staging boundary fixtures were rejected") }
+            expect(
+                USBKernelUpdateStreamReceiver(
+                    storageBaseAddress: address + 512,
+                    storageByteCount: 1_024,
+                    targetMachine: .raspberryPi5,
+                    stagingRegion: precedingStage
+                ) == nil,
+                "transport buffer started inside its live staging region"
+            )
+            expect(
+                USBKernelUpdateStreamReceiver(
+                    storageBaseAddress: 0,
+                    storageByteCount: 1_024,
+                    targetMachine: .raspberryPi5,
+                    stagingRegion: adjacentStage
+                ) == nil,
+                "null update transport address was accepted"
+            )
+            expect(
+                USBKernelUpdateStreamReceiver(
+                    storageBaseAddress: address,
+                    storageByteCount: 1_024,
+                    targetMachine: .raspberryPi5,
+                    stagingRegion: adjacentStage
+                ) != nil,
+                "adjacent but disjoint update buffers were rejected"
             )
         }
     }
