@@ -17,9 +17,10 @@ struct RaspberryPi5ABUpdatePortTests {
         verifiesConfirmedSourceBeforeFreshAndResumedMirrorWrites()
         failsClosedWithoutAFullSlotReleaseSource()
         suspendsBeforeWritingAnInvalidImmutableRescue()
+        preservesRecoverySelectorDurabilityEffects()
         rejectsIncompatibleGeometryAndScratch()
         classifiesBootFailuresBeforePublishingStorageAliases()
-        print("Raspberry Pi 5 A/B update port: 7 groups passed")
+        print("Raspberry Pi 5 A/B update port: 8 groups passed")
     }
 
     /// The Python half of this golden invokes the production media builder on
@@ -217,6 +218,55 @@ struct RaspberryPi5ABUpdatePortTests {
             ) == .disableAndContinue,
             "diagnostic rescue boot was forced into a reset loop"
         )
+        expect(
+            RaspberryPi5ABBootPolicy.disposition(
+                for: .recoverySelectorRepairFailed,
+                context: .recovery
+            ) == .disableAndContinue,
+            "proven pre-write rescue rejection lost safe diagnostic access"
+        )
+        expect(
+            RaspberryPi5ABBootPolicy.disposition(
+                for: .selectorCommitDurabilityUncertain,
+                context: .recovery
+            ) == .quarantineAndReset,
+            "possibly torn rescue selector published filesystem or log aliases"
+        )
+    }
+
+    private static func preservesRecoverySelectorDurabilityEffects() {
+        typealias Port = RaspberryPi5ABUpdatePort<MemoryBlockDevice>
+        expect(
+            Port.classifyRecoverySelectorCommit(.committed(.defaultB))
+                == .repaired,
+            "durably repaired rescue selector did not authorize the normal reset"
+        )
+        expect(
+            Port.classifyRecoverySelectorCommit(.unchanged(.defaultB))
+                == .repaired,
+            "verified idempotent rescue selector retry was rejected"
+        )
+        expect(
+            Port.classifyRecoverySelectorCommit(
+                .rejectedBeforeWrite(.malformedRescueManifest)
+            ) == .failed,
+            "immutable rescue validation failure became selector ambiguity"
+        )
+
+        let uncertainFailures: [RaspberryPiABSelectorFailure] = [
+            .write(.transportFailure),
+            .synchronize(.transportFailure),
+            .readback(.transportFailure),
+            .readbackMismatch,
+        ]
+        for failure in uncertainFailures {
+            expect(
+                Port.classifyRecoverySelectorCommit(
+                    .durabilityUncertain(failure)
+                ) == .durabilityUncertain,
+                "rescue selector write, barrier, or readback ambiguity was hidden"
+            )
+        }
     }
 
     private static func borrowsOneDeviceForJournalHashAndMirrorWork() {

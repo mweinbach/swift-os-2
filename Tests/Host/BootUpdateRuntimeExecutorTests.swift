@@ -144,11 +144,12 @@ struct BootUpdateRuntimeExecutorTests {
         replaysAnUnjournaledCandidateChunk()
         latchesAnUncertainJournalWriteUntilReboot()
         repairsOnlyAPostHealthSelectorFromRecovery()
+        quarantinesUncertainRecoverySelectorWritesUntilReboot()
         recoversFailedTrialsBeforeFurtherWrites()
         preservesSelectorCommitEffectThroughTheExecutor()
         promotesThenMirrorsOnlyFromANormalConfirmedBoot()
         failsClosedWhenTheSharedMediaLeaseIsUnavailable()
-        print("boot update runtime executor host tests: 8 groups passed")
+        print("boot update runtime executor host tests: 9 groups passed")
     }
 
     private static func requiresBootRecoveryAndSerializesEveryEffect() {
@@ -637,6 +638,91 @@ struct BootUpdateRuntimeExecutorTests {
         )
         expect(port.events.isEmpty,
                "rejected payload recovery context touched media")
+    }
+
+    private static func quarantinesUncertainRecoverySelectorWritesUntilReboot() {
+        let layout = makeLayout()
+        let pending = selectorCommitPendingRecord()
+        var port = TestBootUpdateRuntimePort(record: pending)
+        port.recoverySelectorRepair = .durabilityUncertain
+        var executor = BootUpdateRuntimeExecutor()
+
+        expect(
+            executor.recoverSelectorFromRecovery(
+                through: &port,
+                context: .recovery,
+                layout: layout
+            ) == .failure(.selectorCommitDurabilityUncertain),
+            "possibly torn rescue selector was reported as a safe repair failure"
+        )
+        expect(
+            executor.durabilityRecoveryRequired,
+            "uncertain rescue selector did not quarantine the current boot"
+        )
+        guard case .recoverySelector(let action)? = port.events.first(where: {
+                  if case .recoverySelector = $0 { return true }
+                  return false
+              })
+        else { fail("uncertain rescue selector performed no repair attempt") }
+        expect(
+            port.events == [
+                .acquire,
+                .load,
+                .recoverySelector(action),
+                .release,
+            ],
+            "uncertain rescue selector leaked its exclusive media lease"
+        )
+        expect(port.record == pending, "uncertain rescue repair modified the journal")
+
+        port.events = []
+        port.recoverySelectorRepair = .repaired
+        expect(
+            executor.recoverSelectorFromRecovery(
+                through: &port,
+                context: .recovery,
+                layout: layout
+            ) == .failure(.durabilityRecoveryRequired),
+            "same-boot rescue retry trusted an ambiguously durable selector"
+        )
+        expect(
+            executor.recoverCurrentBoot(
+                through: &port,
+                observation: normal(.a),
+                layout: layout
+            ) == .failure(.durabilityRecoveryRequired),
+            "same-boot payload recovery escaped rescue-selector quarantine"
+        )
+        expect(
+            executor.beginRelease(
+                descriptor(),
+                through: &port,
+                observation: normal(.a),
+                layout: layout
+            ) == .failure(.durabilityRecoveryRequired),
+            "ambiguous rescue selector granted new payload-write authority"
+        )
+        expect(
+            executor.serviceOnce(
+                through: &port,
+                observation: normal(.a),
+                layout: layout,
+                maximumBlockCount: 3
+            ) == .failure(.durabilityRecoveryRequired),
+            "ambiguous rescue selector admitted another shared-SD operation"
+        )
+        expect(
+            port.events.isEmpty,
+            "quarantined rescue selector reacquired the shared media lease"
+        )
+
+        var rebooted = BootUpdateRuntimeExecutor()
+        guard case .recoveryResetRequired = rebooted.recoverSelectorFromRecovery(
+                  through: &port,
+                  context: .recovery,
+                  layout: layout
+              )
+        else { fail("fresh rescue boot could not reconcile the surviving selector") }
     }
 
     private static func promotesThenMirrorsOnlyFromANormalConfirmedBoot() {

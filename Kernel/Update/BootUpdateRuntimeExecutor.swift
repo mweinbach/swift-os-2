@@ -17,7 +17,12 @@ enum BootUpdateRuntimeVerificationKind: Equatable {
 enum BootUpdateRuntimeRecoverySelectorRepairResult: Equatable {
     case inProgress
     case repaired
+    /// Validation or slot verification failed before the selector's only
+    /// mutable sector was offered to the block device.
     case failed
+    /// The recovery selector may have changed, but its synchronization or
+    /// readback cannot prove which policy survives a reset.
+    case durabilityUncertain
 }
 
 /// Effect boundary for a platform selector commit. A validation rejection is
@@ -208,6 +213,9 @@ struct BootUpdateRuntimeExecutor {
                 )
             case .failed:
                 return .failure(.recoverySelectorRepairFailed)
+            case .durabilityUncertain:
+                durabilityRecoveryRequired = true
+                return .failure(.selectorCommitDurabilityUncertain)
             case .repaired:
                 return .recoveryResetRequired(BootConfirmedSlotRebootAction(
                     expectedSlot: action.candidateSlot,

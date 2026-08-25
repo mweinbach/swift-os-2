@@ -224,13 +224,25 @@ struct RaspberryPi5ABUpdatePort<Device: BlockDevice>:
                 to: &selector,
                 scratch: scratch
             )
-            switch result {
-            case .committed, .unchanged:
-                resetRecovery()
-                return .repaired
-            case .rejectedBeforeWrite, .durabilityUncertain:
-                return failRecovery()
-            }
+            let outcome = Self.classifyRecoverySelectorCommit(result)
+            resetRecovery()
+            return outcome
+        }
+    }
+
+    /// Recovery repair shares the exact same selector durability boundary as
+    /// ordinary payload service. Losing the distinction here would publish
+    /// data aliases after a possibly torn rescue policy instead of resetting.
+    static func classifyRecoverySelectorCommit(
+        _ result: RaspberryPiABSelectorCommitResult
+    ) -> BootUpdateRuntimeRecoverySelectorRepairResult {
+        switch result {
+        case .committed, .unchanged:
+            return .repaired
+        case .rejectedBeforeWrite:
+            return .failed
+        case .durabilityUncertain:
+            return .durabilityUncertain
         }
     }
 
