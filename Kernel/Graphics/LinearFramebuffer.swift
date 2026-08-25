@@ -27,10 +27,21 @@ struct LinearFramebuffer {
     }
 
     func fill(_ rectangle: Rectangle, color: PixelColor) {
+        guard rectangle.width > 0,
+              rectangle.height > 0,
+              width > 0,
+              height > 0,
+              strideInPixels >= width,
+              strideInPixels > 0,
+              height <= Int.max / strideInPixels
+        else {
+            return
+        }
+
         var startX = rectangle.x
         var startY = rectangle.y
-        var endX = rectangle.x + rectangle.width
-        var endY = rectangle.y + rectangle.height
+        var endX = saturatedEnd(rectangle.x, rectangle.width)
+        var endY = saturatedEnd(rectangle.y, rectangle.height)
 
         if startX < 0 { startX = 0 }
         if startY < 0 { startY = 0 }
@@ -64,29 +75,52 @@ struct LinearFramebuffer {
     }
 
     func stroke(_ rectangle: Rectangle, color: PixelColor, thickness: Int = 1) {
-        guard thickness > 0 else { return }
+        guard rectangle.width > 0,
+              rectangle.height > 0,
+              thickness > 0
+        else {
+            return
+        }
+        let maximumThickness = rectangle.width < rectangle.height
+            ? rectangle.width
+            : rectangle.height
+        let boundedThickness = thickness < maximumThickness
+            ? thickness
+            : maximumThickness
+        let endX = saturatedEnd(rectangle.x, rectangle.width)
+        let endY = saturatedEnd(rectangle.y, rectangle.height)
         fill(
-            Rectangle(x: rectangle.x, y: rectangle.y, width: rectangle.width, height: thickness),
+            Rectangle(
+                x: rectangle.x,
+                y: rectangle.y,
+                width: rectangle.width,
+                height: boundedThickness
+            ),
             color: color
         )
         fill(
             Rectangle(
                 x: rectangle.x,
-                y: rectangle.y + rectangle.height - thickness,
+                y: endY - boundedThickness,
                 width: rectangle.width,
-                height: thickness
+                height: boundedThickness
             ),
             color: color
         )
         fill(
-            Rectangle(x: rectangle.x, y: rectangle.y, width: thickness, height: rectangle.height),
+            Rectangle(
+                x: rectangle.x,
+                y: rectangle.y,
+                width: boundedThickness,
+                height: rectangle.height
+            ),
             color: color
         )
         fill(
             Rectangle(
-                x: rectangle.x + rectangle.width - thickness,
+                x: endX - boundedThickness,
                 y: rectangle.y,
-                width: thickness,
+                width: boundedThickness,
                 height: rectangle.height
             ),
             color: color
@@ -106,10 +140,10 @@ struct LinearFramebuffer {
             for byte in bytes {
                 if byte == 10 {
                     x = origin.x
-                    y += 9 * scale
+                    y = advancedCoordinate(y, by: scale, count: 9)
                 } else {
                     drawCharacter(byte, at: Point(x: x, y: y), color: color, scale: scale)
-                    x += 6 * scale
+                    x = advancedCoordinate(x, by: scale, count: 6)
                 }
             }
         }
@@ -121,17 +155,20 @@ struct LinearFramebuffer {
         color: PixelColor,
         scale: Int
     ) {
+        guard scale > 0 else { return }
         let glyph = BitmapFont.glyph(for: character)
         var row = 0
+        var y = origin.y
         while row < 7 {
             let bits = UInt8(truncatingIfNeeded: glyph >> UInt64(row * 5))
             var column = 0
+            var x = origin.x
             while column < 5 {
                 if bits & (1 << UInt8(4 - column)) != 0 {
                     fill(
                         Rectangle(
-                            x: origin.x + column * scale,
-                            y: origin.y + row * scale,
+                            x: x,
+                            y: y,
                             width: scale,
                             height: scale
                         ),
@@ -139,8 +176,39 @@ struct LinearFramebuffer {
                     )
                 }
                 column += 1
+                if column < 5 {
+                    let nextX = x.addingReportingOverflow(scale)
+                    guard !nextX.overflow else { break }
+                    x = nextX.partialValue
+                }
             }
             row += 1
+            if row < 7 {
+                let nextY = y.addingReportingOverflow(scale)
+                guard !nextY.overflow else { break }
+                y = nextY.partialValue
+            }
         }
+    }
+
+    private func saturatedEnd(_ origin: Int, _ length: Int) -> Int {
+        let end = origin.addingReportingOverflow(length)
+        return end.overflow ? Int.max : end.partialValue
+    }
+
+    private func advancedCoordinate(
+        _ coordinate: Int,
+        by positiveStep: Int,
+        count: Int
+    ) -> Int {
+        var result = coordinate
+        var index = 0
+        while index < count {
+            let advanced = result.addingReportingOverflow(positiveStep)
+            guard !advanced.overflow else { return Int.max }
+            result = advanced.partialValue
+            index += 1
+        }
+        return result
     }
 }

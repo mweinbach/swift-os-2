@@ -6,7 +6,8 @@ struct SoftwareRasterizerTests {
         testClippingAndMalformedGeometry()
         testRoundedCoverage()
         testHugeFarCornerCoordinates()
-        print("software rasterizer host tests: 5 groups passed")
+        testFramebufferPrimitiveOverflowAndBounds()
+        print("software rasterizer host tests: 6 groups passed")
     }
 
     private static func testOpaqueAndTranslucentBlending() {
@@ -168,6 +169,71 @@ struct SoftwareRasterizerTests {
             expect(
                 pixels[15] != PixelColor.cyan.xrgb,
                 "far rounded corner was square"
+            )
+        }
+    }
+
+    private static func testFramebufferPrimitiveOverflowAndBounds() {
+        withFramebuffer(width: 4, height: 4) { framebuffer, pixels in
+            framebuffer.fill(
+                Rectangle(x: Int.max - 1, y: 0, width: 8, height: 2),
+                color: .red
+            )
+            framebuffer.fill(
+                Rectangle(x: 0, y: Int.max - 1, width: 2, height: 8),
+                color: .red
+            )
+            expect(pixels.allSatisfy { $0 == 0 }, "offscreen fill escaped")
+
+            framebuffer.fill(
+                Rectangle(x: -2, y: -1, width: Int.max, height: Int.max),
+                color: .green
+            )
+            expect(
+                pixels.allSatisfy { $0 == PixelColor.green.xrgb },
+                "enormous visible fill did not clip"
+            )
+
+            framebuffer.fill(.transparentBlack)
+            framebuffer.stroke(
+                Rectangle(x: 1, y: 1, width: 2, height: 2),
+                color: .cyan,
+                thickness: Int.max
+            )
+            expect(pixels[0] == 0, "oversized stroke escaped its top edge")
+            expect(pixels[3] == 0, "oversized stroke escaped its right edge")
+            expect(pixels[5] == PixelColor.cyan.xrgb, "oversized stroke missing")
+            expect(pixels[10] == PixelColor.cyan.xrgb, "oversized stroke end")
+
+            framebuffer.stroke(
+                Rectangle(x: Int.max - 1, y: Int.max - 1, width: 8, height: 8),
+                color: .red,
+                thickness: 2
+            )
+            framebuffer.drawCharacter(
+                0x41,
+                at: Point(x: Int.max, y: Int.max),
+                color: .red,
+                scale: Int.max
+            )
+            framebuffer.drawText(
+                "A\nB",
+                at: Point(x: Int.max, y: Int.max),
+                color: .red,
+                scale: Int.max
+            )
+            expect(pixels[0] == 0, "overflowing primitives wrote offscreen")
+
+            let invalidStride = LinearFramebuffer(
+                baseAddress: UInt(bitPattern: pixels.baseAddress!),
+                width: 4,
+                height: 4,
+                strideInPixels: 3
+            )
+            invalidStride.fill(.red)
+            expect(
+                pixels[5] == PixelColor.cyan.xrgb,
+                "invalid framebuffer stride wrote pixels"
             )
         }
     }
