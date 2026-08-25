@@ -66,7 +66,7 @@ QEMU_FLAGS := \
 
 .PHONY: all build run inspect smoke monitor-smoke frame-smoke animation-smoke virtio-gpu-smoke virtio-gpu-3d-acceptance virtio-net-smoke virtio-input-smoke virtio-block-swiftfs-smoke smp-el0-smoke cpu-config-smoke test host-test per-cpu-interrupt-host-test interrupt-subsystem-host-test boot-liveness-policy-host-test vfs-host-test filesystem-host-test file-manager-host-test input-host-test storage-host-test boot-update-host-test boot-update-orchestrator-host-test boot-update-runtime-executor-host-test pi-ab-selector-host-test rpi5-ab-update-port-host-test persistent-log-host-test deferred-persistent-log-host-test rpi5-cooperative-policy-host-test rpi5-swiftfs-storage-policy-host-test rpi5-log-tool-host-test rpi5-card-logs rpi5-live-logs sdhci-block-device-host-test bcm2712-sd-card-host-test watchdog-host-test kernel-monitor-service-host-test debug-observability-host-test sdbg-protocol-host-test network-wire-host-test network-stack-host-test network-boot-coordinator-host-test virtio-net-host-test virtio-input-host-test virtio-block-host-test cadence-gem-device-host-test cadence-gem-mac-address-selector-host-test rp1-gem-bootstrap-memory-host-test rp1-gem-board-preparation-host-test platform-deferred-activation-host-test platform-network-discovery-host-test platform-network-pinned-fdt-test platform-storage-pinned-fdt-test firmware-mailbox-host-test usb-gadget-host-test usb-dwc2-host-test usb-debug-display-host-test usb-kernel-update-guest-host-test kernel-update-activation-host-test usb-display-viewer-host-test usb-display-viewer usb-update-host-test usb-update swiftos-control-host-test swiftosctl userland-test qemu-fdt-test rpi5-fdt-test rpi5-package-test rpi5-boot-verifier-test rpi5-build rpi5-inspect rpi5-package clean toolchain-check source-check
 
-.PHONY: secondary-work-scheduler-host-test rpi5-firmware-console-discovery-host-test runtime-memory-intrinsics-host-test rp1-gem-network-bootstrap-policy-host-test tcp-host-test dns-host-test dhcp-host-test
+.PHONY: secondary-work-scheduler-host-test rpi5-firmware-console-discovery-host-test runtime-memory-intrinsics-host-test rp1-gem-network-bootstrap-policy-host-test tcp-host-test dns-host-test dns-service-host-test dhcp-host-test
 
 all: build
 
@@ -574,6 +574,28 @@ dhcp-host-test: | $(BUILD_DIR)
 		Tests/Host/DHCPv4ClientTests.swift \
 		-o $(BUILD_DIR)/dhcpv4-client-host-tests
 	$(BUILD_DIR)/dhcpv4-client-host-tests
+
+dns-service-host-test: | $(BUILD_DIR)
+	mkdir -p $(BUILD_DIR)/host-module-cache
+	$(SWIFTC) -parse-as-library -warnings-as-errors \
+		-module-cache-path $(BUILD_DIR)/host-module-cache \
+		Kernel/Networking/NetworkWire.swift \
+		Kernel/Networking/EthernetII.swift \
+		Kernel/Networking/ARP.swift \
+		Kernel/Networking/IPv4.swift \
+		Kernel/Networking/TCP.swift \
+		Kernel/Networking/UDP.swift \
+		Kernel/Networking/ICMPEcho.swift \
+		Kernel/Networking/NetworkLink.swift \
+		Kernel/Networking/DHCPv4Client.swift \
+		Kernel/Networking/IPv4PollingStack.swift \
+		Kernel/Networking/DNS.swift \
+		Kernel/Networking/NetworkTCPResponder.swift \
+		Kernel/Networking/PollingNetworkService.swift \
+		Kernel/Networking/PollingDNSService.swift \
+		Tests/Host/PollingDNSServiceTests.swift \
+		-o $(BUILD_DIR)/polling-dns-service-host-tests
+	$(BUILD_DIR)/polling-dns-service-host-tests
 
 network-stack-host-test: | $(BUILD_DIR)
 	mkdir -p $(BUILD_DIR)/host-module-cache
@@ -1242,7 +1264,7 @@ rpi5-swiftfs-storage-policy-host-test: | $(BUILD_DIR)
 	$(BUILD_DIR)/rpi5-swiftfs-storage-policy-host-tests
 
 host-test: secondary-work-scheduler-host-test rpi5-firmware-console-discovery-host-test runtime-memory-intrinsics-host-test rp1-gem-network-bootstrap-policy-host-test
-host-test: tcp-host-test dns-host-test dhcp-host-test
+host-test: tcp-host-test dns-host-test dns-service-host-test dhcp-host-test
 host-test: per-cpu-interrupt-host-test interrupt-subsystem-host-test boot-liveness-policy-host-test vfs-host-test filesystem-host-test file-manager-host-test input-host-test storage-host-test boot-update-host-test boot-update-orchestrator-host-test boot-update-runtime-executor-host-test pi-ab-selector-host-test rpi5-ab-update-port-host-test persistent-log-host-test deferred-persistent-log-host-test rpi5-cooperative-policy-host-test rpi5-swiftfs-storage-policy-host-test rpi5-log-tool-host-test sdhci-block-device-host-test bcm2712-sd-card-host-test watchdog-host-test kernel-monitor-service-host-test debug-observability-host-test sdbg-protocol-host-test network-wire-host-test network-stack-host-test network-boot-coordinator-host-test virtio-net-host-test virtio-input-host-test virtio-block-host-test cadence-gem-device-host-test cadence-gem-mac-address-selector-host-test rp1-gem-board-preparation-host-test rp1-gem-bootstrap-memory-host-test platform-deferred-activation-host-test platform-network-discovery-host-test firmware-mailbox-host-test usb-gadget-host-test usb-dwc2-host-test usb-debug-display-host-test usb-kernel-update-guest-host-test kernel-update-activation-host-test usb-display-viewer-host-test usb-display-viewer usb-update-host-test swiftos-control-host-test
 	$(SWIFTC) --version
 	mkdir -p $(BUILD_DIR)/host-module-cache

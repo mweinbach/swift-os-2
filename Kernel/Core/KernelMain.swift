@@ -10,6 +10,8 @@ private nonisolated(unsafe) var activeVirtIONetworkAllocation:
     ClassifiedPageAllocationToken?
 private nonisolated(unsafe) var activeVirtIONetworkService:
     PollingNetworkService<VirtIONetworkMMIODevice>?
+private nonisolated(unsafe) var activeVirtIONetworkDNSService:
+    PollingDNSService?
 private nonisolated(unsafe) var activeVirtIONetworkConsole: EarlyConsole?
 private nonisolated(unsafe) var activeVirtIONetworkConfigurationReported = false
 
@@ -421,6 +423,9 @@ private func activateQEMUVirtIONetwork(
 
     activeVirtIONetworkAllocation = allocation
     activeVirtIONetworkService = service
+    activeVirtIONetworkDNSService = PollingDNSService.runtime(
+        counterFrequency: frequency
+    )
     activeVirtIONetworkConsole = console
     switch outcome {
     case .configured:
@@ -435,9 +440,28 @@ private func activateQEMUVirtIONetwork(
         console.write("SWIFTOS:DHCP_TIMEOUT\n")
     case .fault(let fault):
         activeVirtIONetworkService = nil
+        activeVirtIONetworkDNSService = nil
         writeVirtIONetworkFault(fault, console: console)
         console.write("SWIFTOS:VIRTIO_NET_FAULT\n")
     }
+}
+
+/// Copies a monitor-owned hostname into the persistent QEMU resolver. The
+/// network frame is emitted only by CPU0's existing cooperative service pass.
+func startQEMUVirtIONetworkDNS(
+    hostname: UnsafeRawBufferPointer,
+    nowTicks: UInt64
+) -> PollingDNSStartResult {
+    guard var resolver = activeVirtIONetworkDNSService else {
+        return .noNetworkConfiguration
+    }
+    let result = resolver.start(
+        hostname: hostname,
+        configuration: activeVirtIONetworkService?.networkConfiguration,
+        nowTicks: nowTicks
+    )
+    activeVirtIONetworkDNSService = resolver
+    return result
 }
 
 /// CPU0 exclusively owns the VirtIO network ring in every runtime mode.
@@ -453,18 +477,77 @@ func swiftOSServiceQEMUVirtIONetwork() {
 
     let nowTicks = AArch64.counterValue
     var event = service.poll(nowTicks: nowTicks)
-    if case .fault(let failure) = NetworkDatagramResponder.respond(
-        to: event,
-        using: &service,
-        nowTicks: nowTicks
-    ) {
+    var consumedByDNS = false
+    if var resolver = activeVirtIONetworkDNSService {
+        let outcome = resolver.receive(
+            event,
+            configuration: service.networkConfiguration,
+            nowTicks: nowTicks
+        )
+        activeVirtIONetworkDNSService = resolver
+        switch outcome {
+        case .ignored:
+            break
+        case .resolved(let resolution):
+            consumedByDNS = true
+            if let console = activeVirtIONetworkConsole {
+                console.write("SWIFTOS:DNS_RESOLVED=")
+                console.writeHex(UInt64(resolution.address.rawValue))
+                console.write("\n")
+            }
+        case .rejected:
+            consumedByDNS = true
+            activeVirtIONetworkConsole?.write("SWIFTOS:DNS_RESPONSE_REJECTED\n")
+        case .timedOut:
+            consumedByDNS = true
+            activeVirtIONetworkConsole?.write("SWIFTOS:DNS_TIMEOUT\n")
+        case .networkUnavailable:
+            consumedByDNS = true
+            activeVirtIONetworkConsole?.write("SWIFTOS:DNS_NETWORK_UNAVAILABLE\n")
+        }
+    }
+    if !consumedByDNS,
+       case .fault(let failure) = NetworkDatagramResponder.respond(
+           to: event,
+           using: &service,
+           nowTicks: nowTicks
+       ) {
         event = .transmitFailed(failure)
+    }
+
+    let hasIdleNetworkSlot: Bool
+    switch event {
+    case .idle, .packetIgnored, .arpNeighborLearned:
+        hasIdleNetworkSlot = true
+    default:
+        hasIdleNetworkSlot = false
+    }
+    if hasIdleNetworkSlot,
+       var resolver = activeVirtIONetworkDNSService {
+        let outcome = resolver.poll(using: &service, nowTicks: nowTicks)
+        activeVirtIONetworkDNSService = resolver
+        switch outcome {
+        case .idle, .sent, .arpRequestSent, .awaitingARP:
+            break
+        case .timedOut:
+            activeVirtIONetworkConsole?.write("SWIFTOS:DNS_TIMEOUT\n")
+        case .networkUnavailable:
+            activeVirtIONetworkConsole?.write("SWIFTOS:DNS_NETWORK_UNAVAILABLE\n")
+        case .noRoute:
+            activeVirtIONetworkConsole?.write("SWIFTOS:DNS_NO_ROUTE\n")
+        case .queryRejected:
+            activeVirtIONetworkConsole?.write("SWIFTOS:DNS_QUERY_INVALID\n")
+        case .transmitFailed(let failure):
+            activeVirtIONetworkConsole?.write("SWIFTOS:DNS_TRANSMIT_FAILED\n")
+            event = .transmitFailed(failure)
+        }
     }
     if let fault = NetworkBootCoordinator.pollingFault(
         for: event,
         linkDownPolicy: .recoverable
     ) {
         activeVirtIONetworkService = nil
+        activeVirtIONetworkDNSService = nil
         if let console = activeVirtIONetworkConsole {
             writeVirtIONetworkFault(fault, console: console)
             console.write("SWIFTOS:VIRTIO_NET_FAULT\n")
@@ -836,7 +919,8 @@ private func runQEMUAcceleratedDesktop(
     var reportedSteadyFrame = false
     var reportedInteractionFrame = false
     while true {
-        swiftOSServiceQEMUVirtIOPeripherals()
+        QEMUVirtIOInputRuntime.serviceOnce()
+        swiftOSServiceQEMUVirtIONetwork()
         switch QEMUAcceleratedFileManagerRuntime.serviceOnce(
             session: &session,
             counterTick: AArch64.counterValue

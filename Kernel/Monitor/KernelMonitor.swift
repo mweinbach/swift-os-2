@@ -332,7 +332,7 @@ struct KernelMonitor {
             return
 
         case .help:
-            emit("COMMANDS: HELP UNAME STATUS CLEAR ABOUT UPTIME\n")
+            emit("COMMANDS: HELP UNAME STATUS CLEAR ABOUT UPTIME DNS\n")
 
         case .uname:
             emit("SWIFTOS 0.1 AARCH64 EMBEDDED-SWIFT\n", color: KernelTerminal.green)
@@ -377,6 +377,47 @@ struct KernelMonitor {
                 color: KernelTerminal.white
             )
             emit("\n")
+
+        case .dns:
+            let commandBytes = UnsafeBufferPointer(
+                start: line,
+                count: lineLength
+            )
+            guard let range = MonitorCommand.dnsHostnameRange(commandBytes)
+            else {
+                emit("DNS HOSTNAME REQUIRED\n", color: KernelTerminal.red)
+                return
+            }
+            let hostname = UnsafeRawBufferPointer(
+                start: line.advanced(by: range.offset),
+                count: range.byteCount
+            )
+            let nowTicks = AArch64.counterValue
+            let result: PollingDNSStartResult
+            switch boardKind {
+            case .qemuVirt:
+                result = startQEMUVirtIONetworkDNS(
+                    hostname: hostname,
+                    nowTicks: nowTicks
+                )
+            case .raspberryPi5:
+                result = RP1GEMNetworkRuntime.startDNS(
+                    hostname: hostname,
+                    nowTicks: nowTicks
+                )
+            }
+            switch result {
+            case .started:
+                emit("DNS QUERY STARTED\n", color: KernelTerminal.green)
+            case .busy:
+                emit("DNS QUERY ALREADY RUNNING\n", color: KernelTerminal.yellow)
+            case .noNetworkConfiguration:
+                emit("DNS NETWORK UNAVAILABLE\n", color: KernelTerminal.red)
+            case .noDomainNameServer:
+                emit("DNS SERVER NOT CONFIGURED\n", color: KernelTerminal.red)
+            case .rejected:
+                emit("DNS HOSTNAME INVALID\n", color: KernelTerminal.red)
+            }
 
         case .unknown:
             emit("COMMAND NOT FOUND: ", color: KernelTerminal.red)

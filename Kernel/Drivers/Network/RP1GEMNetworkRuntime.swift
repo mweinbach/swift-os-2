@@ -29,6 +29,7 @@ private enum RP1GEMNetworkBootPolicy {
 enum RP1GEMNetworkRuntime {
     private nonisolated(unsafe) static var activeService:
         PollingNetworkService<RP1GEMBootLink>?
+    private nonisolated(unsafe) static var dnsService: PollingDNSService?
     private nonisolated(unsafe) static var faulted = false
     private nonisolated(unsafe) static var console: EarlyConsole?
     private nonisolated(unsafe) static var reportedConfiguration = false
@@ -46,6 +47,24 @@ enum RP1GEMNetworkRuntime {
     static var hasCooperativeWork: Bool {
         activeService != nil || deferredActivation != nil
             || deferredActivationReady
+    }
+
+    /// Starts an explicitly requested asynchronous lookup only when this
+    /// board's live DHCP/static configuration includes a resolver address.
+    static func startDNS(
+        hostname: UnsafeRawBufferPointer,
+        nowTicks: UInt64
+    ) -> PollingDNSStartResult {
+        guard var resolver = dnsService else {
+            return .noNetworkConfiguration
+        }
+        let result = resolver.start(
+            hostname: hostname,
+            configuration: activeService?.networkConfiguration,
+            nowTicks: nowTicks
+        )
+        dnsService = resolver
+        return result
     }
 
     /// Records physical-network work for the cooperative monitor loop. No RP1
@@ -261,18 +280,77 @@ enum RP1GEMNetworkRuntime {
         guard var service = activeService else { return }
         let nowTicks = AArch64.counterValue
         var event = service.poll(nowTicks: nowTicks)
-        if case .fault(let failure) = NetworkDatagramResponder.respond(
-            to: event,
-            using: &service,
-            nowTicks: nowTicks
-        ) {
+        var consumedByDNS = false
+        if var resolver = dnsService {
+            let outcome = resolver.receive(
+                event,
+                configuration: service.networkConfiguration,
+                nowTicks: nowTicks
+            )
+            dnsService = resolver
+            switch outcome {
+            case .ignored:
+                break
+            case .resolved(let resolution):
+                consumedByDNS = true
+                if let console {
+                    console.write("SWIFTOS:DNS_RESOLVED=")
+                    console.writeHex(UInt64(resolution.address.rawValue))
+                    console.write("\n")
+                }
+            case .rejected:
+                consumedByDNS = true
+                console?.write("SWIFTOS:DNS_RESPONSE_REJECTED\n")
+            case .timedOut:
+                consumedByDNS = true
+                console?.write("SWIFTOS:DNS_TIMEOUT\n")
+            case .networkUnavailable:
+                consumedByDNS = true
+                console?.write("SWIFTOS:DNS_NETWORK_UNAVAILABLE\n")
+            }
+        }
+        if !consumedByDNS,
+           case .fault(let failure) = NetworkDatagramResponder.respond(
+               to: event,
+               using: &service,
+               nowTicks: nowTicks
+           ) {
             event = .transmitFailed(failure)
+        }
+
+        let hasIdleNetworkSlot: Bool
+        switch event {
+        case .idle, .packetIgnored, .arpNeighborLearned:
+            hasIdleNetworkSlot = true
+        default:
+            hasIdleNetworkSlot = false
+        }
+        if hasIdleNetworkSlot,
+           var resolver = dnsService {
+            let outcome = resolver.poll(using: &service, nowTicks: nowTicks)
+            dnsService = resolver
+            switch outcome {
+            case .idle, .sent, .arpRequestSent, .awaitingARP:
+                break
+            case .timedOut:
+                console?.write("SWIFTOS:DNS_TIMEOUT\n")
+            case .networkUnavailable:
+                console?.write("SWIFTOS:DNS_NETWORK_UNAVAILABLE\n")
+            case .noRoute:
+                console?.write("SWIFTOS:DNS_NO_ROUTE\n")
+            case .queryRejected:
+                console?.write("SWIFTOS:DNS_QUERY_INVALID\n")
+            case .transmitFailed(let failure):
+                console?.write("SWIFTOS:DNS_TRANSMIT_FAILED\n")
+                event = .transmitFailed(failure)
+            }
         }
         if let pollingFault = NetworkBootCoordinator.pollingFault(
             for: event,
             linkDownPolicy: .recoverable
         ) {
             activeService = nil
+            dnsService = nil
             bootstrapObservation = nil
             faulted = true
             if let console {
@@ -348,6 +426,9 @@ enum RP1GEMNetworkRuntime {
         reported: Bool
     ) {
         activeService = service
+        dnsService = PollingDNSService.runtime(
+            counterFrequency: AArch64.counterFrequency
+        )
         self.console = console
         reportedConfiguration = reported
     }
