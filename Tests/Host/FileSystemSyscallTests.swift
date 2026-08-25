@@ -9,9 +9,11 @@ struct FileSystemSyscallTests {
         boundsPerProcessHandlesAndRejectsStaleTokens()
         revokesProcessHandlesBeforeNodeOrMountTeardown()
         distinguishesStaleAndMalformedDirectoryCursors()
+        createsRenamesAndRemovesUserFilesAndDirectories()
+        rejectsUnauthorizedCrossMountAndInvalidMutationPaths()
         rejectsMalformedRequestsAndBackendResults()
         classifiesAArch64SVCFramesWithoutHijackingOtherCalls()
-        print("filesystem syscall host tests: 10 groups passed")
+        print("filesystem syscall host tests: 12 groups passed")
     }
 
     private static func preservesTheVersionedLittleEndianABI() {
@@ -842,6 +844,275 @@ struct FileSystemSyscallTests {
         }
     }
 
+    private static func createsRenamesAndRemovesUserFilesAndDirectories() {
+        withHarness { service, memory, userBacking in
+            expect(
+                performPathMutation(
+                    .createFile,
+                    path: "/Users/alice/new.txt",
+                    service: &service,
+                    memory: memory,
+                    userBacking: userBacking
+                ) == .success,
+                "user regular-file creation failed"
+            )
+            expect(resultPayload(userBacking) == .metadata, "created file metadata")
+            expect(
+                resultValue(userBacking, 2) == UInt64(VFSNodeKind.regularFile.rawValue),
+                "created file kind"
+            )
+            expect(service.backend.createCallCount == 1, "file create provider count")
+            expect(service.backend.lastCreatedName == "new.txt", "file create name")
+            expect(
+                service.backend.lastMutationTimestamp?.nanoseconds == 124,
+                "kernel-generated creation timestamp"
+            )
+
+            expect(
+                performPathMutation(
+                    .createDirectory,
+                    path: "/Users/alice/Projects",
+                    service: &service,
+                    memory: memory,
+                    userBacking: userBacking
+                ) == .success,
+                "user directory creation failed"
+            )
+            expect(
+                resultValue(userBacking, 2) == UInt64(VFSNodeKind.directory.rawValue),
+                "created directory kind"
+            )
+            expect(service.backend.createCallCount == 2, "directory create count")
+            expect(
+                service.backend.lastMutationTimestamp?.nanoseconds == 125,
+                "kernel mutation timestamp was not monotonic"
+            )
+
+            let oldPath: StaticString = "/Users/alice/file.txt"
+            let newPath: StaticString = "/Users/alice/renamed.txt"
+            copyASCII(oldPath, to: userBacking, offset: pathOffset)
+            copyASCII(newPath, to: userBacking, offset: destinationPathOffset)
+            expect(
+                perform(
+                    makeRequest(
+                        .rename,
+                        arguments: (
+                            pathAddress,
+                            UInt64(oldPath.utf8CodeUnitCount),
+                            destinationPathAddress,
+                            UInt64(newPath.utf8CodeUnitCount),
+                            0,
+                            0
+                        )
+                    ),
+                    service: &service,
+                    memory: memory,
+                    userBacking: userBacking
+                ) == .success,
+                "same-mount rename failed"
+            )
+            expect(service.backend.renameCallCount == 1, "rename provider count")
+            expect(service.backend.lastRenamedSource == "file.txt", "rename source")
+            expect(
+                service.backend.lastRenamedDestination == "renamed.txt",
+                "rename destination"
+            )
+
+            let existingHandle = open(
+                path: "/Users/alice/file.txt",
+                access: .readData,
+                service: &service,
+                memory: memory,
+                userBacking: userBacking
+            )
+            expect(
+                performPathMutation(
+                    .remove,
+                    path: "/Users/alice/file.txt",
+                    service: &service,
+                    memory: memory,
+                    userBacking: userBacking
+                ) == .success,
+                "user file removal failed"
+            )
+            expect(service.backend.removeCallCount == 1, "remove provider count")
+            expect(service.openHandleCount == 0, "removed-node handle was not revoked")
+            let readsBefore = service.backend.readCallCount
+            expect(
+                perform(
+                    makeRequest(
+                        .read,
+                        arguments: (existingHandle, 0, dataAddress, 1, 0, 0)
+                    ),
+                    service: &service,
+                    memory: memory,
+                    userBacking: userBacking
+                ) == .staleHandle,
+                "removed-node handle reached a reused provider slot"
+            )
+            expect(
+                service.backend.readCallCount == readsBefore,
+                "removed-node stale handle called provider"
+            )
+        }
+    }
+
+    private static func rejectsUnauthorizedCrossMountAndInvalidMutationPaths() {
+        withHarness { service, memory, userBacking in
+            expect(
+                performPathMutation(
+                    .createFile,
+                    path: "/System/override",
+                    service: &service,
+                    memory: memory,
+                    userBacking: userBacking
+                ) == .accessDenied,
+                "immutable System role accepted a new file"
+            )
+            expect(
+                resultDetail(userBacking) == FileSystemStatusDetail.deniedByRole.rawValue,
+                "System mutation denial cause"
+            )
+            expect(service.backend.createCallCount == 0, "System mutation hit provider")
+
+            expect(
+                performPathMutation(
+                    .remove,
+                    path: "/Users",
+                    service: &service,
+                    memory: memory,
+                    userBacking: userBacking
+                ) == .accessDenied,
+                "mounted provider root was removable"
+            )
+
+            let source: StaticString = "/Users/alice/file.txt"
+            let destination: StaticString = "/Devices/Keyboard"
+            copyASCII(source, to: userBacking, offset: pathOffset)
+            copyASCII(destination, to: userBacking, offset: destinationPathOffset)
+            expect(
+                perform(
+                    makeRequest(
+                        .rename,
+                        arguments: (
+                            pathAddress,
+                            UInt64(source.utf8CodeUnitCount),
+                            destinationPathAddress,
+                            UInt64(destination.utf8CodeUnitCount),
+                            0,
+                            0
+                        )
+                    ),
+                    service: &service,
+                    memory: memory,
+                    userBacking: userBacking
+                ) == .crossMount,
+                "cross-mount rename reached a provider"
+            )
+            expect(service.backend.renameCallCount == 0, "cross-mount provider call")
+
+            let parentResolutions = service.backend.parentResolveCallCount
+            expect(
+                perform(
+                    makeRequest(
+                        .rename,
+                        arguments: (
+                            pathAddress,
+                            UInt64(source.utf8CodeUnitCount),
+                            userBase + UInt64(userByteCount - 1),
+                            8,
+                            0,
+                            0
+                        )
+                    ),
+                    service: &service,
+                    memory: memory,
+                    userBacking: userBacking
+                ) == .invalidUserMemory,
+                "rename destination crossed the user mapping"
+            )
+            expect(
+                service.backend.parentResolveCallCount == parentResolutions,
+                "invalid second rename range reached parent resolution"
+            )
+            expect(
+                performPathMutation(
+                    .createDirectory,
+                    path: "/Users/alice/../escape",
+                    service: &service,
+                    memory: memory,
+                    userBacking: userBacking
+                ) == .invalidPath,
+                "mutation path escaped through traversal"
+            )
+        }
+
+        withHarness(removeDirectoryNotEmpty: true) { service, memory, userBacking in
+            expect(
+                performPathMutation(
+                    .remove,
+                    path: "/Users/alice/file.txt",
+                    service: &service,
+                    memory: memory,
+                    userBacking: userBacking
+                ) == .directoryNotEmpty,
+                "nonempty-directory provider failure was collapsed"
+            )
+        }
+
+        withHarness(
+            parentDirectoryAccess: .enumerate.union(.traverse).union(.readMetadata)
+        ) { service, memory, userBacking in
+            expect(
+                performPathMutation(
+                    .createFile,
+                    path: "/Users/alice/private.txt",
+                    service: &service,
+                    memory: memory,
+                    userBacking: userBacking
+                ) == .accessDenied,
+                "parent without create authority accepted a file"
+            )
+            expect(
+                resultDetail(userBacking) == FileSystemStatusDetail.deniedByNode.rawValue,
+                "parent directory rights denial cause"
+            )
+            expect(service.backend.createCallCount == 0, "denied parent reached create")
+            expect(
+                performPathMutation(
+                    .remove,
+                    path: "/Users/alice/file.txt",
+                    service: &service,
+                    memory: memory,
+                    userBacking: userBacking
+                ) == .accessDenied,
+                "parent without remove authority removed a file"
+            )
+            expect(service.backend.removeCallCount == 0, "denied parent reached remove")
+        }
+
+        withHarness(
+            userMountAccess: .readData.union(.enumerate).union(.traverse)
+                .union(.readMetadata)
+        ) { service, memory, userBacking in
+            expect(
+                performPathMutation(
+                    .createDirectory,
+                    path: "/Users/alice/Denied",
+                    service: &service,
+                    memory: memory,
+                    userBacking: userBacking
+                ) == .accessDenied,
+                "read-only mount accepted a new directory"
+            )
+            expect(
+                resultDetail(userBacking) == FileSystemStatusDetail.deniedByMount.rawValue,
+                "mount authority denial cause"
+            )
+            expect(service.backend.createCallCount == 0, "denied mount reached create")
+        }
+    }
+
     private static func classifiesAArch64SVCFramesWithoutHijackingOtherCalls() {
         withHarness { service, memory, _ in
             withZeroedFrame { frame in
@@ -889,23 +1160,41 @@ struct FileSystemSyscallTests {
 private struct FakeFileServiceBackend: VFSFileServiceBackend {
     private let userVolume = VFSVolumeIdentifier(rawValue: 1)!
     private let deviceVolume = VFSVolumeIdentifier(rawValue: 2)!
+    private let systemVolume = VFSVolumeIdentifier(rawValue: 3)!
     let malformedRead: Bool
     let malformedDirectoryRequirement: Int?
     let returnsRestartDirectoryCookie: Bool
+    let removeDirectoryNotEmpty: Bool
+    let parentDirectoryAccess: VFSAccessRights?
+    let configuredUserMountAccess: VFSAccessRights?
     private(set) var resolveCallCount = 0
+    private(set) var parentResolveCallCount = 0
     private(set) var readCallCount = 0
     private(set) var writeCallCount = 0
+    private(set) var createCallCount = 0
+    private(set) var removeCallCount = 0
+    private(set) var renameCallCount = 0
     private(set) var writtenBytes: [UInt8] = []
     private(set) var lastWriteOffset: UInt64 = 0
+    private(set) var lastCreatedName: String?
+    private(set) var lastRenamedSource: String?
+    private(set) var lastRenamedDestination: String?
+    private(set) var lastMutationTimestamp: VFSTimestamp?
 
     init(
         malformedRead: Bool = false,
         malformedDirectoryRequirement: Int? = nil,
-        returnsRestartDirectoryCookie: Bool = false
+        returnsRestartDirectoryCookie: Bool = false,
+        removeDirectoryNotEmpty: Bool = false,
+        parentDirectoryAccess: VFSAccessRights? = nil,
+        userMountAccess: VFSAccessRights? = nil
     ) {
         self.malformedRead = malformedRead
         self.malformedDirectoryRequirement = malformedDirectoryRequirement
         self.returnsRestartDirectoryCookie = returnsRestartDirectoryCookie
+        self.removeDirectoryNotEmpty = removeDirectoryNotEmpty
+        self.parentDirectoryAccess = parentDirectoryAccess
+        configuredUserMountAccess = userMountAccess
     }
 
     mutating func resolve(
@@ -922,6 +1211,108 @@ private struct FakeFileServiceBackend: VFSFileServiceBackend {
             return .node(mount: deviceMount, metadata: deviceMetadata)
         }
         return .failure(.notFound)
+    }
+
+    mutating func resolveParent(
+        path: VFSCanonicalPath
+    ) -> FileServiceParentResolutionResult {
+        parentResolveCallCount += 1
+        guard path.componentCount > 1,
+              let namespace = path.component(at: 0),
+              let name = path.component(at: path.componentCount - 1)
+        else { return .immutableRoot }
+        if nameEquals(namespace, "Users") {
+            if path.componentCount == 2 {
+                return .parent(
+                    mount: userMount,
+                    metadata: userRootMetadata,
+                    name: name
+                )
+            }
+            guard path.componentCount == 3,
+                  let parentName = path.component(at: 1),
+                  nameEquals(parentName, "alice")
+            else { return .failure(.notFound) }
+            return .parent(
+                mount: userMount,
+                metadata: directoryMetadata,
+                name: name
+            )
+        }
+        if nameEquals(namespace, "System"), path.componentCount == 2 {
+            return .parent(
+                mount: systemMount,
+                metadata: systemRootMetadata,
+                name: name
+            )
+        }
+        if nameEquals(namespace, "Devices"), path.componentCount == 2 {
+            return .parent(
+                mount: deviceMount,
+                metadata: deviceRootMetadata,
+                name: name
+            )
+        }
+        return .notMounted
+    }
+
+    mutating func createNode(
+        in parent: VFSOpenHandle,
+        name: VFSNameView,
+        kind: VFSNodeKind,
+        timestamp: VFSTimestamp
+    ) -> VFSNodeCreationResult {
+        createCallCount += 1
+        lastCreatedName = string(from: name)
+        lastMutationTimestamp = timestamp
+        let access: VFSAccessRights = kind == .directory
+            ? .enumerate.union(.traverse).union(.create).union(.remove)
+                .union(.readMetadata)
+            : .readData.union(.writeData).union(.readMetadata)
+        guard let identifier = VFSNodeIdentifier(
+            volume: parent.node.volume,
+            localValue: UInt64(100 + createCallCount)
+        ), let metadata = VFSNodeMetadata(
+            identifier: identifier,
+            kind: kind,
+            byteCount: 0,
+            linkCount: 1,
+            generation: 1,
+            createdAt: timestamp,
+            modifiedAt: timestamp,
+            availableAccess: access
+        ) else { return .failure(.provider(.corrupt)) }
+        return .created(metadata)
+    }
+
+    mutating func removeNode(
+        from parent: VFSOpenHandle,
+        name: VFSNameView,
+        timestamp: VFSTimestamp
+    ) -> FileServiceNodeRemovalResult {
+        removeCallCount += 1
+        lastMutationTimestamp = timestamp
+        if removeDirectoryNotEmpty {
+            return .failure(.directoryNotEmpty)
+        }
+        guard parent.node == directoryMetadata.identifier,
+              nameEquals(name, "file.txt")
+        else { return .failure(.provider(.notFound)) }
+        return .removed(fileMetadata.identifier)
+    }
+
+    mutating func renameNode(
+        from sourceParent: VFSOpenHandle,
+        sourceName: VFSNameView,
+        to destinationParent: VFSOpenHandle,
+        destinationName: VFSNameView,
+        timestamp: VFSTimestamp
+    ) -> VFSNodeMutationResult {
+        renameCallCount += 1
+        lastRenamedSource = string(from: sourceName)
+        lastRenamedDestination = string(from: destinationName)
+        lastMutationTimestamp = timestamp
+        return .completed
     }
 
     mutating func metadata(
@@ -1017,7 +1408,7 @@ private struct FakeFileServiceBackend: VFSFileServiceBackend {
                 role: .user,
                 visibility: .namespace
             ),
-            userAccess: .all,
+            userAccess: configuredUserMountAccess ?? .all,
             requiredCapability: nil
         )
     }
@@ -1032,6 +1423,19 @@ private struct FakeFileServiceBackend: VFSFileServiceBackend {
             ),
             userAccess: .readData.union(.writeData).union(.readMetadata),
             requiredCapability: VFSCapabilityIdentifier(rawValue: 99)
+        )
+    }
+
+    private var systemMount: VFSMountDescriptor {
+        VFSMountDescriptor(
+            mountIdentifier: VFSMountIdentifier(rawValue: 3)!,
+            volume: VFSVolumeDescriptor(
+                identifier: systemVolume,
+                role: .system,
+                visibility: .namespace
+            ),
+            userAccess: .enumerate.union(.traverse).union(.readMetadata),
+            requiredCapability: nil
         )
     }
 
@@ -1051,6 +1455,39 @@ private struct FakeFileServiceBackend: VFSFileServiceBackend {
             local: 20,
             kind: .directory,
             byteCount: 1,
+            access: parentDirectoryAccess
+                ?? .enumerate.union(.traverse).union(.create).union(.remove)
+                    .union(.readMetadata)
+        )
+    }
+
+    private var userRootMetadata: VFSNodeMetadata {
+        makeMetadata(
+            volume: userVolume,
+            local: 1,
+            kind: .directory,
+            byteCount: 0,
+            access: .enumerate.union(.traverse).union(.create).union(.remove)
+                .union(.readMetadata)
+        )
+    }
+
+    private var systemRootMetadata: VFSNodeMetadata {
+        makeMetadata(
+            volume: systemVolume,
+            local: 1,
+            kind: .directory,
+            byteCount: 0,
+            access: .enumerate.union(.traverse).union(.readMetadata)
+        )
+    }
+
+    private var deviceRootMetadata: VFSNodeMetadata {
+        makeMetadata(
+            volume: deviceVolume,
+            local: 1,
+            kind: .directory,
+            byteCount: 0,
             access: .enumerate.union(.traverse).union(.readMetadata)
         )
     }
@@ -1064,6 +1501,28 @@ private struct FakeFileServiceBackend: VFSFileServiceBackend {
             access: .readData.union(.writeData).union(.readMetadata)
         )
     }
+
+    private func nameEquals(_ name: VFSNameView, _ expected: StaticString) -> Bool {
+        expected.withUTF8Buffer { bytes in
+            guard name.byteCount == bytes.count else { return false }
+            var index = 0
+            while index < bytes.count {
+                guard name.byte(at: index) == bytes[index] else { return false }
+                index += 1
+            }
+            return true
+        }
+    }
+
+    private func string(from name: VFSNameView) -> String {
+        var bytes: [UInt8] = []
+        var index = 0
+        while index < name.byteCount {
+            bytes.append(name.byte(at: index)!)
+            index += 1
+        }
+        return String(decoding: bytes, as: UTF8.self)
+    }
 }
 
 private let userBase: UInt64 = 0x10_0000
@@ -1071,11 +1530,13 @@ private let userByteCount = 8_192
 private let requestOffset = 0
 private let resultOffset = 256
 private let pathOffset = 512
+private let destinationPathOffset = 1_024
 private let dataOffset = 2_048
 private let nameOffset = 4_096
 private let requestAddress = userBase + UInt64(requestOffset)
 private let resultAddress = userBase + UInt64(resultOffset)
 private let pathAddress = userBase + UInt64(pathOffset)
+private let destinationPathAddress = userBase + UInt64(destinationPathOffset)
 private let dataAddress = userBase + UInt64(dataOffset)
 private let nameAddress = userBase + UInt64(nameOffset)
 private let taskIdentifier: UInt64 = 7
@@ -1086,6 +1547,9 @@ private func withHarness(
     malformedRead: Bool = false,
     malformedDirectoryRequirement: Int? = nil,
     returnsRestartDirectoryCookie: Bool = false,
+    removeDirectoryNotEmpty: Bool = false,
+    parentDirectoryAccess: VFSAccessRights? = nil,
+    userMountAccess: VFSAccessRights? = nil,
     _ body: (
         inout EL0ProcessFileService<FakeFileServiceBackend>,
         EL0UserMemoryMap,
@@ -1157,13 +1621,42 @@ private func withHarness(
         backend: FakeFileServiceBackend(
             malformedRead: malformedRead,
             malformedDirectoryRequirement: malformedDirectoryRequirement,
-            returnsRestartDirectoryCookie: returnsRestartDirectoryCookie
+            returnsRestartDirectoryCookie: returnsRestartDirectoryCookie,
+            removeDirectoryNotEmpty: removeDirectoryNotEmpty,
+            parentDirectoryAccess: parentDirectoryAccess,
+            userMountAccess: userMountAccess
         ),
         uninitializedHandleSlots: handles,
         handleSlotCount: handleSlotCount,
         workspace: workspace
     )!
     body(&service, memory, userBacking)
+}
+
+private func performPathMutation(
+    _ operation: FileSystemOperation,
+    path: StaticString,
+    service: inout EL0ProcessFileService<FakeFileServiceBackend>,
+    memory: EL0UserMemoryMap,
+    userBacking: UnsafeMutableRawPointer
+) -> FileSystemStatus {
+    copyASCII(path, to: userBacking, offset: pathOffset)
+    return perform(
+        makeRequest(
+            operation,
+            arguments: (
+                pathAddress,
+                UInt64(path.utf8CodeUnitCount),
+                0,
+                0,
+                0,
+                0
+            )
+        ),
+        service: &service,
+        memory: memory,
+        userBacking: userBacking
+    )
 }
 
 private func open(

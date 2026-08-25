@@ -14,6 +14,8 @@
 /// - read/write: handle, offset, buffer address, buffer byte count
 /// - stat/close: handle
 /// - readDirectory: handle, cookie, name address, name capacity
+/// - createFile/createDirectory/remove: canonicalizable path address and length
+/// - rename: source path address and length, destination path address and length
 ///
 /// Result bytes:
 /// - 0: magic u32, 4: version u16, 6: size u16
@@ -48,6 +50,10 @@ enum FileSystemOperation: UInt16, Equatable {
     case stat = 4
     case readDirectory = 5
     case close = 6
+    case createFile = 7
+    case createDirectory = 8
+    case remove = 9
+    case rename = 10
 }
 
 enum FileSystemResultPayload: UInt16, Equatable {
@@ -89,6 +95,9 @@ enum FileSystemStatus: Int32, Equatable {
     case wrongNodeKind = -24
     case wrongProcess = -25
     case malformedBackendResult = -26
+    case crossMount = -27
+    case directoryNotEmpty = -28
+    case wouldCreateCycle = -29
 
     var registerValue: UInt64 {
         UInt64(bitPattern: Int64(rawValue))
@@ -139,6 +148,7 @@ enum FileSystemStatusDetail: UInt32, Equatable {
     case providerUnavailable = 104
     case providerIOFailure = 105
     case directoryStaleCookie = 106
+    case immutableRoot = 107
 }
 
 struct FileSystemRequest: Equatable {

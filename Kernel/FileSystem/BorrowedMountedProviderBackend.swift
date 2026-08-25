@@ -85,6 +85,143 @@ struct BorrowedMountedProviderBackend<Provider: VFSNodeProvider>:
         return .failure(failure)
     }
 
+    mutating func resolveParent(
+        path: VFSCanonicalPath
+    ) -> FileServiceParentResolutionResult {
+        guard providerIdentityIsStable else {
+            return .failure(.unavailable)
+        }
+        switch namespace.pointee.resolve(path) {
+        case .syntheticDirectory:
+            return .syntheticDirectory
+        case .unmounted:
+            return .notMounted
+        case .mount(let resolution):
+            guard resolution.mount.mountIdentifier == boundMountIdentifier else {
+                return .notMounted
+            }
+            guard resolution.mount.volume.identifier == boundVolumeIdentifier,
+                  resolution.mount.volume.visibility == .namespace
+            else { return .failure(.corrupt) }
+            guard mountBindingIsStable else {
+                return .failure(.unavailable)
+            }
+            let relative = resolution.relativePath
+            guard !relative.isMountRoot else { return .immutableRoot }
+            guard relative.componentCount > 0,
+                  let name = relative.component(
+                      at: relative.componentCount - 1
+                  )
+            else { return .failure(.corrupt) }
+            switch resolve(
+                relativePath: relative,
+                mount: resolution.mount,
+                componentLimit: relative.componentCount - 1
+            ) {
+            case .node(let mount, let metadata):
+                guard metadata.kind == .directory else {
+                    return .failure(.notDirectory)
+                }
+                return .parent(mount: mount, metadata: metadata, name: name)
+            case .denied(let denial):
+                return .denied(denial)
+            case .syntheticDirectory:
+                return .syntheticDirectory
+            case .notMounted:
+                return .notMounted
+            case .failure(let failure):
+                return .failure(failure)
+            }
+        }
+    }
+
+    mutating func createNode(
+        in parent: VFSOpenHandle,
+        name: VFSNameView,
+        kind: VFSNodeKind,
+        timestamp: VFSTimestamp
+    ) -> VFSNodeCreationResult {
+        if let failure = handleFailure(parent) {
+            return .failure(.provider(failure))
+        }
+        guard parent.access.contains(.create.union(.traverse)),
+              kind == .regularFile || kind == .directory
+        else { return .failure(.provider(.unavailable)) }
+        switch provider.pointee.createNode(
+            parent: parent.node,
+            name: name,
+            kind: kind,
+            timestamp: timestamp
+        ) {
+        case .created(let metadata):
+            guard metadata.identifier.volume == boundVolumeIdentifier,
+                  metadata.kind == kind
+            else { return .failure(.provider(.corrupt)) }
+            return .created(metadata)
+        case .failure(let failure):
+            return .failure(failure)
+        }
+    }
+
+    mutating func removeNode(
+        from parent: VFSOpenHandle,
+        name: VFSNameView,
+        timestamp: VFSTimestamp
+    ) -> FileServiceNodeRemovalResult {
+        if let failure = handleFailure(parent) {
+            return .failure(.provider(failure))
+        }
+        guard parent.access.contains(.remove.union(.traverse)) else {
+            return .failure(.provider(.unavailable))
+        }
+        let removed: VFSNodeIdentifier
+        switch provider.pointee.lookup(parent: parent.node, name: name) {
+        case .node(let metadata):
+            guard metadata.identifier.volume == boundVolumeIdentifier else {
+                return .failure(.provider(.corrupt))
+            }
+            removed = metadata.identifier
+        case .failure(let failure):
+            return .failure(.provider(failure))
+        }
+        switch provider.pointee.removeNode(
+            parent: parent.node,
+            name: name,
+            timestamp: timestamp
+        ) {
+        case .completed:
+            return .removed(removed)
+        case .failure(let failure):
+            return .failure(failure)
+        }
+    }
+
+    mutating func renameNode(
+        from sourceParent: VFSOpenHandle,
+        sourceName: VFSNameView,
+        to destinationParent: VFSOpenHandle,
+        destinationName: VFSNameView,
+        timestamp: VFSTimestamp
+    ) -> VFSNodeMutationResult {
+        if let failure = handleFailure(sourceParent) {
+            return .failure(.provider(failure))
+        }
+        if let failure = handleFailure(destinationParent) {
+            return .failure(.provider(failure))
+        }
+        guard sourceParent.mountIdentifier == destinationParent.mountIdentifier,
+              sourceParent.access.contains(.remove.union(.traverse)),
+              destinationParent.access.contains(.create.union(.traverse))
+        else { return .failure(.provider(.unavailable)) }
+        return provider.pointee.renameNode(
+            sourceParent: sourceParent.node,
+            sourceName: sourceName,
+            destinationParent: destinationParent.node,
+            destinationName: destinationName,
+            timestamp: timestamp
+        )
+    }
+
     mutating func read(
         from handle: VFSOpenHandle,
         at offset: UInt64,
@@ -148,7 +285,8 @@ struct BorrowedMountedProviderBackend<Provider: VFSNodeProvider>:
 
     private mutating func resolve(
         relativePath: VFSRelativePathView,
-        mount: VFSMountDescriptor
+        mount: VFSMountDescriptor,
+        componentLimit: Int? = nil
     ) -> FileServicePathResolutionResult {
         guard relativePath.componentCount >= 0,
               relativePath.componentCount
@@ -161,6 +299,11 @@ struct BorrowedMountedProviderBackend<Provider: VFSNodeProvider>:
         } else if relativePath.componentCount == 0 {
             return .failure(.corrupt)
         }
+        let traversedComponentCount = componentLimit
+            ?? relativePath.componentCount
+        guard traversedComponentCount >= 0,
+              traversedComponentCount <= relativePath.componentCount
+        else { return .failure(.corrupt) }
 
         let rootMetadata: VFSNodeMetadata
         switch provider.pointee.metadata(for: providerRoot) {
@@ -172,15 +315,21 @@ struct BorrowedMountedProviderBackend<Provider: VFSNodeProvider>:
         case .failure(let failure):
             return .failure(failure)
         }
-        if relativePath.isMountRoot {
+        if traversedComponentCount == 0 {
             return .node(mount: mount, metadata: rootMetadata)
+        }
+        guard mount.userAccess.contains(.traverse) else {
+            return .denied(.deniedByMount)
         }
 
         var current = rootMetadata
         var componentIndex = 0
-        while componentIndex < relativePath.componentCount {
+        while componentIndex < traversedComponentCount {
             guard current.kind == .directory else {
                 return .failure(.notDirectory)
+            }
+            guard current.availableAccess.contains(.traverse) else {
+                return .denied(.deniedByNode)
             }
             guard let component = relativePath.component(at: componentIndex) else {
                 return .failure(.corrupt)
@@ -234,5 +383,80 @@ struct BorrowedMountedProviderBackend<Provider: VFSNodeProvider>:
 
     private static func isAligned<T>(_ pointer: UnsafeMutablePointer<T>) -> Bool {
         UInt(bitPattern: pointer) & UInt(MemoryLayout<T>.alignment - 1) == 0
+    }
+}
+
+extension SwiftFSPersistentProvider {
+    mutating func createNode(
+        parent: VFSNodeIdentifier,
+        name: VFSNameView,
+        kind: VFSNodeKind,
+        timestamp: VFSTimestamp
+    ) -> VFSNodeCreationResult {
+        switch create(
+            parent: parent,
+            name: name,
+            kind: kind,
+            timestamp: timestamp
+        ) {
+        case .created(let metadata):
+            return .created(metadata)
+        case .failure(let failure):
+            return .failure(Self.projectedMutationFailure(failure))
+        }
+    }
+
+    mutating func removeNode(
+        parent: VFSNodeIdentifier,
+        name: VFSNameView,
+        timestamp: VFSTimestamp
+    ) -> VFSNodeMutationResult {
+        projectMutationResult(
+            remove(parent: parent, name: name, timestamp: timestamp)
+        )
+    }
+
+    mutating func renameNode(
+        sourceParent: VFSNodeIdentifier,
+        sourceName: VFSNameView,
+        destinationParent: VFSNodeIdentifier,
+        destinationName: VFSNameView,
+        timestamp: VFSTimestamp
+    ) -> VFSNodeMutationResult {
+        projectMutationResult(
+            rename(
+                sourceParent: sourceParent,
+                sourceName: sourceName,
+                destinationParent: destinationParent,
+                destinationName: destinationName,
+                timestamp: timestamp
+            )
+        )
+    }
+
+    private func projectMutationResult(
+        _ result: SwiftFSMutationResult
+    ) -> VFSNodeMutationResult {
+        switch result {
+        case .completed:
+            return .completed
+        case .failure(let failure):
+            return .failure(Self.projectedMutationFailure(failure))
+        }
+    }
+
+    private static func projectedMutationFailure(
+        _ failure: SwiftFSMutationFailure
+    ) -> VFSNodeMutationFailure {
+        switch failure {
+        case .provider(let providerFailure):
+            return .provider(providerFailure)
+        case .rootImmutable:
+            return .rootImmutable
+        case .directoryNotEmpty:
+            return .directoryNotEmpty
+        case .wouldCreateCycle:
+            return .wouldCreateCycle
+        }
     }
 }

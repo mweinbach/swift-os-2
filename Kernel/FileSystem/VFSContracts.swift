@@ -247,6 +247,25 @@ enum VFSDataIOResult: Equatable {
     case failure(VFSProviderFailure)
 }
 
+/// Provider-neutral structural mutation failures. Filesystem-specific
+/// on-disk error representations must never cross the VFS boundary.
+enum VFSNodeMutationFailure: Equatable {
+    case provider(VFSProviderFailure)
+    case rootImmutable
+    case directoryNotEmpty
+    case wouldCreateCycle
+}
+
+enum VFSNodeCreationResult {
+    case created(VFSNodeMetadata)
+    case failure(VFSNodeMutationFailure)
+}
+
+enum VFSNodeMutationResult: Equatable {
+    case completed
+    case failure(VFSNodeMutationFailure)
+}
+
 /// Kernel-internal provider boundary. A concrete filesystem translates its own
 /// storage representation into stable node IDs. User tasks can reach providers
 /// only through checked VFS handles and byte-range operations.
@@ -277,4 +296,54 @@ protocol VFSNodeProvider {
         at offset: UInt64,
         from input: UnsafeRawBufferPointer
     ) -> VFSDataIOResult
+
+    mutating func createNode(
+        parent: VFSNodeIdentifier,
+        name: VFSNameView,
+        kind: VFSNodeKind,
+        timestamp: VFSTimestamp
+    ) -> VFSNodeCreationResult
+
+    mutating func removeNode(
+        parent: VFSNodeIdentifier,
+        name: VFSNameView,
+        timestamp: VFSTimestamp
+    ) -> VFSNodeMutationResult
+
+    mutating func renameNode(
+        sourceParent: VFSNodeIdentifier,
+        sourceName: VFSNameView,
+        destinationParent: VFSNodeIdentifier,
+        destinationName: VFSNameView,
+        timestamp: VFSTimestamp
+    ) -> VFSNodeMutationResult
+}
+
+extension VFSNodeProvider {
+    mutating func createNode(
+        parent: VFSNodeIdentifier,
+        name: VFSNameView,
+        kind: VFSNodeKind,
+        timestamp: VFSTimestamp
+    ) -> VFSNodeCreationResult {
+        .failure(.provider(.unavailable))
+    }
+
+    mutating func removeNode(
+        parent: VFSNodeIdentifier,
+        name: VFSNameView,
+        timestamp: VFSTimestamp
+    ) -> VFSNodeMutationResult {
+        .failure(.provider(.unavailable))
+    }
+
+    mutating func renameNode(
+        sourceParent: VFSNodeIdentifier,
+        sourceName: VFSNameView,
+        destinationParent: VFSNodeIdentifier,
+        destinationName: VFSNameView,
+        timestamp: VFSTimestamp
+    ) -> VFSNodeMutationResult {
+        .failure(.provider(.unavailable))
+    }
 }

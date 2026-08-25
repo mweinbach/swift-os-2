@@ -9,6 +9,7 @@ private struct BridgeTestProvider: VFSNodeProvider {
     var returnForeignLookup = false
     var returnForeignDirectoryEntry = false
     var returnWrongMetadata = false
+    var blockedTraversalLocal: UInt64?
 
     mutating func metadata(for node: VFSNodeIdentifier) -> VFSMetadataResult {
         metadataCallCount += 1
@@ -18,6 +19,16 @@ private struct BridgeTestProvider: VFSNodeProvider {
         }
         switch node.localValue {
         case 1, 2, 5:
+            if blockedTraversalLocal == node.localValue {
+                return .metadata(
+                    makeTestMetadata(
+                        volume: volumeIdentifier,
+                        local: node.localValue,
+                        kind: .directory,
+                        accessOverride: .enumerate.union(.readMetadata)
+                    )
+                )
+            }
             return .metadata(makeMetadata(local: node.localValue, kind: .directory))
         case 3:
             return .metadata(
@@ -247,11 +258,12 @@ struct BorrowedMountedProviderBackendTests {
     static func main() {
         validatesBorrowedBindingAndNamespaceRouting()
         traversesCanonicalPathsWithinTheBound()
+        enforcesTraversalRightsBeforeCrossingDirectories()
         rejectsProviderAndHandleCrossing()
         rejectsDetachedAndReattachedMountBindings()
         forwardsInPlaceProviderOperations()
         bridgesARealSwiftFSPersistentProvider()
-        print("borrowed mounted provider backend host tests: 6 groups passed")
+        print("borrowed mounted provider backend host tests: 7 groups passed")
     }
 
     private static func validatesBorrowedBindingAndNamespaceRouting() {
@@ -449,6 +461,34 @@ struct BorrowedMountedProviderBackendTests {
             withCanonical("/Users") { path in
                 guard case .failure(.unavailable) = backend.resolve(path: path) else {
                     fail("replaced provider identity was accepted")
+                }
+            }
+        }
+    }
+
+    private static func enforcesTraversalRightsBeforeCrossingDirectories() {
+        withHarness { backend, provider, _ in
+            provider.pointee.blockedTraversalLocal = 1
+            let initialLookups = provider.pointee.lookupCallCount
+            withCanonical("/Users/alice") { path in
+                guard case .denied(.deniedByNode) = backend.resolve(path: path) else {
+                    fail("unsearchable provider root was traversed")
+                }
+            }
+            expect(
+                provider.pointee.lookupCallCount == initialLookups,
+                "denied root traversal reached lookup"
+            )
+
+            provider.pointee.blockedTraversalLocal = 2
+            withCanonical("/Users/alice/note") { path in
+                guard case .denied(.deniedByNode) = backend.resolve(path: path) else {
+                    fail("unsearchable intermediate directory was traversed")
+                }
+            }
+            withCanonical("/Users/alice/new") { path in
+                guard case .parent = backend.resolveParent(path: path) else {
+                    fail("mutation parent lookup unexpectedly failed")
                 }
             }
         }
@@ -681,6 +721,133 @@ struct BorrowedMountedProviderBackendTests {
                     }
                     expect(Array(output.prefix(count)) == payload,
                            "SwiftFS bridge round trip")
+
+                    let parentHandle = VFSOpenHandle(
+                        node: alice,
+                        mountIdentifier: mountID(1),
+                        access: .create.union(.remove).union(.traverse)
+                    )
+                    let timestamp = VFSTimestamp(
+                        secondsSinceUnixEpoch: 2,
+                        nanoseconds: 0
+                    )!
+                    withName("note") { oldName in
+                        withName("renamed") { newName in
+                            expect(
+                                backend.renameNode(
+                                    from: parentHandle,
+                                    sourceName: oldName,
+                                    to: parentHandle,
+                                    destinationName: newName,
+                                    timestamp: timestamp
+                                ) == .completed,
+                                "SwiftFS backend rename"
+                            )
+                        }
+                    }
+                    output.withUnsafeMutableBytes {
+                        expect(
+                            backend.read(from: handle, at: 0, into: $0)
+                                == .transferred(byteCount: payload.count),
+                            "rename invalidated an existing file handle"
+                        )
+                    }
+                    withName("renamed") { name in
+                        guard case .removed(let removed) = backend.removeNode(
+                            from: parentHandle,
+                            name: name,
+                            timestamp: timestamp
+                        ), removed == note else {
+                            fail("SwiftFS backend remove did not return exact identity")
+                        }
+                    }
+                    output.withUnsafeMutableBytes {
+                        expect(
+                            backend.read(from: handle, at: 0, into: $0)
+                                == .failure(.notFound),
+                            "removed node remained readable"
+                        )
+                    }
+
+                    let replacement: VFSNodeIdentifier = withName("replacement") { name in
+                        guard case .created(let created) = backend.createNode(
+                            in: parentHandle,
+                            name: name,
+                            kind: .regularFile,
+                            timestamp: timestamp
+                        ) else { fail("SwiftFS backend create") }
+                        return created.identifier
+                    }
+                    expect(
+                        replacement.localValue & 0x7ff == note.localValue & 0x7ff,
+                        "replacement fixture did not reuse the deleted physical slot"
+                    )
+                    expect(
+                        replacement != note,
+                        "reused physical slot revived its previous node identity"
+                    )
+                    guard case .failure(.notFound) = backend.metadata(for: handle) else {
+                        fail("stale handle metadata aliased the replacement file")
+                    }
+                    let staleInput: [UInt8] = [0x78]
+                    staleInput.withUnsafeBytes {
+                        expect(
+                            backend.write(to: handle, at: 0, from: $0)
+                                == .failure(.notFound),
+                            "stale handle wrote the replacement file"
+                        )
+                    }
+                    output.withUnsafeMutableBytes {
+                        expect(
+                            backend.read(from: handle, at: 0, into: $0)
+                                == .failure(.notFound),
+                            "stale handle read the replacement file"
+                        )
+                    }
+                    let replacementHandle = VFSOpenHandle(
+                        node: replacement,
+                        mountIdentifier: mountID(1),
+                        access: .readData.union(.writeData)
+                    )
+                    staleInput.withUnsafeBytes {
+                        expect(
+                            backend.write(to: replacementHandle, at: 0, from: $0)
+                                == .transferred(byteCount: 1),
+                            "new incarnation could not write its own slot"
+                        )
+                    }
+
+                    let projects: VFSNodeIdentifier = withName("Projects") { name in
+                        guard case .created(let directory) = backend.createNode(
+                            in: parentHandle,
+                            name: name,
+                            kind: .directory,
+                            timestamp: timestamp
+                        ), directory.kind == .directory else {
+                            fail("SwiftFS backend mkdir")
+                        }
+                        return directory.identifier
+                    }
+                    let projectParent = VFSOpenHandle(
+                        node: projects,
+                        mountIdentifier: mountID(1),
+                        access: .create.union(.remove).union(.traverse)
+                    )
+                    withName("child") { name in
+                        guard case .created = backend.createNode(
+                            in: projectParent,
+                            name: name,
+                            kind: .regularFile,
+                            timestamp: timestamp
+                        ) else { fail("nested SwiftFS backend create") }
+                    }
+                    withName("Projects") { name in
+                        guard case .failure(.directoryNotEmpty) = backend.removeNode(
+                            from: parentHandle,
+                            name: name,
+                            timestamp: timestamp
+                        ) else { fail("backend removed a nonempty directory") }
+                    }
                 }
             }
         }
@@ -940,7 +1107,8 @@ private func makeTestMetadata(
     volume: VFSVolumeIdentifier,
     local: UInt64,
     kind: VFSNodeKind,
-    byteCount: UInt64 = 0
+    byteCount: UInt64 = 0,
+    accessOverride: VFSAccessRights? = nil
 ) -> VFSNodeMetadata {
     let access: VFSAccessRights
     switch kind {
@@ -963,6 +1131,6 @@ private func makeTestMetadata(
         generation: 1,
         createdAt: timestamp,
         modifiedAt: timestamp,
-        availableAccess: access
+        availableAccess: accessOverride ?? access
     )!
 }

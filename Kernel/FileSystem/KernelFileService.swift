@@ -6,9 +6,28 @@ enum FileServiceLimits {
 
 enum FileServicePathResolutionResult {
     case node(mount: VFSMountDescriptor, metadata: VFSNodeMetadata)
+    case denied(VFSAccessDenial)
     case syntheticDirectory
     case notMounted
     case failure(VFSProviderFailure)
+}
+
+enum FileServiceParentResolutionResult {
+    case parent(
+        mount: VFSMountDescriptor,
+        metadata: VFSNodeMetadata,
+        name: VFSNameView
+    )
+    case denied(VFSAccessDenial)
+    case immutableRoot
+    case syntheticDirectory
+    case notMounted
+    case failure(VFSProviderFailure)
+}
+
+enum FileServiceNodeRemovalResult {
+    case removed(VFSNodeIdentifier)
+    case failure(VFSNodeMutationFailure)
 }
 
 /// Trusted kernel adapter between a mount/provider registry and one process's
@@ -19,6 +38,10 @@ protocol VFSFileServiceBackend {
     mutating func resolve(
         path: VFSCanonicalPath
     ) -> FileServicePathResolutionResult
+
+    mutating func resolveParent(
+        path: VFSCanonicalPath
+    ) -> FileServiceParentResolutionResult
 
     mutating func metadata(
         for handle: VFSOpenHandle
@@ -41,6 +64,62 @@ protocol VFSFileServiceBackend {
         after cookie: VFSDirectoryCookie,
         nameOutput: UnsafeMutableRawBufferPointer
     ) -> VFSDirectoryReadResult
+
+    mutating func createNode(
+        in parent: VFSOpenHandle,
+        name: VFSNameView,
+        kind: VFSNodeKind,
+        timestamp: VFSTimestamp
+    ) -> VFSNodeCreationResult
+
+    mutating func removeNode(
+        from parent: VFSOpenHandle,
+        name: VFSNameView,
+        timestamp: VFSTimestamp
+    ) -> FileServiceNodeRemovalResult
+
+    mutating func renameNode(
+        from sourceParent: VFSOpenHandle,
+        sourceName: VFSNameView,
+        to destinationParent: VFSOpenHandle,
+        destinationName: VFSNameView,
+        timestamp: VFSTimestamp
+    ) -> VFSNodeMutationResult
+}
+
+extension VFSFileServiceBackend {
+    mutating func resolveParent(
+        path: VFSCanonicalPath
+    ) -> FileServiceParentResolutionResult {
+        .failure(.unavailable)
+    }
+
+    mutating func createNode(
+        in parent: VFSOpenHandle,
+        name: VFSNameView,
+        kind: VFSNodeKind,
+        timestamp: VFSTimestamp
+    ) -> VFSNodeCreationResult {
+        .failure(.provider(.unavailable))
+    }
+
+    mutating func removeNode(
+        from parent: VFSOpenHandle,
+        name: VFSNameView,
+        timestamp: VFSTimestamp
+    ) -> FileServiceNodeRemovalResult {
+        .failure(.provider(.unavailable))
+    }
+
+    mutating func renameNode(
+        from sourceParent: VFSOpenHandle,
+        sourceName: VFSNameView,
+        to destinationParent: VFSOpenHandle,
+        destinationName: VFSNameView,
+        timestamp: VFSTimestamp
+    ) -> VFSNodeMutationResult {
+        .failure(.provider(.unavailable))
+    }
 }
 
 /// Caller-owned, pairwise-disjoint kernel buffers. No syscall path allocates,
@@ -148,6 +227,7 @@ struct EL0ProcessFileService<Backend: VFSFileServiceBackend> {
     private let deviceCapability: VFSCapabilityIdentifier?
     private var handles: VFSHandleTable
     private let workspace: FileServiceWorkspace
+    private var lastMutationTimestamp: VFSTimestamp?
     private(set) var backend: Backend
 
     init?(
@@ -169,6 +249,7 @@ struct EL0ProcessFileService<Backend: VFSFileServiceBackend> {
         self.backend = backend
         self.handles = handles
         self.workspace = workspace
+        lastMutationTimestamp = nil
     }
 
     var openHandleCount: Int { handles.openCount }
@@ -279,6 +360,14 @@ struct EL0ProcessFileService<Backend: VFSFileServiceBackend> {
             result = readDirectory(request, userMemory: userMemory)
         case .close:
             result = close(request)
+        case .createFile:
+            result = create(request, kind: .regularFile, userMemory: userMemory)
+        case .createDirectory:
+            result = create(request, kind: .directory, userMemory: userMemory)
+        case .remove:
+            result = remove(request, userMemory: userMemory)
+        case .rename:
+            result = rename(request, userMemory: userMemory)
         }
         result.operationRaw = request.operationRaw
         return finish(result, at: resultAddress, userMemory: userMemory)
@@ -375,6 +464,9 @@ struct EL0ProcessFileService<Backend: VFSFileServiceBackend> {
             }
         case .syntheticDirectory:
             result.status = .unavailable
+        case .denied(let denial):
+            result.status = .accessDenied
+            result.detail = detail(for: denial).rawValue
         case .notMounted:
             result.status = .notMounted
         case .failure(let failure):
@@ -437,6 +529,205 @@ struct EL0ProcessFileService<Backend: VFSFileServiceBackend> {
             }
             result.payload = .transfer
             result.value0 = UInt64(transferred)
+        case .failure(let failure):
+            apply(failure, to: &result)
+        }
+        return result
+    }
+
+    private mutating func create(
+        _ request: FileSystemRequest,
+        kind: VFSNodeKind,
+        userMemory: EL0UserMemoryMap
+    ) -> FileSystemResult {
+        var result = FileSystemResult()
+        guard mutationPathRequestIsValid(request) else {
+            result.status = .invalidRequest
+            return result
+        }
+        guard validateUserPathRange(
+            address: request.argument0,
+            byteCount: request.argument1,
+            userMemory: userMemory,
+            result: &result
+        ), let path = normalizedUserPath(
+            address: request.argument0,
+            byteCount: request.argument1,
+            into: workspace.canonicalPath,
+            userMemory: userMemory,
+            result: &result
+        ), let parent = resolvedParent(for: path, result: &result),
+              let parentHandle = authorizedParent(
+                  parent.metadata,
+                  on: parent.mount,
+                  requesting: .create.union(.traverse),
+                  result: &result
+              ), let timestamp = nextMutationTimestamp(
+                  after: parent.metadata.modifiedAt
+              )
+        else {
+            if result.status == .success { result.status = .overflow }
+            return result
+        }
+
+        switch backend.createNode(
+            in: parentHandle,
+            name: parent.name,
+            kind: kind,
+            timestamp: timestamp
+        ) {
+        case .created(let metadata):
+            guard metadata.identifier.volume == parent.mount.volume.identifier,
+                  metadata.kind == kind
+            else {
+                result.status = .malformedBackendResult
+                return result
+            }
+            encodeMetadata(
+                metadata,
+                mountIdentifier: parent.mount.mountIdentifier,
+                handleAccess: .none,
+                into: &result
+            )
+        case .failure(let failure):
+            apply(failure, to: &result)
+        }
+        return result
+    }
+
+    private mutating func remove(
+        _ request: FileSystemRequest,
+        userMemory: EL0UserMemoryMap
+    ) -> FileSystemResult {
+        var result = FileSystemResult()
+        guard mutationPathRequestIsValid(request) else {
+            result.status = .invalidRequest
+            return result
+        }
+        guard validateUserPathRange(
+            address: request.argument0,
+            byteCount: request.argument1,
+            userMemory: userMemory,
+            result: &result
+        ), let path = normalizedUserPath(
+            address: request.argument0,
+            byteCount: request.argument1,
+            into: workspace.canonicalPath,
+            userMemory: userMemory,
+            result: &result
+        ), let parent = resolvedParent(for: path, result: &result),
+              let parentHandle = authorizedParent(
+                  parent.metadata,
+                  on: parent.mount,
+                  requesting: .remove.union(.traverse),
+                  result: &result
+              ), let timestamp = nextMutationTimestamp(
+                  after: parent.metadata.modifiedAt
+              )
+        else {
+            if result.status == .success { result.status = .overflow }
+            return result
+        }
+
+        switch backend.removeNode(
+            from: parentHandle,
+            name: parent.name,
+            timestamp: timestamp
+        ) {
+        case .removed(let removed):
+            guard removed.volume == parent.mount.volume.identifier else {
+                result.status = .malformedBackendResult
+                return result
+            }
+            handles.revokeAll(
+                for: removed,
+                on: parent.mount.mountIdentifier
+            )
+        case .failure(let failure):
+            apply(failure, to: &result)
+        }
+        return result
+    }
+
+    private mutating func rename(
+        _ request: FileSystemRequest,
+        userMemory: EL0UserMemoryMap
+    ) -> FileSystemResult {
+        var result = FileSystemResult()
+        guard request.requestedAccessRaw == 0,
+              request.argument4 == 0,
+              request.argument5 == 0
+        else {
+            result.status = .invalidRequest
+            return result
+        }
+
+        // Validate both entire user ranges before namespace traversal or any
+        // provider call, so a bad destination cannot partially mutate state.
+        guard validateUserPathRange(
+            address: request.argument0,
+            byteCount: request.argument1,
+            userMemory: userMemory,
+            result: &result
+        ), validateUserPathRange(
+            address: request.argument2,
+            byteCount: request.argument3,
+            userMemory: userMemory,
+            result: &result
+        ), let sourcePath = normalizedUserPath(
+            address: request.argument0,
+            byteCount: request.argument1,
+            into: workspace.canonicalPath,
+            userMemory: userMemory,
+            result: &result
+        ), let destinationPath = normalizedUserPath(
+            address: request.argument2,
+            byteCount: request.argument3,
+            into: workspace.pathInput,
+            userMemory: userMemory,
+            result: &result
+        ), let sourceParent = resolvedParent(for: sourcePath, result: &result),
+              let destinationParent = resolvedParent(
+                  for: destinationPath,
+                  result: &result
+              )
+        else { return result }
+
+        guard sourceParent.mount.mountIdentifier
+                == destinationParent.mount.mountIdentifier,
+              sourceParent.mount.volume.identifier
+                == destinationParent.mount.volume.identifier
+        else {
+            result.status = .crossMount
+            return result
+        }
+        guard let sourceHandle = authorizedParent(
+            sourceParent.metadata,
+            on: sourceParent.mount,
+            requesting: .remove.union(.traverse),
+            result: &result
+        ), let destinationHandle = authorizedParent(
+            destinationParent.metadata,
+            on: destinationParent.mount,
+            requesting: .create.union(.traverse),
+            result: &result
+        ), let timestamp = nextMutationTimestamp(
+            after: sourceParent.metadata.modifiedAt,
+            and: destinationParent.metadata.modifiedAt
+        ) else {
+            if result.status == .success { result.status = .overflow }
+            return result
+        }
+
+        switch backend.renameNode(
+            from: sourceHandle,
+            sourceName: sourceParent.name,
+            to: destinationHandle,
+            destinationName: destinationParent.name,
+            timestamp: timestamp
+        ) {
+        case .completed:
+            break
         case .failure(let failure):
             apply(failure, to: &result)
         }
@@ -519,20 +810,12 @@ struct EL0ProcessFileService<Backend: VFSFileServiceBackend> {
                 result.status = .malformedBackendResult
                 return result
             }
-            result.payload = .metadata
-            result.value0 = metadata.identifier.volume.rawValue
-            result.value1 = metadata.identifier.localValue
-            result.value2 = UInt64(metadata.kind.rawValue)
-            result.value3 = metadata.byteCount
-            result.value4 = UInt64(metadata.linkCount)
-            result.value5 = metadata.generation
-            result.value6 = UInt64(bitPattern: metadata.createdAt.secondsSinceUnixEpoch)
-            result.value7 = UInt64(metadata.createdAt.nanoseconds)
-            result.value8 = UInt64(bitPattern: metadata.modifiedAt.secondsSinceUnixEpoch)
-            result.value9 = UInt64(metadata.modifiedAt.nanoseconds)
-            result.value10 = UInt64(metadata.availableAccess.rawValue)
-            result.value11 = UInt64(handle.access.rawValue)
-            result.value12 = UInt64(handle.mountIdentifier.rawValue)
+            encodeMetadata(
+                metadata,
+                mountIdentifier: handle.mountIdentifier,
+                handleAccess: handle.access,
+                into: &result
+            )
         case .failure(let failure):
             apply(failure, to: &result)
         }
@@ -647,6 +930,194 @@ struct EL0ProcessFileService<Backend: VFSFileServiceBackend> {
             apply(failure, to: &result)
         }
         return result
+    }
+
+    private func mutationPathRequestIsValid(
+        _ request: FileSystemRequest
+    ) -> Bool {
+        request.requestedAccessRaw == 0
+            && request.argument2 == 0
+            && request.argument3 == 0
+            && request.argument4 == 0
+            && request.argument5 == 0
+    }
+
+    private func validateUserPathRange(
+        address: UInt64,
+        byteCount: UInt64,
+        userMemory: EL0UserMemoryMap,
+        result: inout FileSystemResult
+    ) -> Bool {
+        guard byteCount > 0 else {
+            result.status = .invalidPath
+            result.detail = FileSystemStatusDetail.pathEmpty.rawValue
+            return false
+        }
+        guard byteCount <= UInt64(VFSPathLimits.maximumPathByteCount),
+              byteCount <= UInt64(Int.max)
+        else {
+            result.status = .invalidPath
+            result.detail = FileSystemStatusDetail.pathInputTooLong.rawValue
+            return false
+        }
+        guard userMemory.validate(
+            virtualAddress: address,
+            byteCount: byteCount,
+            access: .read
+        ) else {
+            result.status = .invalidUserMemory
+            return false
+        }
+        return true
+    }
+
+    private func normalizedUserPath(
+        address: UInt64,
+        byteCount: UInt64,
+        into output: UnsafeMutableRawBufferPointer,
+        userMemory: EL0UserMemoryMap,
+        result: inout FileSystemResult
+    ) -> VFSCanonicalPath? {
+        let input = prefix(workspace.pathInput, count: Int(byteCount))
+        guard userMemory.copyIn(from: address, into: input) else {
+            result.status = .invalidUserMemory
+            return nil
+        }
+        switch VFSPathNormalizer.normalize(
+            UnsafeRawBufferPointer(input),
+            into: output
+        ) {
+        case .path(let path):
+            return path
+        case .failure(let failure):
+            result.status = .invalidPath
+            result.detail = detail(for: failure).rawValue
+            return nil
+        }
+    }
+
+    private mutating func resolvedParent(
+        for path: VFSCanonicalPath,
+        result: inout FileSystemResult
+    ) -> (
+        mount: VFSMountDescriptor,
+        metadata: VFSNodeMetadata,
+        name: VFSNameView
+    )? {
+        switch backend.resolveParent(path: path) {
+        case .parent(let mount, let metadata, let name):
+            guard metadata.kind == .directory,
+                  metadata.identifier.volume == mount.volume.identifier,
+                  name.byteCount > 0,
+                  name.byteCount <= VFSPathLimits.maximumComponentByteCount
+            else {
+                result.status = .malformedBackendResult
+                return nil
+            }
+            return (mount: mount, metadata: metadata, name: name)
+        case .denied(let denial):
+            result.status = .accessDenied
+            result.detail = detail(for: denial).rawValue
+        case .immutableRoot, .syntheticDirectory:
+            result.status = .accessDenied
+            result.detail = FileSystemStatusDetail.immutableRoot.rawValue
+        case .notMounted:
+            result.status = .notMounted
+        case .failure(let failure):
+            apply(failure, to: &result)
+        }
+        return nil
+    }
+
+    private func authorizedParent(
+        _ metadata: VFSNodeMetadata,
+        on mount: VFSMountDescriptor,
+        requesting access: VFSAccessRights,
+        result: inout FileSystemResult
+    ) -> VFSOpenHandle? {
+        switch VFSAccessPolicy.authorize(
+            principal: principal,
+            mount: mount,
+            metadata: metadata,
+            requested: access
+        ) {
+        case .granted:
+            return VFSOpenHandle(
+                node: metadata.identifier,
+                mountIdentifier: mount.mountIdentifier,
+                access: access
+            )
+        case .denied(let denial):
+            result.status = .accessDenied
+            result.detail = detail(for: denial).rawValue
+            return nil
+        }
+    }
+
+    private mutating func nextMutationTimestamp(
+        after first: VFSTimestamp,
+        and second: VFSTimestamp? = nil
+    ) -> VFSTimestamp? {
+        var latest = first
+        if let second, timestamp(second, isLaterThan: latest) {
+            latest = second
+        }
+        if let previous = lastMutationTimestamp,
+           timestamp(previous, isLaterThan: latest) {
+            latest = previous
+        }
+
+        let seconds: Int64
+        let nanoseconds: UInt32
+        if latest.nanoseconds == 999_999_999 {
+            guard latest.secondsSinceUnixEpoch != Int64.max else {
+                return nil
+            }
+            seconds = latest.secondsSinceUnixEpoch + 1
+            nanoseconds = 0
+        } else {
+            seconds = latest.secondsSinceUnixEpoch
+            nanoseconds = latest.nanoseconds + 1
+        }
+        guard let next = VFSTimestamp(
+            secondsSinceUnixEpoch: seconds,
+            nanoseconds: nanoseconds
+        ) else { return nil }
+        lastMutationTimestamp = next
+        return next
+    }
+
+    private func timestamp(
+        _ first: VFSTimestamp,
+        isLaterThan second: VFSTimestamp
+    ) -> Bool {
+        first.secondsSinceUnixEpoch > second.secondsSinceUnixEpoch
+            || (
+                first.secondsSinceUnixEpoch == second.secondsSinceUnixEpoch
+                    && first.nanoseconds > second.nanoseconds
+            )
+    }
+
+    private func encodeMetadata(
+        _ metadata: VFSNodeMetadata,
+        mountIdentifier: VFSMountIdentifier,
+        handleAccess: VFSAccessRights,
+        into result: inout FileSystemResult
+    ) {
+        result.payload = .metadata
+        result.value0 = metadata.identifier.volume.rawValue
+        result.value1 = metadata.identifier.localValue
+        result.value2 = UInt64(metadata.kind.rawValue)
+        result.value3 = metadata.byteCount
+        result.value4 = UInt64(metadata.linkCount)
+        result.value5 = metadata.generation
+        result.value6 = UInt64(bitPattern: metadata.createdAt.secondsSinceUnixEpoch)
+        result.value7 = UInt64(metadata.createdAt.nanoseconds)
+        result.value8 = UInt64(bitPattern: metadata.modifiedAt.secondsSinceUnixEpoch)
+        result.value9 = UInt64(metadata.modifiedAt.nanoseconds)
+        result.value10 = UInt64(metadata.availableAccess.rawValue)
+        result.value11 = UInt64(handleAccess.rawValue)
+        result.value12 = UInt64(mountIdentifier.rawValue)
     }
 
     private func commonDataRequestIsValid(
@@ -818,6 +1289,23 @@ struct EL0ProcessFileService<Backend: VFSFileServiceBackend> {
         case .ioFailure:
             result.status = .ioFailure
             result.detail = FileSystemStatusDetail.providerIOFailure.rawValue
+        }
+    }
+
+    private func apply(
+        _ failure: VFSNodeMutationFailure,
+        to result: inout FileSystemResult
+    ) {
+        switch failure {
+        case .provider(let providerFailure):
+            apply(providerFailure, to: &result)
+        case .rootImmutable:
+            result.status = .accessDenied
+            result.detail = FileSystemStatusDetail.immutableRoot.rawValue
+        case .directoryNotEmpty:
+            result.status = .directoryNotEmpty
+        case .wouldCreateCycle:
+            result.status = .wouldCreateCycle
         }
     }
 
