@@ -322,6 +322,34 @@ struct NetworkWireCodecTests {
             guard case .rejected(.fragmentedPacket) = IPv4Decoder.decode($0)
             else { fail("fragmented IPv4 packet accepted") }
         }
+        var expired = completePacket
+        expired[8] = 0
+        refreshIPv4Checksum(&expired)
+        expired.withUnsafeBytes {
+            guard case .rejected(.expiredTimeToLive) = IPv4Decoder.decode($0)
+            else {
+                fail("expired IPv4 packet with a valid checksum was accepted")
+            }
+        }
+        let expiredHeader = IPv4Header(
+            differentiatedServicesAndECN: header.differentiatedServicesAndECN,
+            identification: header.identification,
+            dontFragment: header.dontFragment,
+            timeToLive: 0,
+            protocolNumber: header.protocolNumber,
+            source: header.source,
+            destination: header.destination
+        )
+        let expiredEncode = encoded.withUnsafeMutableBytes {
+            IPv4HeaderEncoder.encode(
+                expiredHeader,
+                payloadByteCount: 0,
+                into: $0
+            )
+        }
+        guard case .rejected(.invalidTimeToLive(0)) = expiredEncode else {
+            fail("an IPv4 packet with an expired TTL was emitted")
+        }
         var corrupted = completePacket
         corrupted[8] ^= 1
         corrupted.withUnsafeBytes {

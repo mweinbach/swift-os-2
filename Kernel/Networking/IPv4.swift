@@ -33,6 +33,7 @@ struct IPv4DecodedPacket {
 
 enum IPv4HeaderEncodeRejection: Equatable {
     case invalidPayloadByteCount(requested: Int, maximum: Int)
+    case invalidTimeToLive(UInt8)
     case outputBufferTooSmall(required: Int, available: Int)
     case invalidOutputBuffer
 }
@@ -60,6 +61,9 @@ enum IPv4HeaderEncoder {
                     maximum: IPv4Protocol.maximumPayloadByteCount
                 )
             )
+        }
+        guard header.timeToLive != 0 else {
+            return .rejected(.invalidTimeToLive(header.timeToLive))
         }
         let required = IPv4Protocol.headerByteCount
         guard output.count >= required else {
@@ -127,6 +131,7 @@ enum IPv4DecodeRejection: Equatable {
     case invalidTotalLength(UInt16)
     case truncatedPacket(declared: Int, available: Int)
     case invalidHeaderChecksum
+    case expiredTimeToLive
     case reservedFragmentFlag
     case fragmentedPacket
 }
@@ -194,6 +199,9 @@ enum IPv4Decoder {
         }
         guard fragmentField & 0x3fff == 0 else {
             return .rejected(.fragmentedPacket)
+        }
+        guard input[8] != 0 else {
+            return .rejected(.expiredTimeToLive)
         }
 
         let payloadByteCount = Int(totalLength) - required
