@@ -31,6 +31,7 @@ private final class VirtIOBlockTestHardware {
     var ignoreResetWrites = false
     var completeRequests = true
     var completeAfterSpinCount: Int?
+    var completeResetAfterSpinCount: Int?
     var corruptDescriptorID = false
     var corruptWrittenByteCount = false
     var forcedRequestStatus: UInt8?
@@ -284,6 +285,16 @@ private struct VirtIOBlockTestRegisters: VirtIOBlockRegisterAccess {
 
     func spinWaitHint() {
         hardware.spinCount += 1
+        if let remaining = hardware.completeResetAfterSpinCount {
+            if remaining <= 1 {
+                hardware.completeResetAfterSpinCount = nil
+                hardware.ignoreResetWrites = false
+                write32(0, at: VirtIOBlockMMIORegisterLayout.status)
+            } else {
+                hardware.completeResetAfterSpinCount = remaining - 1
+            }
+            return
+        }
         guard let remaining = hardware.completeAfterSpinCount else { return }
         if remaining <= 1 {
             hardware.completeAfterSpinCount = nil
@@ -304,6 +315,7 @@ struct VirtIOBlockDeviceTests {
         snapshotsCapacityAfterResetEraConfigurationChanges()
         rejectsTranslatedDMAWithoutAccessPlatform()
         resetsOrQuarantinesPublishedDMAStorage()
+        acceptsResetCompletionOnTheFinalPermittedSpin()
         transfersCompleteBlocksAndFlushes()
         coalescesDurabilityBarriersWithoutLosingFailedWrites()
         sharesDurabilityEpochsAcrossPartitionAliases()
@@ -314,7 +326,7 @@ struct VirtIOBlockDeviceTests {
         rejectsConfigurationMutationAfterPublication()
         rejectsConfigurationMutationDuringRequestCompletion()
         mapsDeviceReportedErrors()
-        print("VirtIO block device host tests: 16 groups passed")
+        print("VirtIO block device host tests: 17 groups passed")
     }
 
     private static func discoversMMIOIdentityInRequiredOrder() {
@@ -508,6 +520,33 @@ struct VirtIOBlockDeviceTests {
                 device.teardown() == .safeToRelease,
                 "retry did not observe completed reset"
             )
+        }
+    }
+
+    private static func acceptsResetCompletionOnTheFinalPermittedSpin() {
+        withDMAStorage { storage in
+            let hardware = VirtIOBlockTestHardware()
+            hardware.offeredFeatures = VirtIOTransportFeature.version1
+            guard case .ready(var device) =
+                    VirtIOBlockDevice<VirtIOBlockTestRegisters>.initialize(
+                        registers: VirtIOBlockTestRegisters(hardware: hardware),
+                        storage: storage,
+                        maximumPollCount: 3
+                    )
+            else { fail("reset-boundary device initialization") }
+            let initialSpins = hardware.spinCount
+            hardware.ignoreResetWrites = true
+            hardware.completeResetAfterSpinCount = 3
+            expect(
+                device.teardown() == .safeToRelease,
+                "reset completion on the final permitted spin was quarantined"
+            )
+            expect(
+                hardware.spinCount == initialSpins + 3,
+                "reset-boundary completion exceeded its exact spin budget"
+            )
+            expect(hardware.status == 0, "reset-boundary status remained live")
+            expect(hardware.queueReady == 0, "reset-boundary DMA queue remained live")
         }
     }
 

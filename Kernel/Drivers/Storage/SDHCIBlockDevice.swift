@@ -131,6 +131,12 @@ struct SDCardCSD: Equatable {
     let word2: UInt32
     let word3: UInt32
 
+    /// Both supported CSD revisions keep permanent and temporary media
+    /// protection in bits 13 and 12 of the canonical low response word.
+    var isWriteProtected: Bool {
+        word3 & ((UInt32(1) << 13) | (UInt32(1) << 12)) != 0
+    }
+
     var usesBlockAddressing: Bool? {
         guard let structure = bits(high: 127, low: 126) else { return nil }
         switch structure {
@@ -286,6 +292,7 @@ struct SDHCIBlockDevice<Registers: SDHCIRegisterAccess, Board: SDCardBoardContro
     private let configuration: SDHCIDeviceConfiguration
     private var state: SDHCIBlockDeviceState = .cold
     private var isHighCapacity = false
+    private var isReadOnly = false
     private var relativeCardAddress: UInt32 = 0
     private var hasPendingWrites = false
     private(set) var geometry: BlockDeviceGeometry
@@ -486,6 +493,7 @@ struct SDHCIBlockDevice<Registers: SDHCIRegisterAccess, Board: SDCardBoardContro
             state = .faulted
             return .unsupportedCard
         }
+        isReadOnly = csd.isWriteProtected
 
         guard let selection = command(
                   index: 7,
@@ -572,6 +580,7 @@ struct SDHCIBlockDevice<Registers: SDHCIRegisterAccess, Board: SDCardBoardContro
         guard logicalBlock < geometry.logicalBlockCount else {
             return .invalidBlock
         }
+        guard !isReadOnly else { return .readOnly }
         guard input.count >= 512, input.baseAddress != nil else {
             return .invalidBuffer
         }
@@ -841,8 +850,7 @@ struct SDHCIBlockDevice<Registers: SDHCIRegisterAccess, Board: SDCardBoardContro
     private mutating func waitForInterrupt(_ mask: UInt32) -> Bool {
         let startedAt = registers.counterValue()
         var polls: UInt64 = 0
-        while polls < configuration.maximumPollCount,
-              registers.counterValue() &- startedAt
+        while registers.counterValue() &- startedAt
                   <= configuration.commandTimeoutTicks {
             let status = registers.read32(at: SDHCIRegisterLayout.interruptStatus)
             let errors = status & SDHCIBit.allInterruptErrors
@@ -863,6 +871,7 @@ struct SDHCIBlockDevice<Registers: SDHCIRegisterAccess, Board: SDCardBoardContro
                 registers.write32(mask, at: SDHCIRegisterLayout.interruptStatus)
                 return true
             }
+            guard polls < configuration.maximumPollCount else { return false }
             polls += 1
             registers.spinWaitHint()
         }

@@ -977,7 +977,12 @@ struct VirtIOBlockDevice<Registers: VirtIOBlockRegisterAccess>: BlockDevice {
             pollCount += 1
             registers.spinWaitHint()
         }
-        return false
+        // The final permitted hint can complete a reset. Observe its result
+        // once without spending another spin or releasing live DMA early.
+        guard registers.read32(at: VirtIOBlockMMIORegisterLayout.status) == 0
+        else { return false }
+        registers.synchronizeDMA()
+        return true
     }
 
     private static func failInitialization(_ registers: Registers) {

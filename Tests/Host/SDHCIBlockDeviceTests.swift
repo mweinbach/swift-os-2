@@ -30,10 +30,13 @@ private final class TestSDHCIHardware {
     var resetStuck = false
     var clockStuck = false
     var operatingConditionsReady = true
+    var operatingConditionsHighCapacity = true
     var operatingConditionsVoltage: UInt32 = 0x00ff_8000
     var appCommandAccepted = true
     var r6Status: UInt32 = 0
     var suppressCommandCompletion = false
+    var completeCommandAfterSpinCount: Int?
+    var pendingCommandCompletion: UInt32?
     var busyTransferCompletes = true
     var busyErrorStatus: UInt32 = 0
     var readCompletionErrorStatus: UInt32 = 0
@@ -127,15 +130,31 @@ private final class TestSDHCIHardware {
         let index = UInt8(truncatingIfNeeded: combined >> 24) & 0x3f
         let argument = read32Raw(0x08)
         commands.append((index, argument))
-        if suppressCommandCompletion { return }
+        if suppressCommandCompletion {
+            if completeCommandAfterSpinCount != nil {
+                pendingCommandCompletion = combined
+            }
+            return
+        }
+        completeCommand(index)
+    }
 
+    func completePendingCommand() {
+        guard let combined = pendingCommandCompletion else { return }
+        pendingCommandCompletion = nil
+        suppressCommandCompletion = false
+        completeCommand(UInt8(truncatingIfNeeded: combined >> 24) & 0x3f)
+    }
+
+    private func completeCommand(_ index: UInt8) {
         switch index {
         case 8:
             write32Raw(0x10, 0x1aa)
         case 41:
             write32Raw(
                 0x10,
-                (operatingConditionsReady ? 0xc000_0000 : 0x4000_0000)
+                (operatingConditionsReady ? UInt32(1) << 31 : 0)
+                    | (operatingConditionsHighCapacity ? UInt32(1) << 30 : 0)
                     | operatingConditionsVoltage
             )
         case 3:
@@ -238,6 +257,14 @@ private struct TestSDHCIRegisters: SDHCIRegisterAccess {
     mutating func spinWaitHint() {
         hardware.spinCount += 1
         hardware.counter &+= hardware.ticksPerSpin
+        if let remaining = hardware.completeCommandAfterSpinCount {
+            if remaining <= 1 {
+                hardware.completeCommandAfterSpinCount = nil
+                hardware.completePendingCommand()
+            } else {
+                hardware.completeCommandAfterSpinCount = remaining - 1
+            }
+        }
     }
 }
 
@@ -246,12 +273,15 @@ struct SDHCIBlockDeviceTests {
     static func main() {
         selectsBoundedVersion3ClockDivisors()
         parsesVersion1AndVersion2CSDCapacity()
+        acceptsExactSDSCAndSDHCCapacityBoundaries()
+        rejectsKnownWriteProtectedCardsWithoutIssuingCMD24()
         initializesAndTransfersExactlyOneBlock()
         coalescesDurabilityBarriersWithoutLosingFailedWrites()
         sharesDurabilityEpochsAcrossPartitionAliases()
         transfersUnalignedBuffersWithoutTouchingSentinels()
         preservesBoundsFailuresWithoutFaultingDevice()
         boundsResetClockAndCardNegotiationStalls()
+        acceptsInterruptCompletionOnTheFinalPermittedSpin()
         rejectsOCRAndCSDAddressingContradictions()
         restrictsOCRNegotiationToTheFixedThreeVoltRail()
         quarantinesWriteProtectionWhenLineRecoveryFails()
@@ -260,7 +290,7 @@ struct SDHCIBlockDeviceTests {
         honorsTransferCompletePriorityAtTimeoutBoundary()
         rejectsHostAndApplicationCommandAmbiguity()
         quiescesFirmwareHostBeforeBoardPowerCycle()
-        print("SDHCI block device: 16 groups passed")
+        print("SDHCI block device: 19 groups passed")
     }
 
     private static func selectsBoundedVersion3ClockDivisors() {
@@ -307,6 +337,125 @@ struct SDHCIBlockDeviceTests {
             word3: version1Hardware.csdWords[3]
         )
         expect(version1.logicalBlockCount == 524_288, "bad CSD v1 size")
+    }
+
+    private static func acceptsExactSDSCAndSDHCCapacityBoundaries() {
+        let standardCapacity = TestSDHCIHardware()
+        standardCapacity.operatingConditionsHighCapacity = false
+        standardCapacity.csdWords = [0, 0, 0, 0]
+        standardCapacity.setCSDField(high: 83, low: 80, value: 11)
+        standardCapacity.setCSDField(high: 73, low: 62, value: 0x0fff)
+        standardCapacity.setCSDField(high: 49, low: 47, value: 7)
+        var standardDevice = makeDevice(
+            hardware: standardCapacity,
+            board: TestSDCardBoard()
+        )
+        expect(standardDevice.initialize() == .ready, "maximum SDSC card rejected")
+        expect(
+            standardDevice.geometry.logicalBlockCount == 8_388_608,
+            "maximum byte-addressed SDSC geometry changed"
+        )
+        expect(
+            standardCapacity.commands.contains {
+                $0.index == 16 && $0.argument == 512
+            },
+            "byte-addressed SDSC card did not negotiate 512-byte blocks"
+        )
+        var sector = [UInt8](repeating: 0, count: 512)
+        expect(
+            sector.withUnsafeMutableBytes {
+                standardDevice.readBlock(at: 8_388_607, into: $0)
+            } == .success,
+            "maximum representable SDSC sector was rejected"
+        )
+        expect(
+            standardCapacity.commands.last?.argument == 0xffff_fe00,
+            "maximum SDSC sector was not converted to a 32-bit byte address"
+        )
+        let standardCommandCount = standardCapacity.commands.count
+        expect(
+            sector.withUnsafeMutableBytes {
+                standardDevice.readBlock(at: 8_388_608, into: $0)
+            } == .invalidBlock,
+            "SDSC byte-address wrap escaped its capacity boundary"
+        )
+        expect(
+            standardCapacity.commands.count == standardCommandCount,
+            "out-of-capacity SDSC block reached the card"
+        )
+
+        let highCapacity = TestSDHCIHardware()
+        highCapacity.setCSDField(high: 69, low: 48, value: 0x3f_ffff)
+        var highDevice = makeDevice(
+            hardware: highCapacity,
+            board: TestSDCardBoard()
+        )
+        expect(highDevice.initialize() == .ready, "maximum SDHC card rejected")
+        expect(
+            highDevice.geometry.logicalBlockCount == UInt64(UInt32.max) + 1,
+            "maximum block-addressed SDHC geometry changed"
+        )
+        expect(
+            sector.withUnsafeMutableBytes {
+                highDevice.readBlock(at: UInt64(UInt32.max), into: $0)
+            } == .success,
+            "maximum representable SDHC sector was rejected"
+        )
+        expect(
+            highCapacity.commands.last?.argument == UInt32.max,
+            "maximum SDHC sector was not kept block-addressed"
+        )
+        let highCommandCount = highCapacity.commands.count
+        expect(
+            sector.withUnsafeMutableBytes {
+                highDevice.readBlock(at: UInt64(UInt32.max) + 1, into: $0)
+            } == .invalidBlock,
+            "SDHC block-address wrap escaped its capacity boundary"
+        )
+        expect(
+            highCapacity.commands.count == highCommandCount,
+            "out-of-capacity SDHC block reached the card"
+        )
+    }
+
+    private static func rejectsKnownWriteProtectedCardsWithoutIssuingCMD24() {
+        for protectionBit in [12, 13] {
+            let hardware = TestSDHCIHardware()
+            hardware.setCSDField(
+                high: protectionBit,
+                low: protectionBit,
+                value: 1
+            )
+            var device = makeDevice(
+                hardware: hardware,
+                board: TestSDCardBoard()
+            )
+            expect(device.initialize() == .ready, "protected SD card failed to mount")
+            let commandCount = hardware.commands.count
+            let statusCount = cardStatusCommandCount(hardware)
+            let input = [UInt8](repeating: 0x35, count: 512)
+            expect(
+                input.withUnsafeBytes { device.writeBlock(at: 1, from: $0) }
+                    == .readOnly,
+                "CSD-advertised SD write protection was ignored"
+            )
+            expect(
+                hardware.commands.count == commandCount,
+                "known read-only SD card received CMD24"
+            )
+            expect(device.synchronize() == .success, "clean read-only SD barrier")
+            expect(
+                cardStatusCommandCount(hardware) == statusCount,
+                "rejected read-only SD write created a false dirty epoch"
+            )
+            var output = [UInt8](repeating: 0, count: 512)
+            expect(
+                output.withUnsafeMutableBytes {
+                    device.readBlock(at: 1, into: $0)
+                } == .success,
+                "known read-only SD card became unreadable"
+            )
+        }
     }
 
     private static func initializesAndTransfersExactlyOneBlock() {
@@ -573,6 +722,31 @@ struct SDHCIBlockDeviceTests {
             "ACMD41 stall escaped"
         )
         expect(cardHardware.spinCount <= 10, "card negotiation exceeded its bound")
+    }
+
+    private static func acceptsInterruptCompletionOnTheFinalPermittedSpin() {
+        let hardware = TestSDHCIHardware()
+        var device = makeDevice(
+            hardware: hardware,
+            board: TestSDCardBoard(),
+            maximumPollCount: 3
+        )
+        expect(device.initialize() == .ready, "SD interrupt-boundary fixture setup")
+        let initialSpins = hardware.spinCount
+        hardware.suppressCommandCompletion = true
+        hardware.completeCommandAfterSpinCount = 3
+        var output = [UInt8](repeating: 0, count: 512)
+        expect(
+            output.withUnsafeMutableBytes {
+                device.readBlock(at: 1, into: $0)
+            } == .success,
+            "SD command completion on the final permitted spin was rejected"
+        )
+        expect(
+            hardware.spinCount == initialSpins + 3,
+            "SD interrupt-boundary completion exceeded its exact spin budget"
+        )
+        expect(output == hardware.readBlock, "SD interrupt-boundary payload changed")
     }
 
     private static func rejectsOCRAndCSDAddressingContradictions() {
