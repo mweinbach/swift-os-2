@@ -358,7 +358,8 @@ private final class GEMFixture {
 
     init(
         maximumPollCount: UInt64 = 8,
-        maximumWaitTicks: UInt64 = 8
+        maximumWaitTicks: UInt64 = 8,
+        axiPipeline: CadenceGEMAXIPipelineConfiguration? = nil
     ) {
         dma = TestDMA(hardware: hardware)
         guard let receiveDescriptorRegion = Self.region(
@@ -394,7 +395,8 @@ private final class GEMFixture {
                   phyAddress: 1,
                   mdcClockDividerEncoding: 5,
                   maximumPollCount: maximumPollCount,
-                  maximumWaitTicks: maximumWaitTicks
+                  maximumWaitTicks: maximumWaitTicks,
+                  axiPipeline: axiPipeline
               )
         else {
             fatalError("valid GEM fixture rejected")
@@ -446,6 +448,7 @@ struct CadenceGEMDeviceTests {
         selectsRGMIIBeforeStartingPHYAutonegotiation()
         programsBroadcomRGMIIClockDelaysBeforeAutonegotiation()
         configuresRP1s64BitDMADataBus()
+        programsDeviceTreeAXIPipelineBeforeDMA()
         waitsForPHYIdentityAfterExternalReset()
         reportsBoundedInitializationFailures()
         receivesAndRecyclesBuffersWithCacheOwnership()
@@ -454,7 +457,7 @@ struct CadenceGEMDeviceTests {
         faultsBeforePublishingCorruptedTransmitDescriptors()
         acceptsUsedDescriptorReadAfterSuccessfulTransmit()
         mapsRP1WrapperStatusWithoutEmbeddingBringUpPolicy()
-        print("cadence GEM network device: 13 groups passed")
+        print("cadence GEM network device: 14 groups passed")
     }
 
     private static func validatesDMAStorageAndConfiguration() {
@@ -752,6 +755,122 @@ struct CadenceGEMDeviceTests {
                 "RP1 GEM DMA reported a bus error because its 64-bit width was not programmed"
             )
         }
+    }
+
+    private static func programsDeviceTreeAXIPipelineBeforeDMA() {
+        guard let pipeline = CadenceGEMAXIPipelineConfiguration(
+                  maximumOutstandingWrites: 8,
+                  maximumOutstandingReads: 8,
+                  useWriteResponseFill: true
+              )
+        else {
+            fatalError("valid RP1 AXI pipeline configuration rejected")
+        }
+        let fixture = GEMFixture(axiPipeline: pipeline)
+        let initialPipeline: UInt32 = 0xa5a4_3322
+        let expectedPipeline: UInt32 = 0xa5a5_0808
+        fixture.hardware.registerValues[
+            CadenceGEMRegisterLayout.axiMaximumPipeline
+        ] = initialPipeline
+        var device = fixture.makeDevice()
+
+        expect(device.initialize() == .ready, "AXI pipeline fixture failed")
+        expect(
+            fixture.hardware.registerValues[
+                CadenceGEMRegisterLayout.axiMaximumPipeline
+            ] == expectedPipeline,
+            "firmware AXI pipeline limits/fill policy were not preserved"
+        )
+        guard let pipelineWrite = fixture.hardware.writes.firstIndex(where: {
+                  $0.0 == CadenceGEMRegisterLayout.axiMaximumPipeline
+              }), let dmaWrite = fixture.hardware.writes.firstIndex(where: {
+                  $0.0 == CadenceGEMRegisterLayout.dmaConfiguration
+              })
+        else {
+            fatalError("AXI pipeline or DMA programming was omitted")
+        }
+        expect(
+            pipelineWrite < dmaWrite,
+            "RP1 AXI pipeline was programmed after DMA became eligible"
+        )
+
+        let partialOverrides: [(
+            CadenceGEMAXIPipelineConfiguration,
+            UInt32
+        )] = [
+            (
+                CadenceGEMAXIPipelineConfiguration(
+                    maximumOutstandingWrites: nil,
+                    maximumOutstandingReads: 9,
+                    useWriteResponseFill: false
+                )!,
+                0xa5a4_3309
+            ),
+            (
+                CadenceGEMAXIPipelineConfiguration(
+                    maximumOutstandingWrites: 7,
+                    maximumOutstandingReads: nil,
+                    useWriteResponseFill: false
+                )!,
+                0xa5a4_0722
+            ),
+            (
+                CadenceGEMAXIPipelineConfiguration(
+                    maximumOutstandingWrites: nil,
+                    maximumOutstandingReads: nil,
+                    useWriteResponseFill: true
+                )!,
+                0xa5a5_3322
+            ),
+        ]
+        for (override, expected) in partialOverrides {
+            let partialFixture = GEMFixture(axiPipeline: override)
+            partialFixture.hardware.registerValues[
+                CadenceGEMRegisterLayout.axiMaximumPipeline
+            ] = initialPipeline
+            var partialDevice = partialFixture.makeDevice()
+            expect(
+                partialDevice.initialize() == .ready
+                    && partialFixture.hardware.registerValues[
+                        CadenceGEMRegisterLayout.axiMaximumPipeline
+                    ] == expected,
+                "partial AXI pipeline metadata rewrote an unspecified field"
+            )
+        }
+
+        let absentFixture = GEMFixture()
+        var absentDevice = absentFixture.makeDevice()
+        expect(absentDevice.initialize() == .ready, "legacy GEM fixture failed")
+        expect(
+            !absentFixture.hardware.writes.contains {
+                $0.0 == CadenceGEMRegisterLayout.axiMaximumPipeline
+            },
+            "controller without AXI metadata changed its hardware defaults"
+        )
+        expect(
+            CadenceGEMAXIPipelineConfiguration(
+                maximumOutstandingWrites: 0,
+                maximumOutstandingReads: 8,
+                useWriteResponseFill: true
+            ) == nil,
+            "zero outstanding AXI write depth was accepted"
+        )
+        expect(
+            CadenceGEMAXIPipelineConfiguration(
+                maximumOutstandingWrites: nil,
+                maximumOutstandingReads: 0,
+                useWriteResponseFill: true
+            ) == nil,
+            "zero outstanding AXI read depth was accepted"
+        )
+        expect(
+            CadenceGEMAXIPipelineConfiguration(
+                maximumOutstandingWrites: nil,
+                maximumOutstandingReads: nil,
+                useWriteResponseFill: false
+            ) == nil,
+            "empty AXI pipeline override was accepted"
+        )
     }
 
     private static func waitsForPHYIdentityAfterExternalReset() {

@@ -11,6 +11,14 @@ private enum SyntheticRP1Malformation {
     case none
     case shortLocalMAC
     case oversizedLocalMAC
+    case absentAXIPipeline
+    case readOnlyAXIPipeline
+    case writeOnlyAXIPipeline
+    case fillOnlyAXIPipeline
+    case emptyAXIWritePipeline
+    case oversizedAXIWritePipeline
+    case zeroAXIReadPipeline
+    case malformedAXIFill
     case reorderedClockNames
     case unsupportedPHYMode
     case missingResetDuration
@@ -35,6 +43,7 @@ struct PlatformNetworkDiscoveryTests {
     static func main() {
         testQEMUTranslatedCandidate()
         testRaspberryPiTranslatedCandidate()
+        testOptionalRaspberryPiAXIPipelineMetadata()
         testPropertyCellsStayAttachedToTheirNode()
         testMalformedInterruptsFailClosed()
         testMalformedRP1BoardMetadataFailsClosed()
@@ -44,7 +53,7 @@ struct PlatformNetworkDiscoveryTests {
         guard failures == 0 else {
             fatalError("\(failures) platform network discovery test(s) failed")
         }
-        print("platform network discovery host tests passed (7 groups)")
+        print("platform network discovery host tests passed (8 groups)")
     }
 
     private static func testQEMUTranslatedCandidate() {
@@ -211,6 +220,14 @@ struct PlatformNetworkDiscoveryTests {
                 "RP1 GEM clock-provider metadata"
             )
             expect(
+                rp1.axiPipeline == RP1GEMAXIPipelineResources(
+                    maximumOutstandingWrites: 8,
+                    maximumOutstandingReads: 8,
+                    useWriteResponseFill: true
+                ),
+                "RP1 GEM Device Tree AXI pipeline metadata"
+            )
+            expect(
                 rp1.phy == PlatformNetworkPHYDescription(
                     clause22Address: 1,
                     mode: .rgmiiID
@@ -339,6 +356,64 @@ struct PlatformNetworkDiscoveryTests {
         }
     }
 
+    private static func testOptionalRaspberryPiAXIPipelineMetadata() {
+        let variants: [(
+            SyntheticRP1Malformation,
+            RP1GEMAXIPipelineResources?
+        )] = [
+            (.absentAXIPipeline, nil),
+            (
+                .readOnlyAXIPipeline,
+                RP1GEMAXIPipelineResources(
+                    maximumOutstandingWrites: nil,
+                    maximumOutstandingReads: 8,
+                    useWriteResponseFill: false
+                )
+            ),
+            (
+                .writeOnlyAXIPipeline,
+                RP1GEMAXIPipelineResources(
+                    maximumOutstandingWrites: 8,
+                    maximumOutstandingReads: nil,
+                    useWriteResponseFill: false
+                )
+            ),
+            (
+                .fillOnlyAXIPipeline,
+                RP1GEMAXIPipelineResources(
+                    maximumOutstandingWrites: nil,
+                    maximumOutstandingReads: nil,
+                    useWriteResponseFill: true
+                )
+            ),
+        ]
+        for (variant, expected) in variants {
+            withTree(
+                makeTree(
+                    .raspberryPi(
+                        interruptBytes: words([6, 4]),
+                        dmaCoherent: false,
+                        malformation: variant
+                    )
+                )
+            ) { tree in
+                guard let description = PlatformNetworkDeviceDiscovery.candidate(
+                          in: tree,
+                          board: .raspberryPi5,
+                          at: 0
+                      ), case .rp1GEM(let resources)? = description.boardResources
+                else {
+                    fail("optional RP1 GEM AXI pipeline metadata was rejected")
+                    return
+                }
+                expect(
+                    resources.axiPipeline == expected,
+                    "optional RP1 GEM AXI pipeline fields were not retained"
+                )
+            }
+        }
+    }
+
     private static func testPropertyCellsStayAttachedToTheirNode() {
         withTree(makeQEMUPropertyAssociationTree()) { tree in
             // Node zero has no interrupts. The cell reader must not borrow the
@@ -419,6 +494,10 @@ struct PlatformNetworkDiscoveryTests {
         let malformed: [SyntheticRP1Malformation] = [
             .shortLocalMAC,
             .oversizedLocalMAC,
+            .emptyAXIWritePipeline,
+            .oversizedAXIWritePipeline,
+            .zeroAXIReadPipeline,
+            .malformedAXIFill,
             .reorderedClockNames,
             .unsupportedPHYMode,
             .missingResetDuration,
@@ -566,6 +645,7 @@ private func makeTree(_ board: SyntheticNetworkBoard) -> [UInt8] {
         "#address-cells", "#size-cells", "compatible", "ranges", "reg",
         "interrupts", "dma-coherent", "status", "clocks", "clock-names",
         "phandle", "#clock-cells", "phy-mode", "local-mac-address",
+        "cdns,aw2w-max-pipe", "cdns,ar2r-max-pipe", "cdns,use-aw2b-fill",
         "phy-handle", "phy-reset-gpios", "phy-reset-duration",
         "gpio-controller", "#gpio-cells", "dma-ranges",
     ]
@@ -716,6 +796,42 @@ private func makeTree(_ board: SyntheticNetworkBoard) -> [UInt8] {
                 : cStrings(["rgmii-id"]),
             &structure
         )
+        if malformation != .absentAXIPipeline,
+           malformation != .readOnlyAXIPipeline,
+           malformation != .fillOnlyAXIPipeline {
+            let writeDepth: [UInt8]
+            switch malformation {
+            case .emptyAXIWritePipeline:
+                writeDepth = []
+            case .oversizedAXIWritePipeline:
+                writeDepth = [8, 8]
+            default:
+                writeDepth = [8]
+            }
+            property(
+                offsets["cdns,aw2w-max-pipe"]!,
+                writeDepth,
+                &structure
+            )
+        }
+        if malformation != .absentAXIPipeline,
+           malformation != .writeOnlyAXIPipeline,
+           malformation != .fillOnlyAXIPipeline {
+            property(
+                offsets["cdns,ar2r-max-pipe"]!,
+                malformation == .zeroAXIReadPipeline ? [0] : [8],
+                &structure
+            )
+        }
+        if malformation != .absentAXIPipeline,
+           malformation != .readOnlyAXIPipeline,
+           malformation != .writeOnlyAXIPipeline {
+            property(
+                offsets["cdns,use-aw2b-fill"]!,
+                malformation == .malformedAXIFill ? [1] : [],
+                &structure
+            )
+        }
         let localMAC: [UInt8]
         switch malformation {
         case .shortLocalMAC:

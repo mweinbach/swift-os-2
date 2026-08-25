@@ -40,6 +40,12 @@ struct RP1GEMClockResources: Equatable {
     let transmitClockID: UInt32
 }
 
+struct RP1GEMAXIPipelineResources: Equatable {
+    let maximumOutstandingWrites: UInt8?
+    let maximumOutstandingReads: UInt8?
+    let useWriteResponseFill: Bool
+}
+
 struct PlatformMACAddressBytes: Equatable {
     let byte0: UInt8
     let byte1: UInt8
@@ -62,6 +68,7 @@ struct RP1GEMBoardResources: Equatable {
     let gemRegisters: DeviceResource
     let ethernetConfigurationRegisters: DeviceResource
     let clocks: RP1GEMClockResources
+    let axiPipeline: RP1GEMAXIPipelineResources?
     let phy: PlatformNetworkPHYDescription
     let phyReset: PlatformPHYResetDescription?
     let localMACAddress: PlatformMACAddressBytes?
@@ -1304,6 +1311,7 @@ struct RP1GEMBoardPreparationTests {
                 timestampClockID: timestampClockID,
                 transmitClockID: transmitClockID
             ),
+            axiPipeline: nil,
             phy: PlatformNetworkPHYDescription(
                 clause22Address: 1,
                 mode: .rgmiiID

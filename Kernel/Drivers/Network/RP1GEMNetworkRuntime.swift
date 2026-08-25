@@ -190,6 +190,24 @@ enum RP1GEMNetworkRuntime {
             return
         }
 
+        let axiPipeline: CadenceGEMAXIPipelineConfiguration?
+        if let requestedPipeline = boardResources.axiPipeline {
+            guard let configuredPipeline = CadenceGEMAXIPipelineConfiguration(
+                maximumOutstandingWrites:
+                    requestedPipeline.maximumOutstandingWrites,
+                maximumOutstandingReads:
+                    requestedPipeline.maximumOutstandingReads,
+                useWriteResponseFill:
+                    requestedPipeline.useWriteResponseFill
+            ) else {
+                console.write("SWIFTOS:RP1_NET_AXI_INVALID\n")
+                return
+            }
+            axiPipeline = configuredPipeline
+        } else {
+            axiPipeline = nil
+        }
+
         guard let macAddress = CadenceGEMMACAddressSelector.select(
                   firmwareAddress: boardResources.localMACAddress,
                   registers: registers
@@ -203,7 +221,8 @@ enum RP1GEMNetworkRuntime {
                   maximumPollCount:
                     RP1GEMNetworkBootPolicy.deviceMaximumPollCount,
                   maximumWaitTicks: frequency
-                    * RP1GEMNetworkBootPolicy.hardwareWaitSeconds
+                    * RP1GEMNetworkBootPolicy.hardwareWaitSeconds,
+                  axiPipeline: axiPipeline
               )
         else {
             console.write("SWIFTOS:RP1_NET_IDENTITY_INVALID\n")

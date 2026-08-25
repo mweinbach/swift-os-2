@@ -225,6 +225,32 @@ struct CadenceGEMDMAStorage: Equatable {
     }
 }
 
+/// Optional AXI pipeline limits supplied by the controller's Device Tree.
+/// Unspecified fields must leave their hardware reset values untouched.
+struct CadenceGEMAXIPipelineConfiguration: Equatable {
+    let maximumOutstandingWrites: UInt8?
+    let maximumOutstandingReads: UInt8?
+    let useWriteResponseFill: Bool
+
+    init?(
+        maximumOutstandingWrites: UInt8?,
+        maximumOutstandingReads: UInt8?,
+        useWriteResponseFill: Bool
+    ) {
+        guard maximumOutstandingWrites != nil
+                || maximumOutstandingReads != nil
+                || useWriteResponseFill,
+              maximumOutstandingWrites != 0,
+              maximumOutstandingReads != 0
+        else {
+            return nil
+        }
+        self.maximumOutstandingWrites = maximumOutstandingWrites
+        self.maximumOutstandingReads = maximumOutstandingReads
+        self.useWriteResponseFill = useWriteResponseFill
+    }
+}
+
 struct CadenceGEMDeviceConfiguration: Equatable {
     let macAddress: MACAddress
     let phyAddress: UInt8
@@ -234,13 +260,15 @@ struct CadenceGEMDeviceConfiguration: Equatable {
     let maximumPollCount: UInt64
     /// Maximum elapsed monotonic-counter ticks for any one hardware wait.
     let maximumWaitTicks: UInt64
+    let axiPipeline: CadenceGEMAXIPipelineConfiguration?
 
     init?(
         macAddress: MACAddress,
         phyAddress: UInt8,
         mdcClockDividerEncoding: UInt8,
         maximumPollCount: UInt64,
-        maximumWaitTicks: UInt64
+        maximumWaitTicks: UInt64,
+        axiPipeline: CadenceGEMAXIPipelineConfiguration? = nil
     ) {
         guard macAddress.isUnicast,
               phyAddress < 32,
@@ -255,6 +283,7 @@ struct CadenceGEMDeviceConfiguration: Equatable {
         self.mdcClockDividerEncoding = mdcClockDividerEncoding
         self.maximumPollCount = maximumPollCount
         self.maximumWaitTicks = maximumWaitTicks
+        self.axiPipeline = axiPipeline
     }
 }
 
@@ -291,6 +320,7 @@ enum CadenceGEMRegisterLayout {
     static let interruptStatus: UInt = 0x024
     static let interruptDisable: UInt = 0x02c
     static let phyMaintenance: UInt = 0x034
+    static let axiMaximumPipeline: UInt = 0x054
     static let specificAddress1Bottom: UInt = 0x088
     static let specificAddress1Top: UInt = 0x08c
     static let revision: UInt = 0x0fc
@@ -371,6 +401,12 @@ struct CadenceGEMNetworkDevice<
             (24 << 16) | discardOnResourceError
                 | receivePacketBufferSize | transmitPacketBufferSize | (1 << 4)
         }
+    }
+
+    private enum AXIPipeline {
+        static var maximumOutstandingReads: UInt32 { 0xff }
+        static var maximumOutstandingWrites: UInt32 { 0xff << 8 }
+        static var writeResponseFill: UInt32 { 1 << 16 }
     }
 
     private enum ReceiveDescriptor {
@@ -503,6 +539,7 @@ struct CadenceGEMNetworkDevice<
         configureRGMIIInterface()
         configureMACAddress()
         configureNetworkForMDIO()
+        configureAXIPipeline()
         guard prepareDMAStorage() else {
             return failInitialization(.dmaCacheMaintenanceFailed)
         }
@@ -965,6 +1002,28 @@ struct CadenceGEMNetworkDevice<
         value |= NetworkConfiguration.dataBusWidth64
         value |= UInt32(configuration.mdcClockDividerEncoding) << 18
         registers.write32(value, at: CadenceGEMRegisterLayout.networkConfiguration)
+    }
+
+    private mutating func configureAXIPipeline() {
+        guard let pipeline = configuration.axiPipeline else { return }
+        var value = registers.read32(
+            at: CadenceGEMRegisterLayout.axiMaximumPipeline
+        )
+        if let maximumOutstandingReads = pipeline.maximumOutstandingReads {
+            value = value & ~AXIPipeline.maximumOutstandingReads
+                | UInt32(maximumOutstandingReads)
+        }
+        if let maximumOutstandingWrites = pipeline.maximumOutstandingWrites {
+            value = value & ~AXIPipeline.maximumOutstandingWrites
+                | UInt32(maximumOutstandingWrites) << 8
+        }
+        if pipeline.useWriteResponseFill {
+            value |= AXIPipeline.writeResponseFill
+        }
+        registers.write32(
+            value,
+            at: CadenceGEMRegisterLayout.axiMaximumPipeline
+        )
     }
 
     private mutating func configureNetwork(linkMode: CadenceGEMLinkMode) {

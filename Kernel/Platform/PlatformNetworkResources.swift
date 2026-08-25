@@ -130,6 +130,14 @@ struct RP1GEMClockResources: Equatable {
     let transmitClockID: UInt32
 }
 
+/// Optional Cadence GEM AXI transaction limits published as one-byte Device
+/// Tree properties. Missing limits preserve the corresponding hardware field.
+struct RP1GEMAXIPipelineResources: Equatable {
+    let maximumOutstandingWrites: UInt8?
+    let maximumOutstandingReads: UInt8?
+    let useWriteResponseFill: Bool
+}
+
 /// RP1-only resources supplementing the backend-neutral network description.
 /// `ethernetConfigurationRegisters` is the ETH_CFG atomic APB aperture adjacent
 /// to GEM in the RP1 peripheral map; it is not represented as a separate DT
@@ -138,6 +146,7 @@ struct RP1GEMBoardResources: Equatable {
     let gemRegisters: DeviceResource
     let ethernetConfigurationRegisters: DeviceResource
     let clocks: RP1GEMClockResources
+    let axiPipeline: RP1GEMAXIPipelineResources?
     let phy: PlatformNetworkPHYDescription
     let phyReset: PlatformPHYResetDescription?
     let localMACAddress: PlatformMACAddressBytes?
@@ -314,6 +323,7 @@ struct PlatformNetworkDeviceDiscovery {
         guard gemRegisters.length == blockLength,
               gemRegisters.baseAddress <= UInt64.max - 2 * blockLength,
               let clocks = raspberryPi5GEMClocks(in: tree),
+              let axiPipeline = raspberryPi5GEMAXIPipeline(in: tree),
               let phy = raspberryPi5PHY(in: tree),
               let localMACAddress = raspberryPi5LocalMACAddress(in: tree)
         else { return nil }
@@ -344,6 +354,7 @@ struct PlatformNetworkDeviceDiscovery {
                 length: blockLength
             ),
             clocks: clocks,
+            axiPipeline: axiPipeline,
             phy: phy,
             phyReset: phyReset,
             localMACAddress: localMACAddress
@@ -399,6 +410,69 @@ struct PlatformNetworkDeviceDiscovery {
             timestampClockID: timestampClockID,
             transmitClockID: transmitClockID
         )
+    }
+
+    /// The Cadence binding stores AXI depths as `/bits/ 8`, not big-endian
+    /// 32-bit cells. Preserve absent fields and reject malformed metadata so
+    /// a broken firmware tree can never program an unintended bus policy.
+    private static func raspberryPi5GEMAXIPipeline(
+        in tree: FlattenedDeviceTree
+    ) -> RP1GEMAXIPipelineResources?? {
+        let hasWriteDepth = tree.hasProperty(
+            compatibleWith: "raspberrypi,rp1-gem",
+            property: "cdns,aw2w-max-pipe"
+        )
+        let hasReadDepth = tree.hasProperty(
+            compatibleWith: "raspberrypi,rp1-gem",
+            property: "cdns,ar2r-max-pipe"
+        )
+        let hasWriteResponseFill = tree.hasProperty(
+            compatibleWith: "raspberrypi,rp1-gem",
+            property: "cdns,use-aw2b-fill"
+        )
+
+        let maximumOutstandingWrites: UInt8?
+        if hasWriteDepth {
+            guard let bytes = tree.propertyBytes(
+                      compatibleWith: "raspberrypi,rp1-gem",
+                      property: "cdns,aw2w-max-pipe"
+                  ), bytes.count == 1,
+                  let depth = bytes.byte(at: 0), depth > 0
+            else { return nil }
+            maximumOutstandingWrites = depth
+        } else {
+            maximumOutstandingWrites = nil
+        }
+
+        let maximumOutstandingReads: UInt8?
+        if hasReadDepth {
+            guard let bytes = tree.propertyBytes(
+                      compatibleWith: "raspberrypi,rp1-gem",
+                      property: "cdns,ar2r-max-pipe"
+                  ), bytes.count == 1,
+                  let depth = bytes.byte(at: 0), depth > 0
+            else { return nil }
+            maximumOutstandingReads = depth
+        } else {
+            maximumOutstandingReads = nil
+        }
+
+        if hasWriteResponseFill {
+            guard let bytes = tree.propertyBytes(
+                      compatibleWith: "raspberrypi,rp1-gem",
+                      property: "cdns,use-aw2b-fill"
+                  ), bytes.count == 0
+            else { return nil }
+        }
+
+        guard hasWriteDepth || hasReadDepth || hasWriteResponseFill else {
+            return .some(nil)
+        }
+        return .some(RP1GEMAXIPipelineResources(
+            maximumOutstandingWrites: maximumOutstandingWrites,
+            maximumOutstandingReads: maximumOutstandingReads,
+            useWriteResponseFill: hasWriteResponseFill
+        ))
     }
 
     private static func raspberryPi5PHY(

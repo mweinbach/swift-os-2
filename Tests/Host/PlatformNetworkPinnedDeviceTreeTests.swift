@@ -112,6 +112,11 @@ struct PlatformNetworkPinnedDeviceTreeTests {
                       timestampClockID: 29,
                       transmitClockID: 16
                   ),
+                  rp1.axiPipeline == RP1GEMAXIPipelineResources(
+                      maximumOutstandingWrites: 8,
+                      maximumOutstandingReads: 8,
+                      useWriteResponseFill: true
+                  ),
                   rp1.phy == PlatformNetworkPHYDescription(
                       clause22Address: 1,
                       mode: .rgmiiID
