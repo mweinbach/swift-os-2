@@ -21,14 +21,17 @@ the project a deterministic place to build the kernel before ports to physical
 ARM64 systems.
 
 The repository also builds and statically inspects a Raspberry Pi 5
-firmware-loadable kernel image. Its board package can retain a firmware-created
-Device Tree `simple-framebuffer` and map it into the final address space for an
-explicit diagnostic renderer. Device-tree discovery also identifies and maps
-the Pi 5 V3D VII renderer, HVS scanout, and required address-translation
-resources behind backend-neutral graphics contracts. No native Pi GPU, HVS,
-HDMI, IOMMU, EDID, or vblank driver is active yet. The image has **not** been
-run on physical hardware, so Pi 5 execution and HDMI output remain unverified
-and unsupported.
+firmware-loadable kernel image. Four earlier, legacy-format boot images ran on
+a physical Raspberry Pi 5 through memory initialization, interrupts, four-core
+startup, microSD access, SwiftFS, and persistent-log recovery. The current A/B
+media format has not completed a verified physical boot; the first recorded
+attempt produced no durable boot epoch. Its board package can retain a
+firmware-created Device Tree `simple-framebuffer` and map it into the final
+address space for an explicit diagnostic renderer. Device-tree discovery also
+identifies and maps the Pi 5 V3D VII renderer, HVS scanout, and required
+address-translation resources behind backend-neutral graphics contracts. No
+native Pi GPU, HVS, HDMI, IOMMU, EDID, or vblank driver is active yet, and the
+board remains an unsupported bring-up target.
 
 Apple Silicon is a separate future board port. Booting directly on a modern Mac
 requires machine-specific firmware handoff, interrupt-controller, timer,
@@ -139,15 +142,18 @@ code from the next kernel frontiers.
 
 ## Prerequisites
 
-- Swift 6.2 with the bare-metal `aarch64-none-none-elf` Embedded Swift standard
-  library (some newer Xcode toolchains do not install this target)
+- Swift 6.2 or newer with the bare-metal `aarch64-none-none-elf` Embedded Swift
+  standard library; Xcode's selected Swift compiler may not include this target
 - LLVM tools (`clang`, `ld.lld`, and `llvm-objcopy`)
 - `qemu-system-aarch64`
 - Python 3 for smoke tests
 
 The build is deliberately dependency-light and does not fetch an SDK or reuse a
-third-party kernel. `make toolchain-check` performs a real cross-compile probe so
-an incompatible selected `swiftc` fails before stale build output can hide it.
+third-party kernel. It automatically prefers an installed Swiftly-managed Swift
+compiler, which includes the freestanding target on the current development
+machine. Override that choice with `SWIFTC=/absolute/path/to/swiftc` when needed.
+`make toolchain-check` performs a real cross-compile probe so an incompatible
+compiler fails before stale build output can hide it.
 
 ## Build and verify
 

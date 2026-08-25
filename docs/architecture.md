@@ -42,10 +42,11 @@ work that must precede Swift:
 The kernel validates the DTB, selects a board description, then discovers its
 serial, memory, reservations, CPU affinities, PSCI conduit, interrupt controller,
 QEMU `fw_cfg`, and bounded driver resources such as `virtio,mmio`, a Pi firmware
-mailbox, or `/chosen/simple-framebuffer`. QEMU `virt` is the verified contract.
-The Raspberry Pi 5 linker/header/bootstrap descriptors and firmware-framebuffer
-driver build and pass host/static inspection, but the resulting image has not
-executed on physical hardware.
+mailbox, or `/chosen/simple-framebuffer`. QEMU `virt` is the repeatably verified
+contract. Four earlier Raspberry Pi 5 images booted from legacy v1 media on
+physical hardware and reached final paging, four-core startup, SD, SwiftFS, and
+persistent logs. The current v2 A/B media layout, firmware-framebuffer output,
+and remaining Pi peripherals have not been verified on physical hardware.
 
 Secondary CPUs are not allowed to run the primary reset path. After memory,
 vectors, and final tables are ready, CPU0 issues PSCI `CPU_ON`. Each selected

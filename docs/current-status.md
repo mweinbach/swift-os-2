@@ -6,7 +6,7 @@ unless a guest implementation and a repeatable test sit behind it.
 
 ## Implemented and verified on QEMU `virt`
 
-- A static AArch64 ELF and raw boot image produced by Swift 6.2 Embedded Swift,
+- A static AArch64 ELF and raw boot image produced by an Embedded Swift toolchain,
   with no Darwin or Apple-framework dependency.
 - Reset entry from EL1 or EL2, EL1h setup, FP/SIMD enablement, `.bss` clearing,
   bootstrap translation, cache enablement, linker-owned boot/per-CPU stacks, and
@@ -310,7 +310,8 @@ routed file-manager interaction, or GPU rasterization.
 
 ## Physically verified Raspberry Pi 5 foundation
 
-Four clean artifacts have booted consecutively on one Raspberry Pi 5 8 GB.
+Four clean artifacts booted consecutively from legacy v1 media on one Raspberry
+Pi 5 8 GB.
 The returned card contains 3,314 ordered, CRC-valid persistent records in four
 gap-free kernel epochs on a healthy type-`0xda` SwiftOS data volume. The newest
 epoch recovered the prior endpoint at sequence `0x82e`, remounted SwiftFS, and
@@ -324,6 +325,13 @@ The exact artifacts, card geometry, markers, and unproven boundaries are in the
 [second](hardware-evidence/2026-07-20-pi5-8gb-a0bcee7.md), and
 [third](hardware-evidence/2026-07-20-pi5-8gb-fe25ec7.md) and
 [fourth](hardware-evidence/2026-07-20-pi5-8gb-64dae29.md) evidence notes.
+
+The later [first v2 A/B-media attempt](hardware-evidence/2026-07-21-pi5-8gb-95959db-v2-empty.md)
+left the returned card's persistent-log arena empty. Subsequent source changes
+restored canonical per-slot FAT32 hidden-sector values and limited watchdog
+arming to candidate boots, but neither correction constitutes a successful
+physical v2 boot. Legacy-v1 hardware evidence must not be transferred to the
+new media layout.
 
 The newest boot reached a DWC2 bus reset and high-speed enumeration-done, then
 faulted on a valid eight-byte EP0 setup packet before descriptor/configuration
@@ -484,12 +492,13 @@ simple framebuffer, a headless USB surface fallback, and a removable-SD binding
 that can persist the retained kernel log and bootstrap a disjoint SwiftFS user
 range only after magic/CRC volume validation, using stable allocator-owned
 records.
-Physical evidence now covers boot, firmware-patched memory/paging, GICv2 timers,
-PSCI startup and secondary work, SD transfer, the data volume, an empty-arena
-scan, current-boot persistence, and the initial SwiftFS mount. It does not cover
-prior-boot log recovery, UART electrical output, USB
-enumeration/frame transport, Ethernet link, detailed above-4-GiB allocator
-stress, HDMI, native GPU, input, Pi EL0 migration, or a GUI.
+Physical legacy-v1 evidence covers boot, firmware-patched memory/paging, GICv2
+timers, PSCI startup and secondary work, SD transfer, the data volume,
+current-boot persistence, prior-boot log recovery, the initial SwiftFS mount,
+and later remounts. It does not cover the current v2 A/B boot path, UART
+electrical output, USB enumeration/frame transport, Ethernet link, detailed
+above-4-GiB allocator stress, HDMI, native GPU, input, Pi EL0 migration, or a
+GUI.
 
 ## Next coherent milestone
 
