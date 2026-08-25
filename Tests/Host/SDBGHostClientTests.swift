@@ -4,9 +4,11 @@ struct SDBGHostClientTests {
         decodesEveryReadOnlyPayloadAsOwnedValues()
         correlatesFragmentedAndCoalescedTransactions()
         enforcesSessionRequestAndTimeoutBoundaries()
+        pinsNegotiatedCapabilitiesToReceiveCapacity()
         preservesRequestsAfterMismatchedResponses()
+        rejectsIdentityResponsesFromDifferentBuilds()
         rejectsMalformedTypedPayloads()
-        print("SDBG host client: 5 groups passed")
+        print("SDBG host client: 7 groups passed")
     }
 
     private static func decodesEveryReadOnlyPayloadAsOwnedValues() {
@@ -304,6 +306,105 @@ struct SDBGHostClientTests {
             } catch {
                 fail("transport error identity changed: \(error)")
             }
+        }
+    }
+
+    private static func pinsNegotiatedCapabilitiesToReceiveCapacity() {
+        withFixture { fixture in
+            let transport = CaptureTransport()
+            guard let client = SwiftOSSDBGHostStreamClient(
+                transport: transport,
+                maximumPayloadByteCount: 128
+            ) else {
+                fail("bounded debug client fixture was rejected")
+            }
+            _ = client.receive(fixture.emitHello(), now: 0)
+            expect(
+                client.receive(fixture.emitCapabilities(), now: 1) == [
+                    .protocolViolation(
+                        .capabilitiesExceedDecoderCapacity(
+                            advertised: 260,
+                            available: 128
+                        )
+                    )
+                ],
+                "debug handshake accepted responses larger than its decoder"
+            )
+            expect(!client.isReady,
+                   "oversized debug capabilities completed the handshake")
+
+            let supportedCapabilities = rewritePayload(
+                fixture.emitCapabilities()
+            ) { payload in
+                write32(128, to: &payload, at: 16)
+                payload[22] = 1
+                payload[23] = 0
+            }
+            _ = client.receive(supportedCapabilities, now: 2)
+            guard let negotiated = client.capabilities, client.isReady else {
+                fail("fitting debug capabilities could not recover negotiation")
+            }
+            let requestID = begin(client, .status, now: 3, timeout: 100)
+
+            let replacedCapabilities = rewritePayload(
+                supportedCapabilities
+            ) { payload in
+                write32(124, to: &payload, at: 16)
+            }
+            expect(
+                client.receive(replacedCapabilities, now: 4)
+                    == [.protocolViolation(.capabilitiesChanged)],
+                "a replay replaced negotiated debug capabilities mid-session"
+            )
+            expect(client.capabilities == negotiated,
+                   "a rejected capability replay replaced the active contract")
+            expect(client.pendingRequestCount == 1,
+                   "a capability replay consumed the active debug request")
+            expect(
+                client.receive(
+                    fixture.respond(to: transport.frames[0]),
+                    now: 5
+                ) == [
+                    .completed(
+                        requestID: requestID,
+                        result: .status(fixture.status)
+                    )
+                ],
+                "a fitting status response did not survive capability replay"
+            )
+        }
+    }
+
+    private static func rejectsIdentityResponsesFromDifferentBuilds() {
+        withFixture { fixture in
+            let transport = CaptureTransport()
+            let client = SwiftOSSDBGHostStreamClient(transport: transport)!
+            _ = client.receive(fixture.emitHello(), now: 0)
+            _ = client.receive(fixture.emitCapabilities(), now: 0)
+            let requestID = begin(client, .identity, now: 1, timeout: 100)
+            let validResponse = fixture.respond(to: transport.frames[0])
+            let replacedBuild = rewritePayload(validResponse) { payload in
+                write32(0x7777, to: &payload, at: 36)
+            }
+            expect(
+                client.receive(replacedBuild, now: 2) == [
+                    .protocolViolation(
+                        .responseDoesNotMatchRequest(.identity)
+                    )
+                ],
+                "identity response changed the build announced by HELLO"
+            )
+            expect(client.pendingRequestCount == 1,
+                   "an inconsistent identity response consumed the request")
+            expect(
+                client.receive(validResponse, now: 3) == [
+                    .completed(
+                        requestID: requestID,
+                        result: .identity(fixture.identity)
+                    )
+                ],
+                "the announced build identity could not recover the request"
+            )
         }
     }
 

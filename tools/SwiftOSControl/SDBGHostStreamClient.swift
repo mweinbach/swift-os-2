@@ -30,6 +30,8 @@ enum SwiftOSSDBGHostProtocolViolation: Equatable {
         expected: SDBGBootSessionID,
         actual: SDBGBootSessionID
     )
+    case capabilitiesExceedDecoderCapacity(advertised: UInt32, available: Int)
+    case capabilitiesChanged
     case helloIdentityChanged
     case responseSessionMismatch(
         expected: SDBGBootSessionID,
@@ -400,6 +402,25 @@ final class SwiftOSSDBGHostStreamClient {
             )
             return
         }
+        let availableResponsePayload = decoderStorageByteCount
+            - SDBGProtocol.headerByteCount
+        guard Int(value.maximumResponsePayloadByteCount)
+                <= availableResponsePayload
+        else {
+            events.append(
+                .protocolViolation(
+                    .capabilitiesExceedDecoderCapacity(
+                        advertised: value.maximumResponsePayloadByteCount,
+                        available: availableResponsePayload
+                    )
+                )
+            )
+            return
+        }
+        if let previous = capabilities, previous != value {
+            events.append(.protocolViolation(.capabilitiesChanged))
+            return
+        }
         capabilities = value
         events.append(.capabilities(value))
     }
@@ -409,12 +430,13 @@ final class SwiftOSSDBGHostStreamClient {
         envelope: SDBGEnvelope,
         into events: inout [SwiftOSSDBGHostClientEvent]
     ) {
-        guard let activeSession = hello?.bootSessionID else {
+        guard let activeHello = hello else {
             events.append(
                 .protocolViolation(.messageBeforeHello(.response))
             )
             return
         }
+        let activeSession = activeHello.bootSessionID
         guard envelope.bootSessionID == activeSession else {
             events.append(
                 .protocolViolation(
@@ -475,7 +497,8 @@ final class SwiftOSSDBGHostStreamClient {
 
         let result: SwiftOSSDBGHostTransactionResult
         switch (transaction.request, payload) {
-        case (.identity, .identity(let value)):
+        case (.identity, .identity(let value))
+                where value.build.buildID == activeHello.buildID:
             result = .identity(value)
         case (.status, .status(let value)):
             result = .status(value)
