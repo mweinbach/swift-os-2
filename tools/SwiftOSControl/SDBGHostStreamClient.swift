@@ -436,7 +436,11 @@ final class SwiftOSSDBGHostStreamClient {
             )
             return
         }
-        let transaction = pending.remove(at: index)
+        // A matching request ID is not sufficient to consume ownership. Noise
+        // or a delayed frame can carry the same ID with another operation,
+        // ping token, or log cursor; keep the real transaction alive until the
+        // complete typed response has been validated.
+        let transaction = pending[index]
 
         let actualOperationRawValue: UInt16
         switch payload {
@@ -491,6 +495,7 @@ final class SwiftOSSDBGHostStreamClient {
             )
             return
         }
+        pending.remove(at: index)
         events.append(
             .completed(requestID: envelope.requestID, result: result)
         )

@@ -4,8 +4,9 @@ struct SDBGHostClientTests {
         decodesEveryReadOnlyPayloadAsOwnedValues()
         correlatesFragmentedAndCoalescedTransactions()
         enforcesSessionRequestAndTimeoutBoundaries()
+        preservesRequestsAfterMismatchedResponses()
         rejectsMalformedTypedPayloads()
-        print("SDBG host client: 4 groups passed")
+        print("SDBG host client: 5 groups passed")
     }
 
     private static func decodesEveryReadOnlyPayloadAsOwnedValues() {
@@ -350,6 +351,117 @@ struct SDBGHostClientTests {
                     "nonzero status reserved field was accepted"
                 )
             }
+        }
+    }
+
+    private static func preservesRequestsAfterMismatchedResponses() {
+        withFixture { fixture in
+            let transport = CaptureTransport()
+            let client = SwiftOSSDBGHostStreamClient(transport: transport)!
+            _ = client.receive(fixture.emitHello(), now: 0)
+            _ = client.receive(fixture.emitCapabilities(), now: 0)
+
+            let statusID = begin(client, .status, now: 1, timeout: 100)
+            let mismatchedOperation = fixture.respond(
+                to: encodeRequest(
+                    .identity,
+                    requestID: statusID,
+                    session: session(fixture.identity)
+                )
+            )
+            expect(
+                client.receive(mismatchedOperation, now: 2) == [
+                    .protocolViolation(
+                        .operationMismatch(
+                            expected: .status,
+                            actualRawValue: SDBGOperation.identity.rawValue
+                        )
+                    )
+                ],
+                "mismatched response operation was not rejected"
+            )
+            expect(
+                client.pendingRequestCount == 1,
+                "mismatched response operation consumed the live request"
+            )
+            expect(
+                client.receive(fixture.respond(to: transport.frames[0]), now: 3)
+                    == [.completed(
+                        requestID: statusID,
+                        result: .status(fixture.status)
+                    )],
+                "valid status response could not recover after an operation mismatch"
+            )
+
+            let pingID = begin(client, .ping(token: 77), now: 4, timeout: 100)
+            let validPing = fixture.respond(to: transport.frames[1])
+            let wrongPing = rewritePayload(validPing) { payload in
+                write32(78, to: &payload, at: 12)
+                write32(0, to: &payload, at: 16)
+            }
+            expect(
+                client.receive(wrongPing, now: 5) == [
+                    .protocolViolation(.responseDoesNotMatchRequest(.ping))
+                ],
+                "mismatched ping token was not rejected"
+            )
+            expect(
+                client.pendingRequestCount == 1,
+                "mismatched ping token consumed the live request"
+            )
+            expect(
+                client.receive(validPing, now: 6)
+                    == [.completed(requestID: pingID, result: .ping(token: 77))],
+                "valid ping response could not recover after a token mismatch"
+            )
+
+            let requested = SDBGLogSnapshotRequest(
+                startingSequence: 1,
+                maximumEntryCount: 1
+            )
+            let logID = begin(
+                client,
+                .logSnapshot(requested),
+                now: 7,
+                timeout: 100
+            )
+            let mismatchedSnapshot = fixture.respond(
+                to: encodeRequest(
+                    .logSnapshot(
+                        SDBGLogSnapshotRequest(
+                            startingSequence: 2,
+                            maximumEntryCount: 1
+                        )
+                    ),
+                    requestID: logID,
+                    session: session(fixture.identity)
+                )
+            )
+            expect(
+                client.receive(mismatchedSnapshot, now: 8) == [
+                    .protocolViolation(
+                        .responseDoesNotMatchRequest(.logSnapshot)
+                    )
+                ],
+                "mismatched log snapshot cursor was not rejected"
+            )
+            expect(
+                client.pendingRequestCount == 1,
+                "mismatched log snapshot cursor consumed the live request"
+            )
+            let recovered = client.receive(
+                fixture.respond(to: transport.frames[2]),
+                now: 9
+            )
+            guard case .completed(
+                requestID: logID,
+                result: .logSnapshot(let page)
+            ) = recovered.first
+            else {
+                fail("valid log snapshot could not recover after a cursor mismatch")
+            }
+            expect(page.requestedStartingSequence == 1,
+                   "recovered log snapshot changed its requested cursor")
         }
     }
 
