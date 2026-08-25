@@ -355,13 +355,14 @@ struct VirtIONetworkDevice<Registers: VirtIONetworkRegisterAccess>: NetworkLink 
 
         registers.write32(0, at: VirtIONetworkMMIORegisterLayout.status)
         var resetPollCount: UInt64 = 0
-        while resetPollCount < maximumPollCount,
-              registers.read32(at: VirtIONetworkMMIORegisterLayout.status) != 0 {
+        while registers.read32(
+            at: VirtIONetworkMMIORegisterLayout.status
+        ) != 0 {
+            guard resetPollCount < maximumPollCount else {
+                return failInitialization(.deviceResetFailed)
+            }
             resetPollCount += 1
             registers.spinWaitHint()
-        }
-        guard resetPollCount < maximumPollCount else {
-            return failInitialization(.deviceResetFailed)
         }
         guard zeroDMAStorage() else {
             return failInitialization(.invalidDeviceConfiguration)
@@ -582,7 +583,7 @@ struct VirtIONetworkDevice<Registers: VirtIONetworkRegisterAccess>: NetworkLink 
 
         let expectedUsedIndex = transmitUsedIndex &+ 1
         var pollCount: UInt64 = 0
-        while pollCount < maximumPollCount {
+        while true {
             let observed = registers.loadDMAUInt16(
                 at: queue.cpuPhysicalAddress + layout.usedOffset + 2
             )
@@ -595,12 +596,12 @@ struct VirtIONetworkDevice<Registers: VirtIONetworkRegisterAccess>: NetworkLink 
                 faultDevice()
                 return .deviceFault
             }
+            guard pollCount < maximumPollCount else {
+                faultDevice()
+                return .timedOut
+            }
             pollCount += 1
             registers.spinWaitHint()
-        }
-        guard pollCount < maximumPollCount else {
-            faultDevice()
-            return .timedOut
         }
 
         let usedSlot = UInt64(transmitUsedIndex % layout.size)

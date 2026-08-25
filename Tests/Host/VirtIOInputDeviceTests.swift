@@ -34,6 +34,7 @@ private final class VirtIOInputTestHardware {
     var notificationStatuses = [UInt32]()
     var synchronizationCount = 0
     var spinCount = 0
+    var completeResetAfterSpinCount: Int?
 
     func completeEvent(
         type: UInt16,
@@ -281,6 +282,10 @@ private struct VirtIOInputTestRegisters: VirtIOInputRegisterAccess {
 
     func spinWaitHint() {
         hardware.spinCount += 1
+        if hardware.spinCount == hardware.completeResetAfterSpinCount {
+            hardware.status = 0
+            hardware.ignoreResetWrites = false
+        }
     }
 
     private func selectedValue<T>(_ values: [T]) -> T {
@@ -371,7 +376,8 @@ struct VirtIOInputDeviceTests {
         failsClosedWhenDeviceStatusStopsBeingOperational()
         handlesConfigurationChanges()
         rejectsInvalidDevicesAndNegotiation()
-        print("VirtIO input device: 8 groups passed")
+        acceptsResetCompletionOnFinalAllowedSpin()
+        print("VirtIO input device: 9 groups passed")
     }
 
     private static func initializesModernEventQueue() {
@@ -811,6 +817,33 @@ struct VirtIOInputDeviceTests {
                 && hardware.spinCount == 3,
             "reset timeout was not bounded"
         )
+        withExtendedLifetime(dma) {}
+    }
+
+    private static func acceptsResetCompletionOnFinalAllowedSpin() {
+        let hardware = VirtIOInputTestHardware()
+        hardware.status = 1
+        hardware.ignoreResetWrites = true
+        hardware.completeResetAfterSpinCount = 3
+        let dma = VirtIOInputTestDMA()
+        var device = VirtIOInputDevice(
+            registers: VirtIOInputTestRegisters(hardware: hardware),
+            storage: dma.storage,
+            deviceID: InputDeviceID(rawValue: 11),
+            maximumPollCount: 3
+        )
+        let capabilities = VirtIOInputCapabilities(
+            keyboard: true,
+            relativePointer: true,
+            primaryPointerButton: true,
+            verticalScroll: true,
+            horizontalScroll: true
+        )
+        expect(
+            device.initialize() == .ready(capabilities),
+            "input reset completion on its final permitted spin was discarded"
+        )
+        expect(hardware.spinCount == 3, "input reset exceeded its spin budget")
         withExtendedLifetime(dma) {}
     }
 

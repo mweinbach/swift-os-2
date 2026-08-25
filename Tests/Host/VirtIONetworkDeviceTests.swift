@@ -32,6 +32,8 @@ private final class VirtIONetworkTestHardware {
     var notificationStatuses = [UInt32]()
     var synchronizationCount = 0
     var spinCount = 0
+    var completeResetAfterSpinCount: Int?
+    var completeTransmitAfterSpinCount: Int?
     var configuration = [UInt8](repeating: 0, count: 12)
 
     init() {
@@ -211,6 +213,14 @@ private struct VirtIONetworkTestRegisters: VirtIONetworkRegisterAccess {
 
     func spinWaitHint() {
         hardware.spinCount += 1
+        if hardware.spinCount == hardware.completeResetAfterSpinCount {
+            hardware.status = 0
+            hardware.ignoreResetWrites = false
+        }
+        if hardware.spinCount == hardware.completeTransmitAfterSpinCount {
+            hardware.completeTransmits = true
+            hardware.completeTransmitIfAvailable()
+        }
     }
 
     private func selectedQueueValue<T>(_ values: [T]) -> T where T: FixedWidthInteger {
@@ -261,7 +271,8 @@ struct VirtIONetworkDeviceTests {
         transmitsThroughQueueOne()
         rejectsUnsupportedDevicesAndConfigurations()
         faultsOnMalformedCompletionsAndTimeouts()
-        print("VirtIO network device: 8 groups passed")
+        acceptsCompletionOnFinalAllowedSpin()
+        print("VirtIO network device: 9 groups passed")
     }
 
     private static func validatesSplitQueueAndCallerOwnedStorage() {
@@ -807,6 +818,33 @@ struct VirtIONetworkDeviceTests {
                 device.initialize() == .invalidDeviceConfiguration,
                 "unstable configuration was accepted"
             )
+        }
+    }
+
+    private static func acceptsCompletionOnFinalAllowedSpin() {
+        withFixture(maximumPollCount: 3, configure: { hardware in
+            hardware.status = 4
+            hardware.ignoreResetWrites = true
+            hardware.completeResetAfterSpinCount = 3
+        }) { device, hardware, _ in
+            require(
+                device.initialize() == .ready,
+                "network reset completion on its final permitted spin was discarded"
+            )
+            require(hardware.spinCount == 3, "network reset exceeded its spin budget")
+        }
+
+        withFixture(maximumPollCount: 3, configure: { hardware in
+            hardware.completeTransmits = false
+            hardware.completeTransmitAfterSpinCount = 3
+        }) { device, hardware, _ in
+            require(device.initialize() == .ready, "delayed TX fixture did not initialize")
+            let frame = [UInt8](repeating: 0x88, count: 60)
+            require(
+                frame.withUnsafeBytes { device.transmit($0) } == .sent,
+                "network TX completion on its final permitted spin was discarded"
+            )
+            require(hardware.spinCount == 3, "network TX exceeded its spin budget")
         }
     }
 

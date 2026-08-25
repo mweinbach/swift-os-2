@@ -267,13 +267,14 @@ struct VirtIOInputDevice<Registers: VirtIOInputRegisterAccess> {
 
         registers.write32(0, at: VirtIOInputMMIORegisterLayout.status)
         var resetPollCount: UInt64 = 0
-        while resetPollCount < maximumPollCount,
-              registers.read32(at: VirtIOInputMMIORegisterLayout.status) != 0 {
+        while registers.read32(
+            at: VirtIOInputMMIORegisterLayout.status
+        ) != 0 {
+            guard resetPollCount < maximumPollCount else {
+                return failInitialization(.deviceResetFailed)
+            }
             resetPollCount += 1
             registers.spinWaitHint()
-        }
-        guard resetPollCount < maximumPollCount else {
-            return failInitialization(.deviceResetFailed)
         }
 
         var deviceStatus = Status.acknowledge
