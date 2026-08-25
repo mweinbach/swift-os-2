@@ -369,8 +369,9 @@ struct CadenceGEMDeviceTests {
         reportsBoundedInitializationFailures()
         receivesAndRecyclesBuffersWithCacheOwnership()
         transmitsAndReportsBoundedCompletionFailures()
+        acceptsUsedDescriptorReadAfterSuccessfulTransmit()
         mapsRP1WrapperStatusWithoutEmbeddingBringUpPolicy()
-        print("cadence GEM network device: 6 groups passed")
+        print("cadence GEM network device: 7 groups passed")
     }
 
     private static func validatesDMAStorageAndConfiguration() {
@@ -821,6 +822,34 @@ struct CadenceGEMDeviceTests {
                 "TX bus-error status was ignored"
             )
         }
+    }
+
+    private static func acceptsUsedDescriptorReadAfterSuccessfulTransmit() {
+        let fixture = GEMFixture()
+        fixture.hardware.transmitStatusErrorMask = 1 << 0
+        var device = fixture.makeDevice()
+        expect(
+            device.initialize() == .ready,
+            "used-descriptor transmit fixture did not initialize"
+        )
+        let firstFrame = [UInt8](repeating: 0xa5, count: 60)
+        expect(
+            firstFrame.withUnsafeBytes { device.transmit($0) } == .sent,
+            "normal used-descriptor indication faulted a completed transmit"
+        )
+        expect(
+            fixture.hardware.registerValues[
+                CadenceGEMRegisterLayout.transmitStatus,
+                default: UInt32.max
+            ] == 0,
+            "normal used-descriptor indication was not acknowledged"
+        )
+        let secondFrame = [UInt8](repeating: 0x5a, count: 60)
+        expect(
+            secondFrame.withUnsafeBytes { device.transmit($0) } == .sent,
+            "used-descriptor indication permanently stopped the transmit ring"
+        )
+        expect(device.linkState == .up, "successful transmit faulted its link")
     }
 
     private static func mapsRP1WrapperStatusWithoutEmbeddingBringUpPolicy() {

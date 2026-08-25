@@ -387,6 +387,9 @@ struct CadenceGEMNetworkDevice<
     }
 
     private enum TransmitStatus {
+        /// Informational: the DMA engine reached a software-owned descriptor
+        /// after consuming the available transmit work. It is normal for our
+        /// synchronously submitted ring and must not fault a completed frame.
         static var usedBitRead: UInt32 { 1 << 0 }
         static var retryLimitExceeded: UInt32 { 1 << 2 }
         static var busError: UInt32 { 1 << 4 }
@@ -396,7 +399,7 @@ struct CadenceGEMNetworkDevice<
         static var macLockup: UInt32 { 1 << 9 }
         static var dmaLockup: UInt32 { 1 << 10 }
         static var errorMask: UInt32 {
-            usedBitRead | retryLimitExceeded | busError | underRun
+            retryLimitExceeded | busError | underRun
                 | lateCollision | responseNotOK | macLockup | dmaLockup
         }
     }
