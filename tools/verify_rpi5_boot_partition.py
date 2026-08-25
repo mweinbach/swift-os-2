@@ -212,6 +212,11 @@ def read_mbr_boot_partitions(
         selector_files["config.txt"],
         "selector config.txt",
     )
+    media.validate_rollback_watchdog_policy(
+        selector_files["config.txt"],
+        "selector config.txt",
+        rescue=True,
+    )
     autoboot = selector_files["autoboot.txt"]
     selector_default = "A" if autoboot == media.SELECTOR_AUTOBOOT_A else "B"
     return entries, {

@@ -387,8 +387,13 @@ def enable_manifested_bootloader_update(
                 target.write(padded[start:start + reader.cluster_bytes])
 
 
-def enable_selector_rescue_bootloader_update(image: Path) -> None:
-    """Keep the rescue manifest self-consistent while enabling EEPROM updates."""
+def rewrite_selector_rescue_configuration(
+    image: Path,
+    *,
+    original_setting: bytes,
+    replacement_setting: bytes,
+) -> None:
+    """Rewrite rescue policy without invalidating its manifest or layout."""
 
     with image.open("r+b") as target:
         mbr = target.read(512)
@@ -400,13 +405,13 @@ def enable_selector_rescue_bootloader_update(image: Path) -> None:
         files = media.FAT12SelectorVolume.read_files(target, partition)
         original = files["config.txt"]
         rewritten = original.replace(
-            b"bootloader_update=0",
-            b"bootloader_update=1",
+            original_setting,
+            replacement_setting,
             1,
         )
         require(
             rewritten != original and len(rewritten) == len(original),
-            "selector rescue configuration has no replaceable EEPROM setting",
+            "selector rescue configuration has no same-length policy setting",
         )
 
         selector = media.FAT12SelectorVolume
@@ -627,11 +632,28 @@ def main() -> int:
 
         unsafe_rescue = root / "selector-rescue-eeprom-update-enabled.img"
         shutil.copyfile(pristine, unsafe_rescue)
-        enable_selector_rescue_bootloader_update(unsafe_rescue)
+        rewrite_selector_rescue_configuration(
+            unsafe_rescue,
+            original_setting=b"bootloader_update=0",
+            replacement_setting=b"bootloader_update=1",
+        )
         error = verify(unsafe_rescue, should_succeed=False)
         require(
             "unsafe EEPROM update policy in selector config.txt" in error,
             "self-consistent factory rescue configuration enabled EEPROM updates",
+        )
+
+        armed_rescue = root / "selector-rescue-watchdog-enabled.img"
+        shutil.copyfile(pristine, armed_rescue)
+        rewrite_selector_rescue_configuration(
+            armed_rescue,
+            original_setting=b"framebuffer_ignore_alpha=1",
+            replacement_setting=b"kernel_watchdog_timeout=15",
+        )
+        error = verify(armed_rescue, should_succeed=False)
+        require(
+            "unsafe rollback watchdog policy in selector config.txt" in error,
+            "self-consistent factory rescue configuration armed a watchdog",
         )
 
         wrong_selector = root / "selector-journal-disagreement.img"
@@ -802,7 +824,7 @@ def main() -> int:
             "boot verifier did not explicitly refuse legacy A/B media",
         )
 
-    print("Raspberry Pi 5 boot partition verifier: 17 groups passed")
+    print("Raspberry Pi 5 boot partition verifier: 18 groups passed")
     return 0
 
 
