@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import selectors
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import time
@@ -21,6 +23,295 @@ EXPECTED = [
     b"SWIFTOS:RAMFB_OK",
     b"SWIFTOS:READY",
 ]
+
+GUEST_MAC = bytes.fromhex("525400123456")
+HOST_MAC = bytes.fromhex("525400440002")
+GUEST_IPV4 = bytes((10, 44, 0, 15))
+HOST_IPV4 = bytes((10, 44, 0, 2))
+BROADCAST_MAC = b"\xff" * 6
+BROADCAST_IPV4 = b"\xff" * 4
+ETHERTYPE_IPV4 = 0x0800
+ETHERTYPE_ARP = 0x0806
+DHCP_COOKIE = bytes.fromhex("63825363")
+ECHO_IDENTIFIER = 0x534F
+PERSISTENCE_DELAY_SECONDS = 0.15
+
+
+def internet_checksum(packet: bytes) -> int:
+    if len(packet) & 1:
+        packet += b"\x00"
+    total = sum(struct.unpack(f"!{len(packet) // 2}H", packet))
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    return (~total) & 0xFFFF
+
+
+def ipv4_packet(
+    source: bytes,
+    destination: bytes,
+    protocol: int,
+    payload: bytes,
+    identification: int,
+) -> bytes:
+    header = struct.pack(
+        "!BBHHHBBH4s4s",
+        0x45,
+        0,
+        20 + len(payload),
+        identification,
+        0x4000,
+        64,
+        protocol,
+        0,
+        source,
+        destination,
+    )
+    checksum = internet_checksum(header)
+    return header[:10] + struct.pack("!H", checksum) + header[12:] + payload
+
+
+def ethernet_frame(destination: bytes, ether_type: int, payload: bytes) -> bytes:
+    return destination + HOST_MAC + struct.pack("!H", ether_type) + payload
+
+
+def dhcp_options(payload: bytes) -> dict[int, bytes]:
+    if len(payload) < 240 or payload[236:240] != DHCP_COOKIE:
+        raise AssertionError("guest DHCP packet has an invalid fixed header")
+    options: dict[int, bytes] = {}
+    offset = 240
+    while offset < len(payload):
+        code = payload[offset]
+        offset += 1
+        if code == 0:
+            continue
+        if code == 255:
+            return options
+        if offset >= len(payload):
+            raise AssertionError("guest DHCP option is missing its length")
+        length = payload[offset]
+        offset += 1
+        if offset + length > len(payload) or code in options:
+            raise AssertionError("guest DHCP option is truncated or duplicated")
+        options[code] = payload[offset : offset + length]
+        offset += length
+    raise AssertionError("guest DHCP options have no end marker")
+
+
+class RawEthernetPeer:
+    """Deterministic DHCP/ARP/ICMP peer for QEMU's framed socket backend."""
+
+    def __init__(self, connection: socket.socket) -> None:
+        self.connection = connection
+        self.pending = bytearray()
+        self.transaction_identifier: bytes | None = None
+        self.discover_count = 0
+        self.request_count = 0
+        self.arp_reply_count = 0
+        self.echo_replies: list[int] = []
+        self.next_echo_at: float | None = None
+        self.ready_observed = False
+        self.completed = False
+
+    def consume(self, chunk: bytes) -> None:
+        self.pending.extend(chunk)
+        while len(self.pending) >= 4:
+            frame_length = struct.unpack_from("!I", self.pending)[0]
+            if frame_length < 14 or frame_length > 2048:
+                raise AssertionError(
+                    f"QEMU emitted an invalid framed Ethernet length: {frame_length}"
+                )
+            if len(self.pending) < 4 + frame_length:
+                return
+            frame = bytes(self.pending[4 : 4 + frame_length])
+            del self.pending[: 4 + frame_length]
+            self.handle_guest_frame(frame)
+
+    def observe_ready(self) -> None:
+        if self.ready_observed:
+            return
+        if self.discover_count == 0 or self.request_count == 0:
+            raise AssertionError("READY preceded the complete raw Ethernet DHCP exchange")
+        self.ready_observed = True
+        arp_request = struct.pack(
+            "!HHBBH6s4s6s4s",
+            1,
+            ETHERTYPE_IPV4,
+            6,
+            4,
+            1,
+            HOST_MAC,
+            HOST_IPV4,
+            b"\x00" * 6,
+            GUEST_IPV4,
+        )
+        self.send(ethernet_frame(BROADCAST_MAC, ETHERTYPE_ARP, arp_request))
+
+    def service_deadline(self, now: float) -> None:
+        if self.next_echo_at is not None and now >= self.next_echo_at:
+            self.next_echo_at = None
+            self.send_echo_request(sequence=2)
+
+    def send(self, frame: bytes) -> None:
+        self.connection.sendall(struct.pack("!I", len(frame)) + frame)
+
+    def handle_guest_frame(self, frame: bytes) -> None:
+        destination, source, ether_type = struct.unpack_from("!6s6sH", frame)
+        if source != GUEST_MAC:
+            raise AssertionError(f"guest emitted an unexpected source MAC: {source.hex()}")
+        if ether_type == ETHERTYPE_ARP:
+            self.handle_arp_reply(destination, frame[14:])
+        elif ether_type == ETHERTYPE_IPV4:
+            self.handle_ipv4_frame(destination, frame[14:])
+
+    def handle_ipv4_frame(self, destination_mac: bytes, packet: bytes) -> None:
+        if len(packet) < 20 or packet[0] != 0x45:
+            raise AssertionError("guest emitted a malformed IPv4 packet")
+        total_length = struct.unpack_from("!H", packet, 2)[0]
+        if total_length < 20 or total_length > len(packet):
+            raise AssertionError("guest emitted a truncated IPv4 packet")
+        if internet_checksum(packet[:20]) != 0:
+            raise AssertionError("guest emitted an invalid IPv4 header checksum")
+        source_ipv4 = packet[12:16]
+        destination_ipv4 = packet[16:20]
+        payload = packet[20:total_length]
+        if packet[9] == 17:
+            self.handle_dhcp(destination_mac, source_ipv4, destination_ipv4, payload)
+        elif packet[9] == 1:
+            self.handle_echo_reply(
+                destination_mac,
+                source_ipv4,
+                destination_ipv4,
+                payload,
+            )
+
+    def handle_dhcp(
+        self,
+        destination_mac: bytes,
+        source_ipv4: bytes,
+        destination_ipv4: bytes,
+        datagram: bytes,
+    ) -> None:
+        if len(datagram) < 8:
+            raise AssertionError("guest emitted a truncated DHCP UDP envelope")
+        source_port, destination_port, length, _ = struct.unpack_from("!HHHH", datagram)
+        if (source_port, destination_port) != (68, 67):
+            return
+        if (
+            destination_mac != BROADCAST_MAC
+            or source_ipv4 != b"\x00" * 4
+            or destination_ipv4 != BROADCAST_IPV4
+            or length != len(datagram)
+        ):
+            raise AssertionError("guest DHCP transmission violated its broadcast contract")
+        payload = datagram[8:]
+        if payload[0:3] != bytes((1, 1, 6)) or payload[28:34] != GUEST_MAC:
+            raise AssertionError("guest DHCP packet has the wrong client identity")
+        transaction = payload[4:8]
+        if self.transaction_identifier is None:
+            self.transaction_identifier = transaction
+        elif self.transaction_identifier != transaction:
+            raise AssertionError("guest changed its DHCP transaction identifier")
+        options = dhcp_options(payload)
+        message_type = options.get(53)
+        if message_type == b"\x01":
+            self.discover_count += 1
+            self.send_dhcp_reply(transaction, message_type=2)
+        elif message_type == b"\x03":
+            if options.get(50) != GUEST_IPV4 or options.get(54) != HOST_IPV4:
+                raise AssertionError("guest DHCP request selected the wrong offer")
+            self.request_count += 1
+            self.send_dhcp_reply(transaction, message_type=5)
+        else:
+            raise AssertionError(f"guest emitted unsupported DHCP message type {message_type!r}")
+
+    def send_dhcp_reply(self, transaction: bytes, message_type: int) -> None:
+        payload = bytearray(300)
+        payload[0:3] = bytes((2, 1, 6))
+        payload[4:8] = transaction
+        payload[16:20] = GUEST_IPV4
+        payload[20:24] = HOST_IPV4
+        payload[28:34] = GUEST_MAC
+        payload[236:240] = DHCP_COOKIE
+        options = (
+            bytes((53, 1, message_type))
+            + bytes((54, 4)) + HOST_IPV4
+            + bytes((1, 4, 255, 255, 255, 0))
+            + bytes((3, 4)) + HOST_IPV4
+            + bytes((6, 4)) + HOST_IPV4
+            + bytes((51, 4)) + struct.pack("!I", 3600)
+            + b"\xff"
+        )
+        payload[240 : 240 + len(options)] = options
+        datagram = struct.pack("!HHHH", 67, 68, 8 + len(payload), 0) + payload
+        packet = ipv4_packet(
+            HOST_IPV4,
+            BROADCAST_IPV4,
+            protocol=17,
+            payload=datagram,
+            identification=message_type,
+        )
+        self.send(ethernet_frame(BROADCAST_MAC, ETHERTYPE_IPV4, packet))
+
+    def handle_arp_reply(self, destination_mac: bytes, payload: bytes) -> None:
+        if not self.ready_observed:
+            return
+        if len(payload) < 28:
+            raise AssertionError("guest emitted a truncated ARP response")
+        fields = struct.unpack_from("!HHBBH6s4s6s4s", payload)
+        expected = (1, ETHERTYPE_IPV4, 6, 4, 2, GUEST_MAC, GUEST_IPV4, HOST_MAC, HOST_IPV4)
+        if destination_mac != HOST_MAC or fields != expected:
+            raise AssertionError("guest emitted an incorrect post-READY ARP response")
+        if self.arp_reply_count != 0:
+            raise AssertionError("guest emitted a duplicate ARP response")
+        self.arp_reply_count += 1
+        self.send_echo_request(sequence=1)
+
+    def send_echo_request(self, sequence: int) -> None:
+        payload = self.echo_payload(sequence)
+        echo = struct.pack("!BBHHH", 8, 0, 0, ECHO_IDENTIFIER, sequence) + payload
+        echo = echo[:2] + struct.pack("!H", internet_checksum(echo)) + echo[4:]
+        packet = ipv4_packet(
+            HOST_IPV4,
+            GUEST_IPV4,
+            protocol=1,
+            payload=echo,
+            identification=0x4400 + sequence,
+        )
+        self.send(ethernet_frame(GUEST_MAC, ETHERTYPE_IPV4, packet))
+
+    def handle_echo_reply(
+        self,
+        destination_mac: bytes,
+        source_ipv4: bytes,
+        destination_ipv4: bytes,
+        echo: bytes,
+    ) -> None:
+        if len(echo) < 8 or internet_checksum(echo) != 0:
+            raise AssertionError("guest emitted an invalid ICMP echo checksum")
+        message_type, code, _, identifier, sequence = struct.unpack_from("!BBHHH", echo)
+        expected_sequence = len(self.echo_replies) + 1
+        if (
+            not self.ready_observed
+            or self.arp_reply_count != 1
+            or destination_mac != HOST_MAC
+            or source_ipv4 != GUEST_IPV4
+            or destination_ipv4 != HOST_IPV4
+            or message_type != 0
+            or code != 0
+            or identifier != ECHO_IDENTIFIER
+            or sequence != expected_sequence
+            or echo[8:] != self.echo_payload(sequence)
+        ):
+            raise AssertionError("guest emitted an incorrect post-READY ICMP echo reply")
+        self.echo_replies.append(sequence)
+        if sequence == 1:
+            self.next_echo_at = time.monotonic() + PERSISTENCE_DELAY_SECONDS
+        elif sequence == 2:
+            self.completed = True
+
+    @staticmethod
+    def echo_payload(sequence: int) -> bytes:
+        return b"SwiftOS persistent runtime probe " + struct.pack("!H", sequence)
 
 
 def boot_with_user_network(qemu: str, kernel: Path, timeout: float) -> bytes:
@@ -82,6 +373,104 @@ def boot_with_user_network(qemu: str, kernel: Path, timeout: float) -> bytes:
     return b"".join(chunks).replace(b"\r", b"")
 
 
+def boot_with_raw_ethernet_peer(
+    qemu: str,
+    kernel: Path,
+    timeout: float,
+    cpu_count: int,
+) -> bytes:
+    connection, qemu_connection = socket.socketpair()
+    command = [
+        qemu,
+        "-machine", "virt,gic-version=3",
+        "-cpu", "cortex-a72",
+        "-accel", "tcg",
+        "-smp", str(cpu_count),
+        "-m", "512M",
+        "-device", "ramfb,id=ramfb0",
+        "-global", "virtio-mmio.force-legacy=false",
+        "-netdev", f"socket,id=swiftosnet,fd={qemu_connection.fileno()}",
+        "-device", "virtio-net-device,netdev=swiftosnet,mac=52:54:00:12:34:56",
+        "-display", "none",
+        "-monitor", "none",
+        "-serial", "stdio",
+        "-no-reboot",
+        "-kernel", str(kernel),
+    ]
+    try:
+        process = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=False,
+            bufsize=0,
+            pass_fds=(qemu_connection.fileno(),),
+        )
+    finally:
+        qemu_connection.close()
+
+    peer = RawEthernetPeer(connection)
+    deadline = time.monotonic() + timeout
+    chunks: list[bytes] = []
+    selector = selectors.DefaultSelector()
+    try:
+        assert process.stdout is not None
+        selector.register(process.stdout, selectors.EVENT_READ, data="serial")
+        selector.register(connection, selectors.EVENT_READ, data="network")
+        while time.monotonic() < deadline:
+            now = time.monotonic()
+            peer.service_deadline(now)
+            if peer.completed:
+                break
+            remaining = max(0.0, deadline - now)
+            if peer.next_echo_at is not None:
+                remaining = min(remaining, max(0.0, peer.next_echo_at - now))
+            events = selector.select(timeout=remaining)
+            if not events:
+                continue
+            for key, _ in events:
+                if key.data == "serial":
+                    chunk = os.read(process.stdout.fileno(), 4096)
+                    if not chunk:
+                        if process.poll() is not None:
+                            raise AssertionError("QEMU exited before runtime networking completed")
+                        continue
+                    chunks.append(chunk)
+                    transcript = b"".join(chunks).replace(b"\r", b"")
+                    if b"SWIFTOS:PANIC" in transcript:
+                        raise AssertionError(
+                            "kernel panic during runtime networking:\n"
+                            + transcript.decode("utf-8", errors="replace")
+                        )
+                    if b"SWIFTOS:READY" in transcript:
+                        peer.observe_ready()
+                else:
+                    chunk = connection.recv(65536)
+                    if not chunk:
+                        raise AssertionError("QEMU closed its raw Ethernet socket")
+                    peer.consume(chunk)
+        transcript = b"".join(chunks).replace(b"\r", b"")
+        if not peer.completed:
+            raise AssertionError(
+                f"{cpu_count}-CPU post-READY network probe timed out: "
+                f"DHCP discover={peer.discover_count}, request={peer.request_count}, "
+                f"ARP replies={peer.arp_reply_count}, ICMP replies={peer.echo_replies!r}\n"
+                + transcript.decode("utf-8", errors="replace")
+            )
+        validate(transcript)
+        return transcript
+    finally:
+        selector.close()
+        connection.close()
+        if process.poll() is None:
+            process.send_signal(signal.SIGINT)
+            try:
+                process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=1)
+
+
 def validate(transcript: bytes) -> None:
     if b"SWIFTOS:PANIC" in transcript:
         raise AssertionError(
@@ -101,18 +490,36 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("kernel", type=Path)
     parser.add_argument("--timeout", type=float, default=8.0)
-    arguments = parser.parse_args()
-    transcript = boot_with_user_network(
-        os.environ.get("QEMU", "qemu-system-aarch64"),
-        arguments.kernel.resolve(),
-        arguments.timeout,
+    parser.add_argument(
+        "--cpus",
+        type=int,
+        nargs="+",
+        default=[1, 4],
+        help="CPU counts requiring post-boot raw Ethernet ARP and ICMP replies",
     )
+    arguments = parser.parse_args()
+    if any(cpu_count < 1 for cpu_count in arguments.cpus):
+        parser.error("every requested CPU count must be positive")
+    qemu = os.environ.get("QEMU", "qemu-system-aarch64")
+    kernel = arguments.kernel.resolve()
     try:
+        transcript = boot_with_user_network(qemu, kernel, arguments.timeout)
         validate(transcript)
+        for cpu_count in arguments.cpus:
+            boot_with_raw_ethernet_peer(
+                qemu,
+                kernel,
+                arguments.timeout,
+                cpu_count,
+            )
     except AssertionError as error:
         print(f"VirtIO network smoke failed: {error}", file=sys.stderr)
         return 1
-    print("VirtIO network DHCP smoke: deterministic lease contract passed")
+    cpu_configurations = ", ".join(str(count) for count in arguments.cpus)
+    print(
+        "VirtIO network smoke: deterministic DHCP plus post-READY ARP and "
+        f"persistent ICMP passed ({cpu_configurations} CPUs)"
+    )
     return 0
 
 

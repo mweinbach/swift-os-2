@@ -10,6 +10,8 @@ private nonisolated(unsafe) var activeVirtIONetworkAllocation:
     ClassifiedPageAllocationToken?
 private nonisolated(unsafe) var activeVirtIONetworkService:
     PollingNetworkService<VirtIONetworkMMIODevice>?
+private nonisolated(unsafe) var activeVirtIONetworkConsole: EarlyConsole?
+private nonisolated(unsafe) var activeVirtIONetworkConfigurationReported = false
 
 @_cdecl("swiftos_main")
 func swiftOSMain(_ deviceTreeAddress: UInt64) {
@@ -399,9 +401,9 @@ private func activateQEMUVirtIONetwork(
         return
     }
 
-    // This bounded bootstrap poll proves the link and DHCP path. The retained
-    // service is the ownership foundation for a later scheduled network
-    // worker; this boot milestone does not claim continuous lease servicing.
+    // The bounded bootstrap poll obtains an initial lease. The retained
+    // service then stays live through the monitor, accelerated desktop, or
+    // CPU0's EL0 timer hook so ARP, ICMP, and later DHCP work keep progressing.
     console.write("SWIFTOS:VIRTIO_NET_BOOT_POLLING\n")
     console.write("SWIFTOS:VIRTIO_NET_READY\n")
     console.write("SWIFTOS:VIRTIO_NET_MAC=")
@@ -419,8 +421,10 @@ private func activateQEMUVirtIONetwork(
 
     activeVirtIONetworkAllocation = allocation
     activeVirtIONetworkService = service
+    activeVirtIONetworkConsole = console
     switch outcome {
     case .configured:
+        activeVirtIONetworkConfigurationReported = true
         console.write("SWIFTOS:DHCP_BOUND\n")
         if let configuration = service.networkConfiguration {
             console.write("SWIFTOS:VIRTIO_NET_IPV4=")
@@ -430,9 +434,68 @@ private func activateQEMUVirtIONetwork(
     case .timedOut:
         console.write("SWIFTOS:DHCP_TIMEOUT\n")
     case .fault(let fault):
+        activeVirtIONetworkService = nil
         writeVirtIONetworkFault(fault, console: console)
         console.write("SWIFTOS:VIRTIO_NET_FAULT\n")
     }
+}
+
+/// CPU0 exclusively owns the VirtIO network ring in every runtime mode.
+/// Monitor work and the EL0 timer callback each perform one bounded packet
+/// poll; secondary CPUs never mutate the retained DMA queues.
+@_cdecl("swiftos_service_qemu_virtio_network")
+func swiftOSServiceQEMUVirtIONetwork() {
+    guard AArch64.logicalProcessorID == 0,
+          var service = activeVirtIONetworkService
+    else {
+        return
+    }
+
+    let event = service.poll(nowTicks: AArch64.counterValue)
+    if let fault = NetworkBootCoordinator.pollingFault(
+        for: event,
+        linkDownPolicy: .recoverable
+    ) {
+        activeVirtIONetworkService = nil
+        if let console = activeVirtIONetworkConsole {
+            writeVirtIONetworkFault(fault, console: console)
+            console.write("SWIFTOS:VIRTIO_NET_FAULT\n")
+        }
+        return
+    }
+
+    activeVirtIONetworkService = service
+    if !activeVirtIONetworkConfigurationReported,
+       let configuration = service.networkConfiguration,
+       let console = activeVirtIONetworkConsole {
+        activeVirtIONetworkConfigurationReported = true
+        console.write("SWIFTOS:DHCP_BOUND\n")
+        console.write("SWIFTOS:VIRTIO_NET_IPV4=")
+        console.writeHex(UInt64(configuration.address.rawValue))
+        console.write("\n")
+    }
+}
+
+/// A single monitor callback services both independently optional QEMU
+/// peripherals without dropping network polling when input is also present.
+@_cdecl("swiftos_service_qemu_virtio_peripherals")
+func swiftOSServiceQEMUVirtIOPeripherals() {
+    QEMUVirtIOInputRuntime.serviceOnce()
+    swiftOSServiceQEMUVirtIONetwork()
+}
+
+private func qemuCooperativeServiceHook(
+    for platform: Platform
+) -> KernelMonitorServiceHook? {
+    guard case .qemuVirt = platform.kind,
+          platform.processorCount == 1,
+          activeVirtIONetworkService != nil
+            || QEMUVirtIOInputRuntime.cooperativeServiceHook(for: platform)
+                != nil
+    else {
+        return nil
+    }
+    return swiftOSServiceQEMUVirtIOPeripherals
 }
 
 private func writeVirtIONetworkFault(
@@ -765,7 +828,7 @@ private func runQEMUAcceleratedDesktop(
     var reportedSteadyFrame = false
     var reportedInteractionFrame = false
     while true {
-        QEMUVirtIOInputRuntime.serviceOnce()
+        swiftOSServiceQEMUVirtIOPeripherals()
         switch QEMUAcceleratedFileManagerRuntime.serviceOnce(
             session: &session,
             counterTick: AArch64.counterValue
@@ -871,7 +934,7 @@ private func runDesktopSession(
         serial: PL011(baseAddress: UInt(platform.serial.baseAddress)),
         usbDebug: usbDebug,
         cooperativeServiceHook:
-            QEMUVirtIOInputRuntime.cooperativeServiceHook(for: platform)
+            qemuCooperativeServiceHook(for: platform)
             ?? RaspberryPi5CooperativeRuntime.cooperativeServiceHook(
                 for: platform.kind
             )
