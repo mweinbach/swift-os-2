@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -17,6 +18,8 @@ MEDIA_TOOL = REPOSITORY / "tools/build_rpi5_media.py"
 VERIFIER = REPOSITORY / "tools/verify_rpi5_boot_partition.py"
 sys.path.insert(0, str(Path(__file__).parent))
 from rpi5_package_contract import make_firmware_checkout, write_image  # noqa: E402
+sys.path.insert(0, str(REPOSITORY / "tools"))
+import build_rpi5_media as media  # noqa: E402
 
 
 def run(*command: str) -> subprocess.CompletedProcess[str]:
@@ -294,6 +297,70 @@ def omit_manifest_entry(
         target.write(struct.pack("<I", len(rewritten)))
 
 
+def enable_manifested_bootloader_update(
+    image: Path,
+    boot_start: int,
+    configuration: str,
+) -> None:
+    """Keep every manifest checksum valid while enabling an EEPROM update."""
+
+    with image.open("r+b") as target:
+        target.seek(boot_start * 512 + 32)
+        boot_count = struct.unpack("<I", target.read(4))[0]
+        reader = media.FAT32Reader(target, {
+            "start_block": boot_start,
+            "block_count": boot_count,
+        })
+        entries = {
+            entry.name: entry
+            for entry in reader._directory_entries(reader.root_cluster)
+        }
+        files = reader.files_at_paths([configuration, "SHA256SUMS"])
+        original = files[configuration]
+        rewritten = original.replace(
+            b"bootloader_update=0",
+            b"bootloader_update=1",
+            1,
+        )
+        require(
+            rewritten != original and len(rewritten) == len(original),
+            "configuration fixture has no replaceable EEPROM setting",
+        )
+        digest = hashlib.sha256(rewritten).hexdigest().encode("ascii")
+        lines = files["SHA256SUMS"].splitlines(keepends=True)
+        manifest_lines: list[bytes] = []
+        replaced = False
+        for line in lines:
+            if line[66:].rstrip(b"\r\n") == configuration.encode("utf-8"):
+                manifest_lines.append(digest + line[64:])
+                replaced = True
+            else:
+                manifest_lines.append(line)
+        manifest = b"".join(manifest_lines)
+        require(
+            replaced and len(manifest) == len(files["SHA256SUMS"]),
+            "configuration fixture has no stable manifest entry",
+        )
+
+        for path, contents in (
+            (configuration, rewritten),
+            ("SHA256SUMS", manifest),
+        ):
+            offsets = cluster_offsets(
+                image,
+                boot_start,
+                entries[path].first_cluster,
+            )
+            padded = contents.ljust(
+                len(offsets) * reader.cluster_bytes,
+                b"\0",
+            )
+            for index, offset in enumerate(offsets):
+                target.seek(offset)
+                start = index * reader.cluster_bytes
+                target.write(padded[start:start + reader.cluster_bytes])
+
+
 def rewrite_as_legacy_v1(image: Path) -> None:
     with image.open("r+b") as target:
         mbr = bytearray(target.read(512))
@@ -395,6 +462,30 @@ def main() -> int:
                 == slot_b_start,
             "whole-media verifier lost location-specific BPB_HiddSec",
         )
+
+        for configuration in ("config.txt", "RESCUE-CONFIG.txt"):
+            unsafe_eeprom = root / (
+                "eeprom-update-enabled-"
+                + configuration.replace(".", "-")
+                + ".img"
+            )
+            shutil.copyfile(pristine, unsafe_eeprom)
+            enable_manifested_bootloader_update(
+                unsafe_eeprom,
+                boot_start,
+                configuration,
+            )
+            enable_manifested_bootloader_update(
+                unsafe_eeprom,
+                slot_b_start,
+                configuration,
+            )
+            error = verify(unsafe_eeprom, should_succeed=False)
+            require(
+                "unsafe EEPROM update policy" in error
+                    and configuration in error,
+                "self-consistent A/B payload enabled an EEPROM update",
+            )
 
         wrong_selector = root / "selector-journal-disagreement.img"
         shutil.copyfile(pristine, wrong_selector)
@@ -564,7 +655,7 @@ def main() -> int:
             "boot verifier did not explicitly refuse legacy A/B media",
         )
 
-    print("Raspberry Pi 5 boot partition verifier: 14 groups passed")
+    print("Raspberry Pi 5 boot partition verifier: 15 groups passed")
     return 0
 
 

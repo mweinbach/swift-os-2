@@ -2580,6 +2580,15 @@ def verify_fat32_boot_manifest(
     for path, digest in expected.items():
         if sha256(files[path]) != digest:
             raise MediaError(f"FAT32 required-file checksum mismatch: {path}")
+    if canonical_hidden_sectors:
+        # A self-consistent manifest only proves integrity. Revision-three
+        # payloads must also preserve the independent SPI EEPROM safety
+        # boundary on both ordinary and tryboot paths. Missing configurations
+        # are diagnosed by the caller's required-asset policy instead.
+        for relative in ("config.txt", "RESCUE-CONFIG.txt"):
+            contents = files.get(relative)
+            if contents is not None:
+                validate_eeprom_update_policy(contents, relative)
     return {
         "format": "swiftos-rpi5-boot-verification-v1",
         "manifest": {
