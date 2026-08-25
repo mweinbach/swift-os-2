@@ -248,9 +248,10 @@ struct BorrowedMountedProviderBackendTests {
         validatesBorrowedBindingAndNamespaceRouting()
         traversesCanonicalPathsWithinTheBound()
         rejectsProviderAndHandleCrossing()
+        rejectsDetachedAndReattachedMountBindings()
         forwardsInPlaceProviderOperations()
         bridgesARealSwiftFSPersistentProvider()
-        print("borrowed mounted provider backend host tests: 5 groups passed")
+        print("borrowed mounted provider backend host tests: 6 groups passed")
     }
 
     private static func validatesBorrowedBindingAndNamespaceRouting() {
@@ -504,6 +505,96 @@ struct BorrowedMountedProviderBackendTests {
             provider.pointee.returnWrongMetadata = true
             guard case .failure(.corrupt) = backend.metadata(for: fileHandle) else {
                 fail("mismatched provider metadata escaped")
+            }
+        }
+    }
+
+    private static func rejectsDetachedAndReattachedMountBindings() {
+        withHarness { backend, provider, namespace in
+            let handleSlots = UnsafeMutablePointer<VFSHandleSlot>.allocate(capacity: 1)
+            defer {
+                handleSlots.deinitialize(count: 1)
+                handleSlots.deallocate()
+            }
+            var handles = VFSHandleTable(
+                uninitializedSlots: handleSlots,
+                slotCount: 1
+            )!
+            guard case .unmounted = namespace.pointee.unmount(
+                mountIdentifier: mountID(1),
+                revoking: &handles
+            ) else { fail("mount binding fixture did not detach") }
+
+            let metadataCalls = provider.pointee.metadataCallCount
+            guard case .failure(.unavailable) = backend.metadata(for: fileHandle) else {
+                fail("detached mount metadata reached its former provider")
+            }
+            var output = [UInt8](repeating: 0, count: 8)
+            output.withUnsafeMutableBytes {
+                expect(
+                    backend.read(from: fileHandle, at: 0, into: $0)
+                        == .failure(.unavailable),
+                    "detached mount read reached its former provider"
+                )
+            }
+            let input: [UInt8] = [0x41]
+            input.withUnsafeBytes {
+                expect(
+                    backend.write(to: fileHandle, at: 0, from: $0)
+                        == .failure(.unavailable),
+                    "detached mount write reached its former provider"
+                )
+            }
+            var name = [UInt8](repeating: 0, count: 32)
+            name.withUnsafeMutableBytes {
+                guard case .failure(.unavailable) = backend.readDirectory(
+                    from: directoryHandle,
+                    after: .start,
+                    nameOutput: $0
+                ) else { fail("detached mount enumeration reached its former provider") }
+            }
+            expect(
+                provider.pointee.metadataCallCount == metadataCalls,
+                "detached binding called provider metadata"
+            )
+            expect(provider.pointee.readCallCount == 0, "detached binding called read")
+            expect(provider.pointee.writeCallCount == 0, "detached binding called write")
+            expect(
+                provider.pointee.directoryCallCount == 0,
+                "detached binding called readDirectory"
+            )
+            if case .some = Backend(
+                borrowing: namespace,
+                provider: provider,
+                mountIdentifier: mountID(1),
+                rootNode: rootNode
+            ) { fail("backend bound to a mount that no longer exists") }
+
+            mountUserVolume(&namespace.pointee)
+            withCanonical("/Users/alice/note") { path in
+                guard case .failure(.unavailable) = backend.resolve(path: path) else {
+                    fail("old backend accepted an identical replacement mount")
+                }
+            }
+            output.withUnsafeMutableBytes {
+                expect(
+                    backend.read(from: fileHandle, at: 0, into: $0)
+                        == .failure(.unavailable),
+                    "old handle crossed into an identical replacement mount"
+                )
+            }
+            var replacement = Backend(
+                borrowing: namespace,
+                provider: provider,
+                mountIdentifier: mountID(1),
+                rootNode: rootNode
+            )!
+            output.withUnsafeMutableBytes {
+                expect(
+                    replacement.read(from: fileHandle, at: 0, into: $0)
+                        == .transferred(byteCount: 4),
+                    "fresh binding could not use the reattached mount"
+                )
             }
         }
     }

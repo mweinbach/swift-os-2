@@ -8,9 +8,10 @@ struct VFSPrimitivesTests {
         resolvesOnlyAtComponentBoundaries()
         appliesRoleMountNodeAndCapabilityPolicy()
         invalidatesStaleGenerationHandles()
+        revokesOnlyHandlesForTheExactMountedNode()
         detachesProvidersOnlyAfterHandleRevocation()
         poisonsExhaustedHandleGenerations()
-        print("VFS primitives host tests: 9 groups passed")
+        print("VFS primitives host tests: 10 groups passed")
     }
 
     private static func normalizesBoundedAbsolutePaths() {
@@ -707,6 +708,105 @@ struct VFSPrimitivesTests {
                 expect(
                     syntheticResult == .failure(.syntheticDirectory),
                     "synthetic directory was detached"
+                )
+            }
+        }
+    }
+
+    private static func revokesOnlyHandlesForTheExactMountedNode() {
+        withNamespace(slotCount: 2) { namespace in
+            expectMount(
+                &namespace,
+                volume(70, role: .user),
+                path: "/Users",
+                mountID: 70,
+                access: .readData.union(.readMetadata)
+            )
+            expectMount(
+                &namespace,
+                volume(71, role: .user),
+                path: "/Volumes/Archive",
+                mountID: 71,
+                access: .readData.union(.readMetadata)
+            )
+            let userMount = resolvedMount(namespace, path: "/Users/note")
+            let archiveMount = resolvedMount(
+                namespace,
+                path: "/Volumes/Archive/note"
+            )
+            let target = metadata(
+                volume: 70,
+                local: 8,
+                kind: .regularFile,
+                access: .readData.union(.readMetadata)
+            )
+            let sibling = metadata(
+                volume: 70,
+                local: 9,
+                kind: .regularFile,
+                access: .readData
+            )
+            let foreignVolumeNode = metadata(
+                volume: 71,
+                local: 8,
+                kind: .regularFile,
+                access: .readData
+            )
+
+            withHandleTable(slotCount: 4) { table in
+                let targetRead = openedHandle(
+                    &table,
+                    metadata: target,
+                    mount: userMount,
+                    access: .readData
+                )
+                let targetMetadata = openedHandle(
+                    &table,
+                    metadata: target,
+                    mount: userMount,
+                    access: .readMetadata
+                )
+                let siblingHandle = openedHandle(
+                    &table,
+                    metadata: sibling,
+                    mount: userMount,
+                    access: .readData
+                )
+                let foreignHandle = openedHandle(
+                    &table,
+                    metadata: foreignVolumeNode,
+                    mount: archiveMount,
+                    access: .readData
+                )
+
+                expect(
+                    table.revokeAll(
+                        for: target.identifier,
+                        on: userMount.mountIdentifier
+                    ) == 2,
+                    "exact-node revocation did not revoke both open capabilities"
+                )
+                expect(table.openCount == 2, "exact-node revocation count changed")
+                expect(
+                    table.lookup(targetRead) == .failure(.staleGeneration),
+                    "removed node read handle survived revocation"
+                )
+                expect(
+                    table.lookup(targetMetadata) == .failure(.staleGeneration),
+                    "removed node metadata handle survived revocation"
+                )
+                guard case .handle = table.lookup(siblingHandle) else {
+                    fail("unrelated node handle was revoked")
+                }
+                guard case .handle = table.lookup(foreignHandle) else {
+                    fail("same local node on another volume was revoked")
+                }
+                expect(
+                    table.revokeAll(
+                        for: target.identifier,
+                        on: archiveMount.mountIdentifier
+                    ) == 0,
+                    "wrong-mount node revocation matched a handle"
                 )
             }
         }

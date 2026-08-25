@@ -238,6 +238,28 @@ struct VFSHandleTable {
         return revoked
     }
 
+    /// Invalidates every capability to one node before its provider reuses or
+    /// removes that identity. The mount is part of the authority boundary.
+    @discardableResult
+    mutating func revokeAll(
+        for node: VFSNodeIdentifier,
+        on mount: VFSMountIdentifier
+    ) -> Int {
+        var revoked = 0
+        var index = 0
+        while index < slotCount {
+            if slots[index].occupied,
+               slots[index].mountIdentifierRaw == mount.rawValue,
+               slots[index].nodeVolumeRaw == node.volume.rawValue,
+               slots[index].nodeLocalValue == node.localValue {
+                retireSlot(at: index)
+                revoked += 1
+            }
+            index += 1
+        }
+        return revoked
+    }
+
     private mutating func retireSlot(at index: Int) {
         slots[index].occupied = false
         slots[index].nodeVolumeRaw = 0

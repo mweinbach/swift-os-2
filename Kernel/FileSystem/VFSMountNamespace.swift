@@ -6,6 +6,7 @@ enum VFSNamespaceLimits {
 /// a heap. Slots are intentionally opaque outside the VFS implementation.
 struct VFSMountSlot {
     fileprivate var occupied = false
+    fileprivate var bindingGeneration: UInt64 = 0
     fileprivate var mountIdentifierRaw: UInt32 = 0
     fileprivate var volumeIdentifierRaw: UInt64 = 0
     fileprivate var role: VFSVolumeRole = .system
@@ -20,6 +21,13 @@ struct VFSMountDescriptor: Equatable {
     let volume: VFSVolumeDescriptor
     let userAccess: VFSAccessRights
     let requiredCapability: VFSCapabilityIdentifier?
+}
+
+/// A mount identifier may be reused after detach; its nonwrapping namespace
+/// generation distinguishes the original provider binding from a replacement.
+struct VFSMountBinding: Equatable {
+    let mount: VFSMountDescriptor
+    let generation: UInt64
 }
 
 struct VFSRelativePathView {
@@ -130,6 +138,7 @@ struct VFSMountNamespace {
     private let slotCount: Int
     private let pathStorage: UnsafeMutablePointer<UInt8>
     private let pathStride: Int
+    private var nextBindingGeneration: UInt64 = 1
     private(set) var mountedCount = 0
 
     init?(
@@ -184,6 +193,10 @@ struct VFSMountNamespace {
         guard path.byteCount <= pathStride else {
             return .failure(.pathStorageTooSmall)
         }
+        guard nextBindingGeneration != 0 else {
+            // Never allow an ancient borrowed binding to revive after wrap.
+            return .failure(.tableFull)
+        }
 
         var freeIndex: Int?
         var index = 0
@@ -213,6 +226,7 @@ struct VFSMountNamespace {
             index += 1
         }
         slots[slotIndex].occupied = true
+        slots[slotIndex].bindingGeneration = nextBindingGeneration
         slots[slotIndex].mountIdentifierRaw = mountIdentifier.rawValue
         slots[slotIndex].volumeIdentifierRaw = volume.identifier.rawValue
         slots[slotIndex].role = volume.role
@@ -220,8 +234,29 @@ struct VFSMountNamespace {
         slots[slotIndex].requiredCapabilityRaw = requiredCapability?.rawValue ?? 0
         slots[slotIndex].pathByteCount = path.byteCount
         slots[slotIndex].pathComponentCount = path.componentCount
+        nextBindingGeneration = nextBindingGeneration == UInt64.max
+            ? 0 : nextBindingGeneration + 1
         mountedCount += 1
         return .mounted
+    }
+
+    func binding(for mountIdentifier: VFSMountIdentifier) -> VFSMountBinding? {
+        var index = 0
+        while index < slotCount {
+            let slot = slots[index]
+            if slot.occupied,
+               slot.mountIdentifierRaw == mountIdentifier.rawValue {
+                guard slot.bindingGeneration != 0,
+                      let mount = descriptor(at: index)
+                else { return nil }
+                return VFSMountBinding(
+                    mount: mount,
+                    generation: slot.bindingGeneration
+                )
+            }
+            index += 1
+        }
+        return nil
     }
 
     func resolve(_ path: VFSCanonicalPath) -> VFSMountResolutionResult {

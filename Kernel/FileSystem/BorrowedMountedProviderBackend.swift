@@ -11,6 +11,7 @@ struct BorrowedMountedProviderBackend<Provider: VFSNodeProvider>:
     private let namespace: UnsafeMutablePointer<VFSMountNamespace>
     private let provider: UnsafeMutablePointer<Provider>
     private let boundMountIdentifier: VFSMountIdentifier
+    private let boundMountGeneration: UInt64
     private let boundVolumeIdentifier: VFSVolumeIdentifier
     private let providerRoot: VFSNodeIdentifier
 
@@ -24,11 +25,15 @@ struct BorrowedMountedProviderBackend<Provider: VFSNodeProvider>:
               let provider,
               Self.isAligned(namespace),
               Self.isAligned(provider),
-              rootNode.volume == provider.pointee.volumeIdentifier
+              rootNode.volume == provider.pointee.volumeIdentifier,
+              let mountBinding = namespace.pointee.binding(for: mountIdentifier),
+              mountBinding.mount.volume.identifier == rootNode.volume,
+              mountBinding.mount.volume.visibility == .namespace
         else { return nil }
         self.namespace = namespace
         self.provider = provider
         boundMountIdentifier = mountIdentifier
+        boundMountGeneration = mountBinding.generation
         boundVolumeIdentifier = rootNode.volume
         providerRoot = rootNode
     }
@@ -53,6 +58,9 @@ struct BorrowedMountedProviderBackend<Provider: VFSNodeProvider>:
             guard resolution.mount.volume.identifier == boundVolumeIdentifier,
                   resolution.mount.volume.visibility == .namespace
             else { return .failure(.corrupt) }
+            guard mountBindingIsStable else {
+                return .failure(.unavailable)
+            }
             return resolve(
                 relativePath: resolution.relativePath,
                 mount: resolution.mount
@@ -209,7 +217,19 @@ struct BorrowedMountedProviderBackend<Provider: VFSNodeProvider>:
         guard handle.node.volume == boundVolumeIdentifier else {
             return .corrupt
         }
+        guard mountBindingIsStable else {
+            return .unavailable
+        }
         return nil
+    }
+
+    private var mountBindingIsStable: Bool {
+        guard let binding = namespace.pointee.binding(
+            for: boundMountIdentifier
+        ) else { return false }
+        return binding.generation == boundMountGeneration
+            && binding.mount.volume.identifier == boundVolumeIdentifier
+            && binding.mount.volume.visibility == .namespace
     }
 
     private static func isAligned<T>(_ pointer: UnsafeMutablePointer<T>) -> Bool {
