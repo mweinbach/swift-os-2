@@ -608,6 +608,10 @@ struct VFSPrimitivesTests {
                     fail("fresh handle did not resolve")
                 }
                 expect(open.node == node.identifier, "handle node changed")
+                expect(
+                    open.modifiedAt == node.modifiedAt,
+                    "handle lost its opened node modification timestamp"
+                )
                 expect(table.close(first) == .closed, "fresh handle did not close")
                 expect(
                     table.lookup(first) == .failure(.staleGeneration),

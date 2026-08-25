@@ -252,6 +252,23 @@ struct BorrowedMountedProviderBackend<Provider: VFSNodeProvider>:
         return .failure(failure)
     }
 
+    mutating func write(
+        to handle: VFSOpenHandle,
+        at offset: UInt64,
+        from input: UnsafeRawBufferPointer,
+        modifiedAtIfChanged timestamp: VFSTimestamp
+    ) -> VFSDataIOResult {
+        guard let failure = handleFailure(handle) else {
+            return provider.pointee.write(
+                node: handle.node,
+                at: offset,
+                from: input,
+                modifiedAtIfChanged: timestamp
+            )
+        }
+        return .failure(failure)
+    }
+
     mutating func readDirectory(
         from handle: VFSOpenHandle,
         after cookie: VFSDirectoryCookie,

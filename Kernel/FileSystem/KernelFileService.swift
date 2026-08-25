@@ -59,6 +59,13 @@ protocol VFSFileServiceBackend {
         from input: UnsafeRawBufferPointer
     ) -> VFSDataIOResult
 
+    mutating func write(
+        to handle: VFSOpenHandle,
+        at offset: UInt64,
+        from input: UnsafeRawBufferPointer,
+        modifiedAtIfChanged: VFSTimestamp
+    ) -> VFSDataIOResult
+
     mutating func readDirectory(
         from handle: VFSOpenHandle,
         after cookie: VFSDirectoryCookie,
@@ -88,6 +95,15 @@ protocol VFSFileServiceBackend {
 }
 
 extension VFSFileServiceBackend {
+    mutating func write(
+        to handle: VFSOpenHandle,
+        at offset: UInt64,
+        from input: UnsafeRawBufferPointer,
+        modifiedAtIfChanged: VFSTimestamp
+    ) -> VFSDataIOResult {
+        write(to: handle, at: offset, from: input)
+    }
+
     mutating func resolveParent(
         path: VFSCanonicalPath
     ) -> FileServiceParentResolutionResult {
@@ -772,10 +788,17 @@ struct EL0ProcessFileService<Backend: VFSFileServiceBackend> {
             result.status = .invalidUserMemory
             return result
         }
+        guard let openedTimestamp = handle.modifiedAt,
+              let timestamp = nextMutationTimestamp(after: openedTimestamp)
+        else {
+            result.status = .overflow
+            return result
+        }
         switch backend.write(
             to: handle,
             at: request.argument1,
-            from: UnsafeRawBufferPointer(input)
+            from: UnsafeRawBufferPointer(input),
+            modifiedAtIfChanged: timestamp
         ) {
         case .transferred(let transferred):
             guard transferred >= 0, transferred <= byteCount else {

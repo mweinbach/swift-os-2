@@ -297,6 +297,13 @@ protocol VFSNodeProvider {
         from input: UnsafeRawBufferPointer
     ) -> VFSDataIOResult
 
+    mutating func write(
+        node: VFSNodeIdentifier,
+        at offset: UInt64,
+        from input: UnsafeRawBufferPointer,
+        modifiedAtIfChanged: VFSTimestamp
+    ) -> VFSDataIOResult
+
     mutating func createNode(
         parent: VFSNodeIdentifier,
         name: VFSNameView,
@@ -320,6 +327,15 @@ protocol VFSNodeProvider {
 }
 
 extension VFSNodeProvider {
+    mutating func write(
+        node: VFSNodeIdentifier,
+        at offset: UInt64,
+        from input: UnsafeRawBufferPointer,
+        modifiedAtIfChanged: VFSTimestamp
+    ) -> VFSDataIOResult {
+        write(node: node, at: offset, from: input)
+    }
+
     mutating func createNode(
         parent: VFSNodeIdentifier,
         name: VFSNameView,

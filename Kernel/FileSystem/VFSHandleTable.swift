@@ -83,6 +83,21 @@ struct VFSOpenHandle: Equatable {
     let node: VFSNodeIdentifier
     let mountIdentifier: VFSMountIdentifier
     let access: VFSAccessRights
+    /// Snapshot captured at open, so timestamped writes need no extra
+    /// provider metadata/block read on their hot path.
+    let modifiedAt: VFSTimestamp?
+
+    init(
+        node: VFSNodeIdentifier,
+        mountIdentifier: VFSMountIdentifier,
+        access: VFSAccessRights,
+        modifiedAt: VFSTimestamp? = nil
+    ) {
+        self.node = node
+        self.mountIdentifier = mountIdentifier
+        self.access = access
+        self.modifiedAt = modifiedAt
+    }
 }
 
 struct VFSHandleSlot {
@@ -92,6 +107,8 @@ struct VFSHandleSlot {
     fileprivate var nodeLocalValue: UInt64 = 0
     fileprivate var mountIdentifierRaw: UInt32 = 0
     fileprivate var accessRaw: UInt16 = 0
+    fileprivate var modifiedAtSeconds: Int64 = 0
+    fileprivate var modifiedAtNanoseconds: UInt32 = 0
 }
 
 enum VFSHandleOpenResult: Equatable {
@@ -171,6 +188,9 @@ struct VFSHandleTable {
                 slots[index].nodeLocalValue = metadata.identifier.localValue
                 slots[index].mountIdentifierRaw = mount.mountIdentifier.rawValue
                 slots[index].accessRaw = access.rawValue
+                slots[index].modifiedAtSeconds =
+                    metadata.modifiedAt.secondsSinceUnixEpoch
+                slots[index].modifiedAtNanoseconds = metadata.modifiedAt.nanoseconds
                 openCount += 1
                 return .handle(
                     VFSHandleToken(
@@ -200,13 +220,18 @@ struct VFSHandleTable {
               let mount = VFSMountIdentifier(
                   rawValue: slot.mountIdentifierRaw
               ),
-              let access = VFSAccessRights(rawValue: slot.accessRaw)
+              let access = VFSAccessRights(rawValue: slot.accessRaw),
+              let modifiedAt = VFSTimestamp(
+                  secondsSinceUnixEpoch: slot.modifiedAtSeconds,
+                  nanoseconds: slot.modifiedAtNanoseconds
+              )
         else { return .failure(.corruptSlot) }
         return .handle(
             VFSOpenHandle(
                 node: node,
                 mountIdentifier: mount,
-                access: access
+                access: access,
+                modifiedAt: modifiedAt
             )
         )
     }
@@ -266,6 +291,8 @@ struct VFSHandleTable {
         slots[index].nodeLocalValue = 0
         slots[index].mountIdentifierRaw = 0
         slots[index].accessRaw = 0
+        slots[index].modifiedAtSeconds = 0
+        slots[index].modifiedAtNanoseconds = 0
         if slots[index].generation == UInt32.max {
             // Permanently poison the slot instead of wrapping to generation 1;
             // wrapping would eventually revive an ancient handle token.

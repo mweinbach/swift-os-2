@@ -4,6 +4,7 @@ struct FileSystemSyscallTests {
         preservesTheVersionedLittleEndianABI()
         validatesWholeUserRangesBeforeCopying()
         crossesOpenPartialIOStatDirectoryAndClose()
+        advancesModificationTimeOnlyWhenFileBytesChange()
         enforcesHandleRightsAndDeviceCapabilities()
         rejectsInvalidPointersBeforeProviderMutation()
         boundsPerProcessHandlesAndRejectsStaleTokens()
@@ -13,7 +14,7 @@ struct FileSystemSyscallTests {
         rejectsUnauthorizedCrossMountAndInvalidMutationPaths()
         rejectsMalformedRequestsAndBackendResults()
         classifiesAArch64SVCFramesWithoutHijackingOtherCalls()
-        print("filesystem syscall host tests: 12 groups passed")
+        print("filesystem syscall host tests: 13 groups passed")
     }
 
     private static func preservesTheVersionedLittleEndianABI() {
@@ -443,6 +444,93 @@ struct FileSystemSyscallTests {
             expect(
                 loadByte(userBacking, at: resultOffset) == 0x5a,
                 "wrong process received result bytes"
+            )
+        }
+    }
+
+    private static func advancesModificationTimeOnlyWhenFileBytesChange() {
+        withHarness { service, memory, userBacking in
+            let handle = open(
+                path: "/Users/alice/file.txt",
+                access: .writeData.union(.readMetadata),
+                service: &service,
+                memory: memory,
+                userBacking: userBacking
+            )
+            store([0x61, 0x62], at: userBacking.advanced(by: dataOffset))
+            let request = makeRequest(
+                .write,
+                arguments: (handle, 0, dataAddress, 2, 0, 0)
+            )
+            expect(
+                perform(
+                    request,
+                    service: &service,
+                    memory: memory,
+                    userBacking: userBacking
+                ) == .success,
+                "timestamped changed write failed"
+            )
+            expect(
+                service.backend.lastWriteTimestamp?.nanoseconds == 124,
+                "changed write did not receive a kernel-generated timestamp"
+            )
+            expect(
+                perform(
+                    makeRequest(.stat, arguments: (handle, 0, 0, 0, 0, 0)),
+                    service: &service,
+                    memory: memory,
+                    userBacking: userBacking
+                ) == .success,
+                "stat after timestamped write failed"
+            )
+            expect(resultValue(userBacking, 9) == 124, "changed write mtime")
+
+            expect(
+                perform(
+                    request,
+                    service: &service,
+                    memory: memory,
+                    userBacking: userBacking
+                ) == .success,
+                "identical timestamped write failed"
+            )
+            expect(
+                perform(
+                    makeRequest(.stat, arguments: (handle, 0, 0, 0, 0, 0)),
+                    service: &service,
+                    memory: memory,
+                    userBacking: userBacking
+                ) == .success,
+                "stat after identical write failed"
+            )
+            expect(
+                resultValue(userBacking, 9) == 124,
+                "identical write advanced modification time"
+            )
+
+            store([0x63, 0x64], at: userBacking.advanced(by: dataOffset))
+            expect(
+                perform(
+                    request,
+                    service: &service,
+                    memory: memory,
+                    userBacking: userBacking
+                ) == .success,
+                "second changed timestamped write failed"
+            )
+            expect(
+                perform(
+                    makeRequest(.stat, arguments: (handle, 0, 0, 0, 0, 0)),
+                    service: &service,
+                    memory: memory,
+                    userBacking: userBacking
+                ) == .success,
+                "stat after second changed write failed"
+            )
+            expect(
+                resultValue(userBacking, 9) > 124,
+                "later changed write did not advance modification time"
             )
         }
     }
@@ -1287,6 +1375,9 @@ private struct FakeFileServiceBackend: VFSFileServiceBackend {
     private(set) var lastRenamedSource: String?
     private(set) var lastRenamedDestination: String?
     private(set) var lastMutationTimestamp: VFSTimestamp?
+    private(set) var lastWriteTimestamp: VFSTimestamp?
+    private var currentFileTimestamp: VFSTimestamp?
+    private var lastTimestampedWriteBytes: [UInt8]?
 
     init(
         malformedRead: Bool = false,
@@ -1475,6 +1566,24 @@ private struct FakeFileServiceBackend: VFSFileServiceBackend {
         return .transferred(byteCount: max(0, input.count - 1))
     }
 
+    mutating func write(
+        to handle: VFSOpenHandle,
+        at offset: UInt64,
+        from input: UnsafeRawBufferPointer,
+        modifiedAtIfChanged timestamp: VFSTimestamp
+    ) -> VFSDataIOResult {
+        lastWriteTimestamp = timestamp
+        let suppliedBytes = Array(input)
+        let result = write(to: handle, at: offset, from: input)
+        if case .transferred(let count) = result, count > 0 {
+            if suppliedBytes != lastTimestampedWriteBytes {
+                currentFileTimestamp = timestamp
+            }
+            lastTimestampedWriteBytes = suppliedBytes
+        }
+        return result
+    }
+
     mutating func readDirectory(
         from handle: VFSOpenHandle,
         after cookie: VFSDirectoryCookie,
@@ -1560,7 +1669,8 @@ private struct FakeFileServiceBackend: VFSFileServiceBackend {
             local: 10,
             kind: .regularFile,
             byteCount: 123,
-            access: .readData.union(.writeData).union(.readMetadata)
+            access: .readData.union(.writeData).union(.readMetadata),
+            timestamp: currentFileTimestamp
         )
     }
 
@@ -1963,9 +2073,10 @@ private func makeMetadata(
     local: UInt64,
     kind: VFSNodeKind,
     byteCount: UInt64,
-    access: VFSAccessRights
+    access: VFSAccessRights,
+    timestamp suppliedTimestamp: VFSTimestamp? = nil
 ) -> VFSNodeMetadata {
-    let timestamp = VFSTimestamp(
+    let timestamp = suppliedTimestamp ?? VFSTimestamp(
         secondsSinceUnixEpoch: 1_700_000_000,
         nanoseconds: 123
     )!

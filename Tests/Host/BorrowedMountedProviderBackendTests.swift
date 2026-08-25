@@ -207,6 +207,8 @@ private extension VFSMetadataResult {
 private final class BridgeMemoryBlockDevice: BlockDevice {
     let geometry: BlockDeviceGeometry
     var bytes: [UInt8]
+    private(set) var writeCallCount = 0
+    private(set) var synchronizeCallCount = 0
 
     init(blockCount: UInt64) {
         geometry = BlockDeviceGeometry(
@@ -245,10 +247,14 @@ private final class BridgeMemoryBlockDevice: BlockDevice {
             destination.baseAddress!.advanced(by: Int(logicalBlock) * 512)
                 .copyMemory(from: source, byteCount: 512)
         }
+        writeCallCount += 1
         return .success
     }
 
-    func synchronize() -> BlockDeviceIOResult { .success }
+    func synchronize() -> BlockDeviceIOResult {
+        synchronizeCallCount += 1
+        return .success
+    }
 }
 
 @main
@@ -760,6 +766,68 @@ struct BorrowedMountedProviderBackendTests {
                     }
                     expect(Array(output.prefix(count)) == payload,
                            "SwiftFS bridge round trip")
+
+                    let updated = Array("Persistent bridge".utf8)
+                    let changedTimestamp = VFSTimestamp(
+                        secondsSinceUnixEpoch: 4,
+                        nanoseconds: 7
+                    )!
+                    let writesBeforeChange = device.writeCallCount
+                    updated.withUnsafeBytes {
+                        expect(
+                            backend.write(
+                                to: handle,
+                                at: 0,
+                                from: $0,
+                                modifiedAtIfChanged: changedTimestamp
+                            ) == .transferred(byteCount: updated.count),
+                            "changed timestamp-aware provider write"
+                        )
+                    }
+                    expect(
+                        device.writeCallCount > writesBeforeChange,
+                        "changed timestamp-aware write did not persist"
+                    )
+                    guard case .metadata(let changedMetadata) = backend.metadata(
+                        for: handle
+                    ) else { fail("metadata after changed timestamp-aware write") }
+                    expect(
+                        changedMetadata.modifiedAt == changedTimestamp,
+                        "changed provider write did not advance modification time"
+                    )
+
+                    let writesBeforeIdentical = device.writeCallCount
+                    let barriersBeforeIdentical = device.synchronizeCallCount
+                    let ignoredTimestamp = VFSTimestamp(
+                        secondsSinceUnixEpoch: 9,
+                        nanoseconds: 8
+                    )!
+                    updated.withUnsafeBytes {
+                        expect(
+                            backend.write(
+                                to: handle,
+                                at: 0,
+                                from: $0,
+                                modifiedAtIfChanged: ignoredTimestamp
+                            ) == .transferred(byteCount: updated.count),
+                            "identical timestamp-aware provider write"
+                        )
+                    }
+                    expect(
+                        device.writeCallCount == writesBeforeIdentical,
+                        "identical timestamp-aware write touched persistent media"
+                    )
+                    expect(
+                        device.synchronizeCallCount == barriersBeforeIdentical,
+                        "identical timestamp-aware write issued a durability barrier"
+                    )
+                    guard case .metadata(let identicalMetadata) = backend.metadata(
+                        for: handle
+                    ) else { fail("metadata after identical timestamp-aware write") }
+                    expect(
+                        identicalMetadata.modifiedAt == changedTimestamp,
+                        "identical timestamp-aware write advanced modification time"
+                    )
 
                     let parentHandle = VFSOpenHandle(
                         node: alice,
