@@ -109,6 +109,8 @@ struct Capture {
         captureProtocols()
         checkpoint("usb\n")
         captureUSB()
+        checkpoint("boot\n")
+        captureBootEnvironment(ProbeMemory(map: EFIMemoryMap(bytes: memoryMap, descriptorSize: stride)))
         checkpoint("volumes\n")
         captureVolumes(copy: copyFirmware)
         if out.truncated { _ = sink.save("TRUNC.TXT", Bytes.view("CAPTURE.TXT is truncated\n")) }
@@ -323,13 +325,17 @@ struct Capture {
 
     mutating func writePath(_ handle: EFIHandle) {
         guard let path = system.handleProtocol(handle, .devicePath) else { return }
+        writePath(at: path, limit: 1024)
+    }
+
+    mutating func writePath(at path: UInt64, limit: UInt64) {
         out.text(" path=")
         var length: UInt64 = 0
-        while length < 1024 {
+        while length + 4 <= limit {
             let node = path + length
             let size = Int(EFI.u16(node + 2))
             let type = EFI.u8(node), sub = EFI.u8(node + 1)
-            if size < 4 || (type == 0x7f && sub == 0xff) { break }
+            if size < 4 || length + UInt64(size) > limit || (type == 0x7f && sub == 0xff) { break }
             // Blank device-unique identifiers: MAC, NVMe EUI-64, partition GUID.
             var hideFrom = 0, hideTo = 0
             if type == 3 && sub == 11 { hideFrom = 4; hideTo = 36 }
@@ -508,6 +514,7 @@ struct Capture {
                 out.blob("value", EFI.view(value, Int(length)))
             }
             out.byte(10)
+            if status == EFI.success && GUID.global.matches(guid) { captureBootEntry(name, value, Int(length)) }
         }
     }
 

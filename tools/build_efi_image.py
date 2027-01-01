@@ -52,7 +52,7 @@ class FAT32:
         count = max(1, -(-size // SECTOR))
         first = self.next
         if first + count > self.clusters + 2:
-            raise ValueError("contents exceed the 64 MiB image")
+            raise ValueError(f"contents exceed the {PART_SECTORS >> 11} MiB image")
         for c in range(first, first + count):
             self.fat[c] = c + 1
         self.fat[first + count - 1] = EOC
@@ -145,8 +145,9 @@ def read_tree(path: Path) -> dict:
     return {p.name: read_tree(p) if p.is_dir() else p.read_bytes() for p in path.iterdir()}
 
 
-def extract(image: Path, folder: str, dest: Path) -> None:
-    """Copy the files of one directory out of an image."""
+def extract(image: Path, folder: str, dest: Path, tree: bool = False) -> None:
+    """Copy the files of one directory out of an image. With `tree`, keep
+    long names and descend into subdirectories."""
     raw = image.read_bytes()
     vol = raw[PART_START * SECTOR:(PART_START + PART_SECTORS) * SECTOR]
     reserved, = struct.unpack_from("<H", vol, 14)
@@ -163,39 +164,60 @@ def extract(image: Path, folder: str, dest: Path) -> None:
         return bytes(out)
 
     def entries(c: int):
-        blob = chain(c)
+        blob, long = chain(c), ""
         for i in range(0, len(blob), 32):
             e = blob[i:i + 32]
             if e[0] == 0:
                 break
-            if e[0] == 0xE5 or e[11] == 0x0F or e[11] & 0x08:
+            if e[0] != 0xE5 and e[11] == 0x0F:
+                part = (e[1:11] + e[14:26] + e[28:32]).decode("utf-16-le", "replace")
+                long = part.split("\0")[0] + ("" if e[0] & 0x40 else long)
                 continue
-            base, ext = e[:8].decode("ascii").strip(), e[8:11].decode("ascii").strip()
+            if e[0] == 0xE5 or e[11] & 0x08:
+                long = ""
+                continue
+            base, ext = e[:8].decode("ascii", "replace").strip(), e[8:11].decode("ascii", "replace").strip()
             hi, = struct.unpack_from("<H", e, 20)
             lo, size = struct.unpack_from("<HI", e, 26)
-            yield (f"{base}.{ext}" if ext else base), e[11], (hi << 16) | lo, size
+            if tree:
+                base, ext = base.lower() if e[12] & 8 else base, ext.lower() if e[12] & 16 else ext
+            name = long if tree and long else (f"{base}.{ext}" if ext else base)
+            long = ""
+            yield name, e[11], (hi << 16) | lo, size
 
     dest.mkdir(parents=True, exist_ok=True)
     current = root
     for part in folder.upper().split("/"):
-        match = [c for name, attr, c, _ in entries(current) if name == part and attr & 0x10]
+        match = [c for name, attr, c, _ in entries(current) if name.upper() == part and attr & 0x10]
         if not match:
             raise SystemExit(f"{folder} not found in {image}")
         current = match[0]
-    for child, cattr, c, size in entries(current):
-        if not cattr & 0x10:
-            (dest / child).write_bytes(chain(c)[:size])
+    def copy(cluster: int, to: Path, depth: int) -> None:
+        to.mkdir(parents=True, exist_ok=True)
+        for child, cattr, c, size in entries(cluster):
+            if not cattr & 0x10:
+                (to / child).write_bytes(chain(c)[:size])
+            elif tree and child not in (".", "..") and depth < 16:
+                copy(c, to / child, depth + 1)
+
+    copy(current, dest, 0)
 
 
 def main() -> int:
+    global PART_SECTORS
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path, help="directory to place in the partition")
     parser.add_argument("output", type=Path)
     parser.add_argument("--extract", metavar="FOLDER",
                         help="instead, copy FOLDER from image SOURCE into directory OUTPUT")
+    parser.add_argument("--tree", action="store_true", help="with --extract, keep subdirectories and long names")
+    parser.add_argument("--size", type=int, default=64, metavar="MIB", help="partition size, 64 to 2048 MiB")
     args = parser.parse_args()
+    if not 64 <= args.size <= 2048:
+        parser.error("--size must be between 64 and 2048")
+    PART_SECTORS = args.size * 2048
     if args.extract:
-        extract(args.source, args.extract, args.output)
+        extract(args.source, args.extract, args.output, args.tree)
         return 0
     if args.output.exists() and not stat.S_ISREG(args.output.stat().st_mode):
         print("refusing to write to anything but a regular file", file=sys.stderr)

@@ -15,6 +15,7 @@ endif
 SWIFT_OBJECT := $(BUILD_DIR)/kernel.o
 BOOT_OBJECT := $(BUILD_DIR)/boot.o
 ID_OBJECT := $(BUILD_DIR)/identification.o
+HANDOFF_OBJECT := $(BUILD_DIR)/handoff.o
 USERLAND_INIT_RAW := $(BUILD_DIR)/userland-init.raw.o
 USERLAND_SVC_RAW := $(BUILD_DIR)/userland-svc.raw.o
 USERLAND_OBJECT := $(BUILD_DIR)/userland.o
@@ -99,6 +100,7 @@ $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR) $(MODULE_CACHE)
 
 include mk/modules.mk
+include mk/bringup.mk
 include mk/uefi.mk
 
 $(SWIFT_OBJECT): $(SWIFT_SOURCES) $(MODULE_OBJECTS) | $(BUILD_DIR)
@@ -110,11 +112,11 @@ $(BUILD_DIR)/dev/objects.txt: $(SWIFT_SOURCES) $(MODULE_OBJECTS) tools/build_ker
 		--flags="$(filter-out -module-name SwiftOSKernel,$(SWIFT_FLAGS))" \
 		--include $(MODULE_DIR) --external $(MODULE_OBJECTS)
 
-$(BUILD_DIR)/swiftos-dev.elf: $(BOOT_OBJECT) $(ID_OBJECT) $(BUILD_DIR)/dev/objects.txt \
+$(BUILD_DIR)/swiftos-dev.elf: $(BOOT_OBJECT) $(HANDOFF_OBJECT) $(ID_OBJECT) $(BUILD_DIR)/dev/objects.txt \
 		$(MODULE_OBJECTS) $(USERLAND_OBJECT) Kernel/linker.ld
 	$(LD_LLD) -flavor gnu -m aarch64elf -nostdlib -static \
 		--gc-sections --build-id=none -T Kernel/linker.ld \
-		-o $@ $(BOOT_OBJECT) $(ID_OBJECT) @$(BUILD_DIR)/dev/objects.txt \
+		-o $@ $(BOOT_OBJECT) $(HANDOFF_OBJECT) $(ID_OBJECT) @$(BUILD_DIR)/dev/objects.txt \
 		$(MODULE_OBJECTS) $(USERLAND_OBJECT)
 
 dev-build:
@@ -122,6 +124,13 @@ dev-build:
 
 $(ID_OBJECT): Kernel/Arch/AArch64/Identification.S | $(BUILD_DIR)
 	$(CLANG) --target=$(TARGET) -ffreestanding -fno-stack-protector -c $< -o $@
+
+$(HANDOFF_OBJECT): Kernel/Arch/AArch64/Handoff.S | $(BUILD_DIR)
+	$(CLANG) --target=$(TARGET) -ffreestanding -fno-stack-protector -c $< -o $@
+
+$(RPI5_BUILD_DIR)/handoff.o: Kernel/Arch/AArch64/Handoff.S | $(RPI5_BUILD_DIR)
+	$(CLANG) --target=$(TARGET) -DSWIFTOS_RPI5=1 \
+		-ffreestanding -fno-stack-protector -c $< -o $@
 
 $(BOOT_OBJECT): Kernel/Arch/AArch64/Boot.S | $(BUILD_DIR)
 	$(CLANG) --target=$(TARGET) -ffreestanding -fno-stack-protector -c $< -o $@
@@ -142,11 +151,11 @@ $(USERLAND_TEST_ELF): $(USERLAND_OBJECT) Tests/Toolchain/Userland.ld
 		--gc-sections --build-id=none -T Tests/Toolchain/Userland.ld \
 		-o $@ $(USERLAND_OBJECT)
 
-$(BUILD_DIR)/swiftos.elf: $(BOOT_OBJECT) $(ID_OBJECT) $(SWIFT_OBJECT) $(MODULE_OBJECTS) \
+$(BUILD_DIR)/swiftos.elf: $(BOOT_OBJECT) $(HANDOFF_OBJECT) $(ID_OBJECT) $(SWIFT_OBJECT) $(MODULE_OBJECTS) \
 		$(USERLAND_OBJECT) Kernel/linker.ld
 	$(LD_LLD) -flavor gnu -m aarch64elf -nostdlib -static \
 		--gc-sections --build-id=none -T Kernel/linker.ld \
-		-o $@ $(BOOT_OBJECT) $(ID_OBJECT) $(SWIFT_OBJECT) $(MODULE_OBJECTS) \
+		-o $@ $(BOOT_OBJECT) $(HANDOFF_OBJECT) $(ID_OBJECT) $(SWIFT_OBJECT) $(MODULE_OBJECTS) \
 		$(USERLAND_OBJECT)
 
 $(BUILD_DIR)/swiftos.bin $(BUILD_DIR)/swiftos-dev.bin: %.bin: %.elf
@@ -162,12 +171,12 @@ $(RPI5_BOOT_OBJECT): Kernel/Arch/AArch64/Boot.S | $(RPI5_BUILD_DIR)
 $(RPI5_HEADER_OBJECT): Boards/RaspberryPi5/ImageHeader.S | $(RPI5_BUILD_DIR)
 	$(CLANG) --target=$(TARGET) -ffreestanding -fno-stack-protector -c $< -o $@
 
-$(RPI5_KERNEL_ELF): $(RPI5_HEADER_OBJECT) $(RPI5_BOOT_OBJECT) \
+$(RPI5_KERNEL_ELF): $(RPI5_HEADER_OBJECT) $(RPI5_BOOT_OBJECT) $(RPI5_BUILD_DIR)/handoff.o \
 		$(ID_OBJECT) $(SWIFT_OBJECT) $(MODULE_OBJECTS) $(USERLAND_OBJECT) \
 		Boards/RaspberryPi5/linker.ld
 	$(LD_LLD) -flavor gnu -m aarch64elf -nostdlib -static \
 		--gc-sections --build-id=none -T Boards/RaspberryPi5/linker.ld \
-		-o $@ $(RPI5_HEADER_OBJECT) $(RPI5_BOOT_OBJECT) $(ID_OBJECT) \
+		-o $@ $(RPI5_HEADER_OBJECT) $(RPI5_BOOT_OBJECT) $(RPI5_BUILD_DIR)/handoff.o $(ID_OBJECT) \
 		$(SWIFT_OBJECT) $(MODULE_OBJECTS) $(USERLAND_OBJECT)
 
 $(RPI5_KERNEL_IMAGE): $(RPI5_KERNEL_ELF)
@@ -1865,7 +1874,7 @@ cpu-config-smoke: build
 	QEMU=$(QEMU) $(PYTHON) Tests/Smoke/smp_el0_smoke.py \
 		$(KERNEL_BIN) --gic-version 2 --cpus 8
 
-test: toolchain-check source-check host-test userland-test qemu-fdt-test rpi5-package-test inspect smoke monitor-smoke driver-core-smoke frame-smoke animation-smoke virtio-gpu-smoke virtio-net-smoke virtio-input-smoke virtio-block-swiftfs-smoke smp-el0-smoke cpu-config-smoke rpi5-inspect capture-tool-test uefi-smoke
+test: toolchain-check source-check host-test userland-test qemu-fdt-test rpi5-package-test inspect smoke monitor-smoke driver-core-smoke frame-smoke animation-smoke virtio-gpu-smoke virtio-net-smoke virtio-input-smoke virtio-block-swiftfs-smoke smp-el0-smoke cpu-config-smoke rpi5-inspect capture-tool-test uefi-smoke bootloader-smoke bringup-smoke
 
 clean:
 	rm -rf $(BUILD_DIR)

@@ -100,28 +100,36 @@ extension Probe {
 
     /// Starts the live Linux collector if the drive carries one. Returns
     /// only when Linux was skipped or failed to start.
-    func bootLive(family: SoCFamily, identity: SMBIOSIdentity?) {
-        guard let sink, let volume, volume.exists(Self.liveConfigPath), !wasChainloaded(),
+    func liveConfig(family: SoCFamily, identity: SMBIOSIdentity?) -> LiveConfig? {
+        guard let volume, volume.exists(Self.liveConfigPath),
               let configBuffer = system.allocate(64 << 10),
-              let size = volume.read(Self.liveConfigPath, into: configBuffer),
+              let size = volume.read(Self.liveConfigPath, into: configBuffer)
+        else { return nil }
+        return LiveConfig(UnsafeRawBufferPointer(start: configBuffer.baseAddress, count: size),
+                          family: family, identity: identity)
+    }
+
+    /// `link` starts the USB link instead of a capture. `chosen` means the
+    /// boot menu already asked, so the countdown is skipped.
+    func bootLive(family: SoCFamily, identity: SMBIOSIdentity?, link: Bool = false, chosen: Bool = false) {
+        guard sink != nil || link, !wasChainloaded(),
+              let config = liveConfig(family: family, identity: identity),
               let lineBuffer = system.allocate(2048)
         else { return }
-        let config = LiveConfig(UnsafeRawBufferPointer(start: configBuffer.baseAddress, count: size),
-                                family: family, identity: identity)
         var log = TextWriter(storage: lineBuffer)
         var tree = config.tree
 
         if tree.count == 0 && !config.allowACPI {
             say("\nNo device tree matches this machine, so live capture was skipped.\n")
             say("Prepare the drive again with --board or --dtb to choose one.\n")
-            _ = sink.save("LIVE.TXT", Bytes.view("skipped: no matching device tree\n"))
+            _ = sink?.save("LIVE.TXT", Bytes.view("skipped: no matching device tree\n"))
             return
         }
 
-        say("\nStarting live Linux capture")
+        say(link ? "\nStarting the USB link" : "\nStarting live Linux capture")
         if tree.count > 0 { say(" with "); say(tree) } else { say(" using firmware tables") }
         say(".\n")
-        if config.wait {
+        if config.wait && !chosen {
             say("Enter: start now   A: start without a device tree   S: skip\n")
             while system.readKey() != nil {}
             var waited = 0
@@ -129,7 +137,7 @@ extension Probe {
                 if let key = system.readKey() {
                     switch key | 0x20 {
                     case 0x73:
-                        _ = sink.save("LIVE.TXT", Bytes.view("skipped by user\n"))
+                        _ = sink?.save("LIVE.TXT", Bytes.view("skipped by user\n"))
                         return
                     case 0x61:
                         tree = LiveConfig.none
@@ -147,25 +155,26 @@ extension Probe {
         if tree.count > 0 {
             guard let address = loadTree(tree) else {
                 say("Could not load the device tree.\n")
-                _ = sink.save("LIVE.TXT", Bytes.view("failed: device tree unreadable\n"))
+                _ = sink?.save("LIVE.TXT", Bytes.view("failed: device tree unreadable\n"))
                 return
             }
             var guid = GUID.deviceTree
             let status = withOut(&guid) { system.service(21, Fn1.self)($0, address) }
             guard status == EFI.success else {
                 say("Firmware refused the device tree.\n")
-                _ = sink.save("LIVE.TXT", Bytes.view("failed: device tree refused\n"))
+                _ = sink?.save("LIVE.TXT", Bytes.view("failed: device tree refused\n"))
                 return
             }
             installed = address
         }
 
         log.text("started tree="); log.raw(tree); log.byte(10)
-        _ = sink.save("LIVE.TXT", log.written)
+        _ = sink?.save("LIVE.TXT", log.written)
 
         log = TextWriter(storage: lineBuffer)
         log.text("initrd=\\SWIFTOS\\LIVE\\INITRD.IMG swiftos.run=")
-        CaptureSink.writeRun(sink.run, to: &log)
+        if let sink { CaptureSink.writeRun(sink.run, to: &log) } else { log.text("none") }
+        if link { log.text(" swiftos.mode=link") }
         log.byte(32)
         log.raw(config.cmdline)
         let status = startImage("\\SWIFTOS\\LIVE\\VMLINUZ.EFI", options: log.written)
@@ -176,13 +185,20 @@ extension Probe {
         }
         log = TextWriter(storage: lineBuffer)
         log.text("failed: kernel returned "); log.hex(status); log.byte(10)
-        _ = sink.save("LIVE.TXT", log.written)
+        _ = sink?.save("LIVE.TXT", log.written)
         say(log.written)
     }
 
     /// True when another copy of the probe started this one.
     func wasChainloaded() -> Bool {
         guard let image = system.handleProtocol(system.image, .loadedImage) else { return false }
+        // The boot menu may start another copy of this program from a slot.
+        let parent = EFI.u64(image + 8)
+        if parent != 0, let outer = system.handleProtocol(parent, .loadedImage) {
+            let a = EFI.u64(image + 64), b = EFI.u64(outer + 64), n = EFI.u64(image + 72)
+            if a != 0, b != 0, a != b, n > 0x2000, n == EFI.u64(outer + 72),
+               Bytes.equal(EFI.view(a + 0x1000, 256), EFI.view(b + 0x1000, 256)) { return true }
+        }
         let size = Int(EFI.u32(image + 48)), options = EFI.u64(image + 56)
         let marker = Bytes.view("initrd=\\SWIFTOS")
         guard options != 0, size >= marker.count * 2 else { return false }
@@ -213,6 +229,13 @@ extension Probe {
     /// Loads an EFI image from the boot volume by device path, so that the
     /// image can find files on the same volume.
     func startImage(_ file: StaticString, options: UnsafeRawBufferPointer) -> EFIStatus {
+        startImage(Bytes.view(file), options: options)
+    }
+
+    /// With `source`, firmware runs those bytes and uses `name` only to
+    /// tell the image which volume it came from.
+    func startImage(_ name: UnsafeRawBufferPointer, options: UnsafeRawBufferPointer,
+                    source: UnsafeRawBufferPointer = LiveConfig.none) -> EFIStatus {
         let notFound: EFIStatus = 0x8000_0000_0000_000e
         guard let base = system.handleProtocol(system.bootDevice, .devicePath) else { return notFound }
         var length = 0
@@ -223,7 +246,6 @@ extension Probe {
             if EFI.u8(node) == 0x7f && EFI.u8(node + 1) == 0xff { break }
             length += size
         }
-        let name = Bytes.view(file)
         let nodeSize = 4 + (name.count + 1) * 2
         guard let path = system.allocate(length + nodeSize + 4),
               let wide = system.allocate((options.count + 1) * 2)
@@ -239,13 +261,16 @@ extension Probe {
 
         var handle: UInt64 = 0
         let loaded = withOut(&handle) {
-            system.service(22, Fn5.self)(0, system.image, EFI.address(path.baseAddress), 0, 0, $0)
+            system.service(22, Fn5.self)(0, system.image, EFI.address(path.baseAddress),
+                                         EFI.address(source.baseAddress), UInt64(source.count), $0)
         }
         guard loaded == EFI.success, let image = system.handleProtocol(handle, .loadedImage) else {
             return loaded == EFI.success ? notFound : loaded
         }
-        EFI.store32(image + 48, UInt32((options.count + 1) * 2))
-        EFI.store64(image + 56, EFI.address(wide.baseAddress))
+        if options.count > 0 || source.count == 0 {
+            EFI.store32(image + 48, UInt32((options.count + 1) * 2))
+            EFI.store64(image + 56, EFI.address(wide.baseAddress))
+        }
         return system.service(23, Fn2.self)(handle, 0, 0)
     }
 }

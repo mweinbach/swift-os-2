@@ -397,7 +397,7 @@ struct DriverCoreTests {
         check(g.needsReseed && g.nextUInt64() == nil)
 
         var biased = EntropyHealthMonitor()
-        let pattern = (0..<512).map { UInt8($0 % 4 == 0 ? 9 : ($0 % 200) + 10) }
+        let pattern: [UInt8] = (0..<512).map { (i: Int) -> UInt8 in i % 4 == 0 ? 9 : UInt8(i % 200 + 10) }
         check(!withBytes(pattern) { biased.observe($0) })
 
         let conduit = FakeConduit { args in

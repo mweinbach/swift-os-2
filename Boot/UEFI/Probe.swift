@@ -81,7 +81,7 @@ struct EFIRandom: EntropySource {
 struct Probe {
     let system: EFISystem
     let volume: EFIVolume?
-    let sink: CaptureSink?
+    var sink: CaptureSink?
     var saving: Bool { sink != nil }
     var rawMap = UnsafeRawBufferPointer(start: nil, count: 0)
     var mapStride = 0
@@ -93,6 +93,9 @@ struct Probe {
     var saved = 0
     var saveFailures = 0
     var shown = 0
+    let report: UnsafeMutableRawBufferPointer
+    let records: UnsafeMutableBufferPointer<DeviceRecord>
+    let managed: Bool
 
     init?(system: EFISystem) {
         guard let report = system.allocate(512 << 10),
@@ -102,10 +105,13 @@ struct Probe {
         else { return nil }
         self.system = system
         self.console = console
+        self.report = report
+        self.records = records
         out = TextWriter(storage: report)
         registry = DeviceRegistry(storage: records)
         volume = EFIVolume(system: system)
-        if let volume, volume.exists("\\SWIFTOS") { sink = CaptureSink(volume: volume) } else { sink = nil }
+        managed = volume?.exists(BootLoader.menuPath) == true
+        if let volume, !managed, volume.exists("\\SWIFTOS") { sink = CaptureSink(volume: volume) } else { sink = nil }
         memory = ProbeMemory(map: nil)
         if let (size, stride) = system.memoryMap(into: mapBuffer) {
             rawMap = UnsafeRawBufferPointer(start: mapBuffer.baseAddress, count: size)
@@ -130,6 +136,39 @@ struct Probe {
     mutating func run() {
         system.disableWatchdog()
         system.clearScreen()
+        if managed, let volume {
+            if wasChainloaded() {
+                sink = CaptureSink(volume: volume)
+            } else {
+                var board = KnownBoard.unknown
+                var family = SoCFamily.unknown
+                reportSMBIOS(&board, &family)
+                if let root = acpiRoot() {
+                    let s = ACPIPlatformSummary(root: root)
+                    if family == .unknown || (family == .qualcommGeneric && s.vendor == .qualcomm) { family = s.family }
+                }
+                out = TextWriter(storage: report)
+                guard var loader = BootLoader(probe: self, volume: volume, family: family) else { return }
+                loader.run(&self)
+                return
+            }
+        }
+        let detected = capture()
+        if saving { bootLive(family: detected, identity: identity) }
+        finish()
+    }
+
+    /// Runs one capture from the boot menu.
+    mutating func captureOnce() {
+        guard let volume else { return }
+        out = TextWriter(storage: report)
+        registry = DeviceRegistry(storage: records)
+        shown = 0; saved = 0; saveFailures = 0
+        sink = CaptureSink(volume: volume)
+        _ = capture()
+    }
+
+    mutating func capture() -> SoCFamily {
         out.line("SWIFTOS:UEFI_PROBE")
         reportFirmware()
         reportProcessor()
@@ -206,8 +245,7 @@ struct Probe {
             flush()
             say("report not saved: no writable \\SWIFTOS directory on the boot volume\n")
         }
-        if saving { bootLive(family: detected, identity: identity) }
-        finish()
+        return detected
     }
 
     struct LineBuffer {

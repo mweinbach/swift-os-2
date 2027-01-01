@@ -3,20 +3,22 @@
 
 MODULE_DIR := $(BUILD_DIR)/modules
 HOST_MODULE_DIR := $(BUILD_DIR)/host-modules
+# Host builds need the compiler that matches the host SDK.
+HOST_SWIFTC ?= $(if $(shell command -v xcrun),$(MACOS_SWIFTC),$(SWIFTC))
 MODULE_FLAGS := $(filter-out -module-name SwiftOSKernel,$(SWIFT_FLAGS)) \
 	-warnings-as-errors -I $(MODULE_DIR)
 
 DRIVER_CORE_SOURCES := $(sort $(wildcard Modules/DriverCore/*.swift))
 FIRMWARE_SOURCES := $(sort $(wildcard Modules/Firmware/*.swift))
+BOOT_CORE_SOURCES := $(sort $(wildcard Modules/BootCore/*.swift))
 MODULE_OBJECTS := $(MODULE_DIR)/SwiftOSDriverCore.o $(MODULE_DIR)/SwiftOSFirmware.o
 HOST_MODULE_LIBS := $(HOST_MODULE_DIR)/libSwiftOSFirmware.a \
 	$(HOST_MODULE_DIR)/libSwiftOSDriverCore.a
 
 .PHONY: modules host-modules driver-core-host-test firmware-host-test \
-	kernel-driver-adapter-host-test module-host-test
+	kernel-driver-adapter-host-test boot-core-host-test module-host-test
 
 modules: $(MODULE_OBJECTS)
-host-modules: $(HOST_MODULE_LIBS)
 
 define guest_module
 	@mkdir -p $(MODULE_DIR)
@@ -27,7 +29,7 @@ endef
 
 define host_module
 	@mkdir -p $(HOST_MODULE_DIR) $(BUILD_DIR)/host-module-cache
-	$(SWIFTC) -parse-as-library -warnings-as-errors -wmo -O \
+	$(HOST_SWIFTC) -parse-as-library -warnings-as-errors -wmo -O \
 		-module-cache-path $(BUILD_DIR)/host-module-cache \
 		-I $(HOST_MODULE_DIR) -module-name $(1) \
 		-emit-module -emit-module-path $(HOST_MODULE_DIR)/$(1).swiftmodule \
@@ -46,8 +48,20 @@ $(HOST_MODULE_DIR)/libSwiftOSDriverCore.a: $(DRIVER_CORE_SOURCES) mk/modules.mk 
 $(HOST_MODULE_DIR)/libSwiftOSFirmware.a: $(FIRMWARE_SOURCES) $(HOST_MODULE_DIR)/libSwiftOSDriverCore.a
 	$(call host_module,SwiftOSFirmware,$(FIRMWARE_SOURCES))
 
+# Bootloader policy and the link protocol. The kernel does not link this.
+BOOT_CORE_OBJECT := $(MODULE_DIR)/SwiftOSBootCore.o
+HOST_BOOT_CORE_LIB := $(HOST_MODULE_DIR)/libSwiftOSBootCore.a
+# Built before the parallel host tests, which would otherwise race on it.
+host-modules: $(HOST_MODULE_LIBS) $(HOST_BOOT_CORE_LIB)
+
+$(BOOT_CORE_OBJECT): $(BOOT_CORE_SOURCES) $(MODULE_DIR)/SwiftOSDriverCore.o
+	$(call guest_module,SwiftOSBootCore,$(BOOT_CORE_SOURCES))
+
+$(HOST_BOOT_CORE_LIB): $(BOOT_CORE_SOURCES) $(HOST_MODULE_DIR)/libSwiftOSDriverCore.a
+	$(call host_module,SwiftOSBootCore,$(BOOT_CORE_SOURCES))
+
 define host_module_test
-	$(SWIFTC) -parse-as-library -warnings-as-errors \
+	$(HOST_SWIFTC) -parse-as-library -warnings-as-errors \
 		-module-cache-path $(BUILD_DIR)/host-module-cache \
 		-I $(HOST_MODULE_DIR) Tests/Modules/TestSupport.swift $(1) \
 		$(HOST_MODULE_LIBS) -o $(BUILD_DIR)/$(2)
@@ -67,10 +81,18 @@ kernel-driver-adapter-host-test: $(HOST_MODULE_LIBS)
 		Kernel/Drivers/Security/VirtIOEntropyDevice.swift \
 		Tests/Modules/KernelDriverAdapterTests.swift,kernel-driver-adapter-host-tests)
 
-module-host-test: driver-core-host-test firmware-host-test kernel-driver-adapter-host-test
+boot-core-host-test: $(HOST_BOOT_CORE_LIB)
+	$(HOST_SWIFTC) -parse-as-library -warnings-as-errors \
+		-module-cache-path $(BUILD_DIR)/host-module-cache \
+		-I $(HOST_MODULE_DIR) Tests/Modules/TestSupport.swift Tests/Modules/BootCoreTests.swift \
+		$(HOST_BOOT_CORE_LIB) $(HOST_MODULE_DIR)/libSwiftOSDriverCore.a -o $(BUILD_DIR)/boot-core-host-tests
+	$(BUILD_DIR)/boot-core-host-tests
+
+module-host-test: driver-core-host-test firmware-host-test kernel-driver-adapter-host-test \
+	boot-core-host-test
 
 $(BUILD_DIR)/swiftos-inventory: tools/Inventory/main.swift $(HOST_MODULE_LIBS)
-	$(SWIFTC) -warnings-as-errors -module-cache-path $(BUILD_DIR)/host-module-cache \
+	$(HOST_SWIFTC) -warnings-as-errors -module-cache-path $(BUILD_DIR)/host-module-cache \
 		-I $(HOST_MODULE_DIR) tools/Inventory/main.swift $(HOST_MODULE_LIBS) -o $@
 
 .PHONY: inventory

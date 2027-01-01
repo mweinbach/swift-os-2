@@ -9,9 +9,13 @@ import re
 import shutil
 import struct
 import subprocess
+import sys
+import uuid
 from urllib.parse import unquote
 
 import aml
+import bringup
+import soc
 
 u16, u32, u64 = aml.u16, aml.u32, aml.u64
 
@@ -79,6 +83,11 @@ def device_path(hexdata):
             parts.append(f"eMMC({d[4]})")
         elif (t, s) == (4, 1) and n >= 42:
             parts.append(f"HD({u32(d, 4)},start={u64(d, 8)},sectors={u64(d, 16)})")
+        elif (t, s) == (3, 14) and n >= 19:
+            parts.append(f"Uart({u64(d, 8)},{d[16]})")
+        elif (t, s) in ((1, 4), (3, 10), (4, 3), (4, 6), (4, 7)) and n >= 20:
+            kind = {(1, 4): "VenHw", (3, 10): "VenMsg", (4, 3): "VenMedia", (4, 6): "FvFile", (4, 7): "Fv"}[t, s]
+            parts.append(f"{kind}({uuid.UUID(bytes_le=d[4:20])})")
         elif (t, s) == (4, 4):
             parts.append(d[4:].decode("utf-16-le", "replace").rstrip("\0"))
         else:
@@ -690,6 +699,13 @@ def decode(folder: Path, inventory: Path | None = None, dtb: Path | None = None)
     section("Firmware files", lines)
 
     live_summary(folder, out, data, section)
+    section("Bootloader and USB-C", bringup.build(folder, out, rec, facts, tables, devices,
+                                                  trees or ([dtb] if dtb else []), sys.modules[__name__]))
+    try:
+        section("SoC survey", soc.build(folder, out, facts, trees or ([dtb] if dtb else []), sys.modules[__name__]))
+    except (ValueError, IndexError, KeyError, TypeError, struct.error) as e:
+        # The survey is a convenience; the capture itself must still decode.
+        section("SoC survey", [f"- could not build the survey: {type(e).__name__}: {e}"])
 
     (out / "capture.json").write_text(json.dumps(data, indent=1))
     (out / "SUMMARY.md").write_text("\n".join(summary) + "\n")

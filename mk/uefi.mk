@@ -20,7 +20,7 @@ UEFI_FIRMWARE ?= $(firstword $(wildcard \
 
 uefi-probe: uefi-stage
 
-$(UEFI_DIR)/probe.o: $(UEFI_SOURCES) $(MODULE_OBJECTS) mk/uefi.mk
+$(UEFI_DIR)/probe.o: $(UEFI_SOURCES) $(MODULE_OBJECTS) $(BOOT_CORE_OBJECT) mk/uefi.mk
 	@mkdir -p $(UEFI_DIR)
 	$(SWIFTC) $(MODULE_FLAGS) -module-name SwiftOSUEFIProbe \
 		-emit-object $(UEFI_SOURCES) -o $@
@@ -30,11 +30,11 @@ $(UEFI_DIR)/entry.o: Boot/UEFI/Entry.S | $(BUILD_DIR)
 	$(CLANG) --target=$(TARGET) -ffreestanding -c $< -o $@
 
 $(UEFI_DIR)/probe.elf: $(UEFI_DIR)/probe.o $(UEFI_DIR)/entry.o $(ID_OBJECT) \
-		$(MODULE_OBJECTS) Boot/UEFI/linker.ld
+		$(MODULE_OBJECTS) $(BOOT_CORE_OBJECT) Boot/UEFI/linker.ld
 	$(LD_LLD) -flavor gnu -m aarch64elf -nostdlib -static --gc-sections \
 		--build-id=none --emit-relocs -z max-page-size=4096 \
 		-T Boot/UEFI/linker.ld -o $@ \
-		$(UEFI_DIR)/entry.o $(UEFI_DIR)/probe.o $(ID_OBJECT) $(MODULE_OBJECTS)
+		$(UEFI_DIR)/entry.o $(UEFI_DIR)/probe.o $(ID_OBJECT) $(MODULE_OBJECTS) $(BOOT_CORE_OBJECT)
 
 $(UEFI_DIR)/probe.efi: $(UEFI_DIR)/probe.elf tools/elf_to_efi.py
 	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) tools/elf_to_efi.py $< $@
@@ -94,3 +94,33 @@ live-capture-smoke: $(UEFI_DIR)/probe.efi live-helper inventory
 	@test -n "$(UEFI_FIRMWARE)" || \
 		(echo "UEFI_FIRMWARE must name an AArch64 EDK2 firmware image" >&2; exit 2)
 	QEMU=$(QEMU) $(PYTHON) Tests/Smoke/live_capture_smoke.py --firmware "$(UEFI_FIRMWARE)"
+
+# Link daemon used inside the live system.
+LINKD_SOURCES := Boot/Live/Linkd.swift Boot/Live/LinkSys.swift
+live-helper: $(LIVE_DIR)/linkd
+
+$(LIVE_DIR)/linkd.o: $(LINKD_SOURCES) $(MODULE_OBJECTS) $(BOOT_CORE_OBJECT)
+	@mkdir -p $(LIVE_DIR)
+	$(SWIFTC) $(MODULE_FLAGS) -module-name SwiftOSLinkd -emit-object \
+		$(LINKD_SOURCES) Kernel/Runtime/Memory.swift -o $@
+
+$(LIVE_DIR)/link-start.o: Boot/Live/LinkStart.S
+	@mkdir -p $(LIVE_DIR)
+	$(CLANG) --target=$(TARGET) -ffreestanding -c $< -o $@
+
+$(LIVE_DIR)/linkd: $(LIVE_DIR)/linkd.o $(LIVE_DIR)/link-start.o
+	$(LD_LLD) -flavor gnu -m aarch64elf -nostdlib -static --gc-sections \
+		--build-id=none -z max-page-size=65536 -e _start -o $@ $^ \
+		$(BOOT_CORE_OBJECT) $(MODULE_DIR)/SwiftOSDriverCore.o
+
+.PHONY: bootloader-smoke link-smoke
+bootloader-smoke: $(UEFI_DIR)/probe.efi
+	@test -n "$(UEFI_FIRMWARE)" || \
+		(echo "UEFI_FIRMWARE must name an AArch64 EDK2 firmware image" >&2; exit 2)
+	QEMU=$(QEMU) $(PYTHON) Tests/Smoke/bootloader_smoke.py $(UEFI_DIR)/probe.efi --firmware "$(UEFI_FIRMWARE)"
+
+# Like live-capture-smoke, this needs the downloaded kernel.
+link-smoke: $(UEFI_DIR)/probe.efi $(KERNEL_IMAGE) live-helper inventory
+	@test -n "$(UEFI_FIRMWARE)" || \
+		(echo "UEFI_FIRMWARE must name an AArch64 EDK2 firmware image" >&2; exit 2)
+	QEMU=$(QEMU) $(PYTHON) Tests/Smoke/link_smoke.py --firmware "$(UEFI_FIRMWARE)"

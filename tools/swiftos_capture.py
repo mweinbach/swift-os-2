@@ -3,7 +3,8 @@
 it, then bring the results back and decode them.
 
     swiftos_capture.py prepare [DRIVE]   copy the boot probe and collectors
-    swiftos_capture.py prepare --live    also boot a small Linux for live data
+    swiftos_capture.py prepare --live    also boot a small Linux for live data,
+                                         with a boot menu and a USB-C link
     swiftos_capture.py collect [DRIVE]   copy captures off the drive and decode
     swiftos_capture.py decode DIR        decode one capture directory
     swiftos_capture.py list              show candidate drives
@@ -31,15 +32,17 @@ sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
 HERE = ROOT / "tools" / "capture"
 sys.path.insert(0, str(HERE))
+import bootcfg  # noqa: E402
 import decode  # noqa: E402
 import live  # noqa: E402
 
 PROBE = ROOT / ".build" / "uefi" / "probe.efi"
 INVENTORY = ROOT / ".build" / "swiftos-inventory"
 HELPER = ROOT / ".build" / "live" / "hwprobe"
+LINKD = ROOT / ".build" / "live" / "linkd"
 CACHE = ROOT / ".build" / "live" / "cache"
 MARKER = "CAPTURE.ID"
-RUN = re.compile(r"^(RUN|WIN|LINUX)\d{3}$", re.I)
+RUN = re.compile(r"^(RUN|WIN|LINUX|LINK)\d{3}$", re.I)
 FAT = {"vfat", "msdos"}
 
 LAUNCHER = """@echo off
@@ -60,6 +63,11 @@ README = """SwiftOS hardware capture drive
 If this drive was prepared with --live, a small Linux system starts next,
 records live pin, clock, and power state into SWIFTOS\\LINUXnnn, copies
 firmware from unencrypted internal disks, and powers off.
+
+If a boot menu appears, the marked entry starts after a few seconds.
+Press L there for the USB link, then connect another computer over USB-C
+and run on it:  python3 tools/swiftos_link.py info
+That session leaves its log in SWIFTOS\\LINKnnn.
 
 Firmware for Wi-Fi, audio, and the battery lives inside Windows, which the
 boot probe cannot read. To copy it, start Windows and double-click
@@ -223,8 +231,19 @@ def flag(base: Path, name: str, on: bool):
 
 
 def prepare(args):
-    if not args.live and (args.board or args.display or args.i2c_scan or args.kernel_args or args.kernel_deb):
+    if not args.live and (args.board or args.display or args.i2c_scan or args.kernel_args or args.kernel_deb
+                          or args.link or args.link_wait is not None or args.default == "link"):
         args.live = True
+    link = args.live and args.link is not False
+    if args.default == "link" and not link:
+        raise Fail("--default link needs the USB link")
+    link_settings = bootcfg.parse_settings(args.link_cfg)
+    if args.link_wait is not None:
+        link_settings["wait"] = str(args.link_wait)
+    for k, v in link_settings.items():
+        if not re.fullmatch(bootcfg.LINK_KEYS.get(k, r"(?!)"), v):
+            raise Fail(f"invalid link setting {k}={v}; known: {', '.join(bootcfg.LINK_KEYS)}")
+    custom = bootcfg.Payload.from_args(args.payload, args) if args.payload else None
     drive = choose(args.drive)
     info = filesystem(drive)
     if info:
@@ -267,19 +286,37 @@ def prepare(args):
     payload = None
     if args.live:
         helper = build("live-helper", HELPER, args.no_build)
+        if link and not LINKD.exists():
+            if args.link:
+                raise Fail("the link daemon is not built; run `make live-helper`")
+            print("warning: the link daemon is not built, so the USB link is left out", file=sys.stderr)
+            link = False
         try:
             payload = live.build(CACHE, helper, secrets.token_hex(8), board=args.board,
                                  dtb=Path(args.dtb) if args.dtb else None, display=args.display,
                                  extra=args.kernel_args, options=["i2cscan"] if args.i2c_scan else (),
-                                 packages=args.kernel_deb)
+                                 packages=args.kernel_deb, linkd=LINKD if link else None)
         except live.LiveError as e:
             raise Fail(str(e)) from e
         need = sum(map(len, payload.values())) + (32 << 20)
         if shutil.disk_usage(drive).free < need:
             raise Fail(f"{drive} needs {need >> 20} MiB free for the live system")
 
+    boot = child(base, "BOOT")
+    menu = link or args.menu or args.serial_link or custom is not None or args.default or child(boot, "MENU.CFG").exists()
+    previous = None
     if loader.exists() and not ours:
-        os.replace(loader, loader.with_name("BOOTAA64.BAK"))
+        backup = loader.with_name("BOOTAA64.BAK")
+        n = 1
+        while backup.exists() and backup.read_bytes() != loader.read_bytes():
+            n += 1
+            backup = loader.with_name(f"BOOTAA64.{n}.BAK")
+        if menu:
+            try:
+                previous = bootcfg.Payload(loader.read_bytes(), "Previous boot loader")
+            except bootcfg.ConfigError:
+                pass
+        os.replace(loader, backup)
     put(image, loader)
     put(f"swiftos-capture {hashlib.sha256(image).hexdigest()}\n".encode(), child(base, MARKER))
     for name in ("collect-linux.sh", "collect-windows.ps1"):
@@ -297,16 +334,45 @@ def prepare(args):
     flag(base, "NOFW", args.no_firmware)
     flag(base, "POWEROFF", args.poweroff)
     flag(base, "BASIC", args.basic)
+    if menu:
+        setup_boot(args, boot, link, link_settings, custom, previous)
 
     print(f"\n{drive} is ready. Eject it and boot the target machine from it.")
     if payload:
         print("After the firmware capture, Linux starts, records live data, and powers the machine off.")
+        if link:
+            print("Connect a USB-C cable to this computer during the wait that follows, or press L in the boot menu,")
+            print("then run: python3 tools/swiftos_link.py info")
     else:
         print("Add --live to also record live pin and power state in the same boot.")
     print("Save the BitLocker recovery key first and turn off Secure Boot.")
     print("Afterwards, plug the drive back in and run: python3 tools/swiftos_capture.py collect")
     if shutil.disk_usage(drive).free < 1 << 30 and not args.no_firmware:
         print("Note: less than 1 GiB is free, which may not hold all firmware files.")
+
+
+def setup_boot(args, boot, link, link_settings, custom, previous):
+    boot.mkdir(parents=True, exist_ok=True)
+    default = args.default
+    if not default and not child(boot, "MENU.CFG").exists():
+        default = "capture" if args.live else "probe"
+    bootcfg.write_menu(boot, default, args.menu_timeout, True if args.serial_link else None)
+    if link or args.serial_link:
+        bootcfg.pair(boot)
+        bootcfg.write_link_config(boot, link_settings)
+    elif args.live:
+        child(boot, "LINK.KEY").unlink(missing_ok=True)
+    state = bootcfg.read_state(boot)
+    if previous:
+        slot = bootcfg.install(boot, previous)
+        print(f"kept the previous boot loader in slot {slot}")
+    if custom:
+        slot = bootcfg.install(boot, custom, args.slot)
+        state = bootcfg.read_state(boot)
+        # Installed by hand from this computer, so it counts as confirmed.
+        state["active"] = slot
+        bootcfg.write_state(boot, state)
+        print(f"installed {custom.settings['name']} ({custom.kind}) in slot {slot}")
 
 
 # ----------------------------------------------------------------- collect
@@ -399,11 +465,22 @@ def main(argv=None):
     g.add_argument("--i2c-scan", action="store_true", help="probe every I2C address for devices")
     g.add_argument("--kernel-args", default="", metavar="ARGS", help="extra kernel arguments")
     g.add_argument("--kernel-deb", nargs="+", metavar="DEB", help="use these kernel packages instead of downloading")
+    g = p.add_argument_group("boot menu and USB link")
+    g.add_argument("--link", action=argparse.BooleanOptionalAction, default=None,
+                   help="serve the USB-C link from the live system (default with --live)")
+    g.add_argument("--link-wait", type=int, metavar="SECONDS", help="how long to wait for a connection after capture")
+    g.add_argument("--link-cfg", action="append", metavar="KEY=VALUE", help="link setting, such as role=device")
+    g.add_argument("--menu", action="store_true", help="show the boot menu even without --live")
+    g.add_argument("--default", choices=bootcfg.DEFAULTS, help="entry the boot menu starts")
+    g.add_argument("--menu-timeout", type=int, metavar="SECONDS")
+    g.add_argument("--serial-link", action="store_true", help="also serve the link on the firmware serial port")
+    g.add_argument("--slot", choices=("a", "b"), help="slot for --payload")
+    bootcfg.add_payload_args(p, "payload-")
     p.add_argument("--no-firmware", action="store_true", help="do not copy firmware binaries")
     p.add_argument("--poweroff", action="store_true", help="power off automatically when done")
     p.add_argument("--basic", action="store_true", help="save only the summary and ACPI tables")
     p.add_argument("--probe", help="use a prebuilt EFI probe")
-    p.add_argument("--replace-loader", action="store_true", help="back up and replace a foreign boot loader")
+    p.add_argument("--replace-loader", action="store_true", help="back up and replace a foreign boot loader; the boot menu keeps it in a slot")
     p.add_argument("--force", action="store_true", help="allow a directory that is not a removable drive")
     p.add_argument("-y", "--yes", action="store_true")
     p.set_defaults(fn=prepare)
@@ -422,7 +499,7 @@ def main(argv=None):
     args = ap.parse_args(argv)
     try:
         args.fn(args)
-    except (Fail, OSError) as e:
+    except (Fail, OSError, bootcfg.ConfigError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
     return 0

@@ -134,7 +134,10 @@ def main() -> int:
                r"^block .* boot=1 ", r"^var .* name=BootCurrent .* value=",
                r"^protocol guid=964e5b22-6459-11d2-8e39-00a0c969723b ",
                r"^usb device=1201.* product=QEMU%20USB%20Keyboard hid=0501",
-               r"^file .* path=/efi/oem/adsp.mbn firmware=1 saved=FW0.BIN$")
+               r"^file .* path=/efi/oem/adsp.mbn firmware=1 saved=FW0.BIN$",
+               r"^bootenv system_table=0x.* usbfn=0 usbhost=[1-9].* serial=[1-9].* path=",
+               r"^usbhost speed=\d ports=[1-9]\d* .* status=(?:[0-9a-f]{4},)*[0-9a-f]{3}[13579bdf]", r"^serial .* baud=\d+",
+               r"^bootentry name=Boot0001 .* desc=\S+ path=", r"^image .* guid=[0-9a-f-]{36}.* module=\S+")
         if re.search(r"^var .* name=Boot0000 .* value=", capture, re.M) or "private.txt" in capture:
             raise AssertionError("capture recorded data outside its allowlist")
         if files.get("FW0.BIN") != FIRMWARE_BLOB:

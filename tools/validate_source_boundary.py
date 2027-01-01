@@ -8,7 +8,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 GUEST_ROOTS = [ROOT / "Kernel", ROOT / "Userland", ROOT / "Modules", ROOT / "Boot"]
-ALLOWED_MODULES = {"_Volatile", "SwiftOSDriverCore", "SwiftOSFirmware"}
+ALLOWED_MODULES = {"_Volatile", "SwiftOSDriverCore", "SwiftOSFirmware", "SwiftOSBootCore"}
 IMPORT = re.compile(r"^\s*import\s+([A-Za-z_][A-Za-z0-9_]*)", re.MULTILINE)
 
 

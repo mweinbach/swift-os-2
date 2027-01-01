@@ -65,7 +65,7 @@ def main():
 
         drive = w / "drive"
         drive.mkdir()
-        run(*TOOL, "prepare", drive, "--force", "-y", "--no-build", "--live", "--dtb", dtb,
+        run(*TOOL, "prepare", drive, "--force", "-y", "--no-build", "--live", "--dtb", dtb, "--menu-timeout", "0", "--link-wait", "2",
             "--kernel-args=console=ttyAMA0")
         with open(drive / "SWIFTOS/LIVE/BOOT.CFG", "a") as f:
             f.write("nowait\n")
@@ -103,6 +103,9 @@ def main():
         assert "BitLocker" in (got / "firmware-notes.txt").read_text()
         assert list((got / "hid").glob("*.hid")) and (got / "power/clocks.txt").exists()
         assert not list(out.rglob("secret.txt"))
+        assert (got / "boot-drive.txt").exists() and (got / "link.log").exists()
+        assert (got / "link-dmesg.txt").stat().st_size > 0
+        assert (out / "RUN001/decoded/BRINGUP.md").exists()
         summary = (got / "decoded/SUMMARY.md").read_text()
         assert "GPIO lines" in summary and "(captured)" in summary, summary
         if args.keep:

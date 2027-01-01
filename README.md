@@ -148,7 +148,9 @@ See [Architecture](docs/architecture.md), [Renderer foundation](docs/renderer.md
 [Files and input](docs/files-and-input.md),
 [Filesystems, partitions, and durability](docs/filesystems.md),
 [Driver core](docs/driver-core.md),
-[Snapdragon X2 bring-up](docs/snapdragon-x2.md), and
+[Snapdragon X2 bring-up](docs/snapdragon-x2.md),
+[Snapdragon X2 kernel plan](docs/snapdragon-x2-kernel-plan.md),
+[Bootloader and USB-C link](docs/bootloader-and-link.md), and
 [Hardware roadmap](docs/hardware-roadmap.md) for the contracts behind those
 milestones. [Current status](docs/current-status.md) separates working guest
 code from the next kernel frontiers.
@@ -190,9 +192,13 @@ make virtio-block-swiftfs-smoke
 make smp-el0-smoke
 make cpu-config-smoke
 make uefi-smoke
+make bootloader-smoke
+make bringup-smoke
 make capture-drive                      # USB drive that captures hardware data
 make capture-drive CAPTURE_ARGS=--live  # adds live Linux capture in the same boot
 make capture-collect                    # fetch and decode the results
+python3 tools/swiftos_link.py info      # reach that machine over USB-C
+python3 tools/swiftos_link.py test      # run the bring-up kernel there
 make test
 ```
 

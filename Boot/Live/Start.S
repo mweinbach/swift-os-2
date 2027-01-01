@@ -18,6 +18,7 @@ helper_syscall:
     mov     x2, x3
     mov     x3, x4
     mov     x4, x5
+    mov     x5, x6
     svc     #0
     ret
 
@@ -31,4 +32,4 @@ helper_memory:
 .align 4
 .global helper_arena
 helper_arena:
-    .skip 65536
+    .skip 131072

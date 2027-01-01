@@ -30,7 +30,7 @@ import zlib
 import decode
 
 HERE = Path(__file__).resolve().parent
-FORMAT = 1
+FORMAT = 3
 
 KERNEL_URL = "https://kernel.ubuntu.com/mainline/v7.4/arm64/"
 KERNEL_BUILD = "7.4.0-070400.202612202132_arm64.deb"
@@ -82,10 +82,19 @@ ALWAYS = ["usb_storage", "uas", "nvme", "mmc_block", "sd_mod", "xhci_plat_hcd", 
           "hid", "hid_generic", "hid_multitouch", "usbhid", "i2c_hid_acpi", "i2c_hid_of", "i2c_dev",
           "gpio_keys", "leds_gpio", "socinfo", "rpmsg_ns", "qrtr", "qrtr_smd", "qcom_pd_mapper",
           "pmic_glink_altmode", "ucsi_glink", "qcom_battmgr", "typec_displayport", "qcom_spmi_adc_tm5_gen3",
-          "governor_simpleondemand", "virtio_blk", "virtio_pci", "virtio_input", "rtc_pl031"]
+          "governor_simpleondemand", "virtio_blk", "virtio_pci", "virtio_input", "rtc_pl031",
+          # Report CPU frequencies and the services firmware offers.
+          "scmi_cpufreq", "scmi_perf_domain", "scmi_pm_domain", "scmi_hwmon", "arm_scmi_powercap",
+          "qcom_cpufreq_hw", "cppc_cpufreq", "arm_smccc_trng", "arm_spe_pmu"]
+# Loaded only when the USB link starts: a serial and network gadget for the
+# device role, and class drivers for the host role.
+LINK = ["libcomposite", "usb_f_acm", "usb_f_ncm", "cdc_ncm", "cdc_ether", "cdc_eem", "rndis_host", "bridge"]
 # Started only after the first snapshot is safely on the drive.
 LATE = re.compile(r"drivers/(remoteproc/|rpmsg/|soc/qcom/(pmic_glink|qcom_pd_mapper|pdr_)|usb/typec/ucsi/|"
-                  r"power/supply/qcom_battmgr|gpu/drm/msm/|gpu/drm/panel/)|net/qrtr/")
+                  r"power/supply/qcom_battmgr|gpu/drm/msm/|gpu/drm/panel/|cpufreq/)|net/qrtr/")
+# Coprocessors need their message transport before they start. Without it
+# they fail and retry ten seconds later.
+FIRST = re.compile(r"net/qrtr/|drivers/rpmsg/|drivers/soc/qcom/(qcom_pd_mapper|pdr_)")
 DISPLAY = re.compile(r"drivers/gpu/drm/(msm|panel)/")
 
 CMDLINE = ("console=tty0 clk_ignore_unused pd_ignore_unused regulator_ignore_unused "
@@ -287,6 +296,60 @@ def tree_compatibles(blob):
     return found
 
 
+def repair_tree(blob):
+    """Enables an SPMI power chip that a board tree left disabled while
+    enabling one of its children. Linux 7.4's Yoga Slim 7x tree does this to
+    the chip holding a USB repeater, and the missing controller then stops
+    USB-C management on every port. Returns (tree, repaired paths)."""
+    nodes = dict(decode.fdt_nodes(blob))
+    broken = {path.rsplit("/", 1)[0] for path, p in nodes.items() if p.get("status") in (b"okay\0", b"ok\0")}
+    broken = {b for b in broken if nodes.get(b, {}).get("status") == b"disabled\0"
+              and "qcom,spmi-pmic" in decode.strs(nodes[b].get("compatible", b""))}
+    if not broken:
+        return blob, []
+    out = bytearray(blob)
+    off, soff = struct.unpack_from(">II", blob, 8)
+    stack, o = [], off
+    while o + 4 <= len(blob):
+        tok = struct.unpack_from(">I", blob, o)[0]
+        o += 4
+        if tok == 1:
+            end = blob.index(b"\0", o)
+            stack.append(blob[o:end].decode("ascii", "replace"))
+            o = (end + 4) & ~3
+        elif tok == 2:
+            stack.pop()
+        elif tok == 3:
+            n, name = struct.unpack_from(">II", blob, o)
+            if "/".join(stack) in broken and blob[soff + name:soff + name + 7] == b"status\0":
+                # "okay" is shorter, so the spare word becomes a no-op.
+                out[o:o + 20] = struct.pack(">II", 5, name) + b"okay\0\0\0\0" + struct.pack(">I", 4)
+            o = (o + 8 + n + 3) & ~3
+        elif tok != 4:
+            break
+    return bytes(out), sorted(broken)
+
+
+def connector_map(blob):
+    """(board, connector node, controller node) for each USB-C connector
+    wired to a dual-role controller."""
+    nodes = dict(decode.fdt_nodes(blob))
+    board = (decode.strs(nodes.get("/", {}).get("compatible", b"")) or ["-"])[0]
+    handles = {p["phandle"]: path for path, p in nodes.items() if len(p.get("phandle", b"")) == 4}
+    found = []
+    for path, p in nodes.items():
+        if "usb-c-connector" not in decode.strs(p.get("compatible", b"")):
+            continue
+        targets = [path.rsplit("/", 1)[0]]
+        for sub, q in nodes.items():
+            if sub.startswith(path + "/") and q.get("remote-endpoint") in handles:
+                targets.append(re.sub(r"/(ports/)?port(@\w+)?/endpoint(@\w+)?$", "", handles[q["remote-endpoint"]]))
+        hit = next((t for t in targets if "usb-role-switch" in nodes.get(t, {})), None)
+        if hit:
+            found.append((board, path, hit))
+    return found
+
+
 def alias_matches(alias, compatibles, short):
     m = re.fullmatch(r"of:N[^T]*T[^C]*C(.+?)(C\*)?", alias)
     if m:
@@ -326,7 +389,7 @@ def dependencies(name, modules):
 
 
 def closure(names, modules):
-    """Dependencies first."""
+    """Dependencies first, then transports, then the rest by name."""
     order, seen = [], set()
 
     def visit(n):
@@ -336,7 +399,7 @@ def closure(names, modules):
         for d in dependencies(n, modules):
             visit(d)
         order.append(n)
-    for n in sorted(names):
+    for n in sorted(names, key=lambda n: (not FIRST.match(modules[n][0]), n)):
         visit(n)
     return order
 
@@ -380,7 +443,7 @@ class Cpio:
         return data + bytes(-len(data) % 512)
 
 
-def initramfs(shell, helper, index, blobs, order):
+def initramfs(shell, helper, index, blobs, order, linkd=None, link=(), wiring=()):
     c = Cpio()
     for d in ("bin", "sbin", "dev", "proc", "sys", "tmp", "run", "mnt", "etc", "lib/firmware", "lib/modules"):
         c.dir(d)
@@ -391,6 +454,15 @@ def initramfs(shell, helper, index, blobs, order):
     c.file("etc/collect.sh", (HERE / "collect-linux.sh").read_bytes(), 0o755)
     if helper:
         c.file("bin/hwprobe", helper, 0o755)
+    if linkd:
+        c.file("bin/linkd", linkd, 0o755)
+        c.file("etc/link.sh", (HERE / "link.sh").read_bytes(), 0o755)
+        c.file("etc/link-usb.sh", (HERE / "link-usb.sh").read_bytes(), 0o755)
+        c.file("etc/link-wiring", "".join(" ".join(w) + "\n" for w in sorted(set(wiring))).encode())
+        extra = [n for n in link if n not in order]
+        for n in extra:
+            c.file(f"lib/modules/{n}.ko", blobs[n])
+        c.file("etc/modules.link", "".join(f"{n}\n" for n in extra).encode())
     early, late = [], []
     for n in order:
         c.file(f"lib/modules/{n}.ko", blobs[n])
@@ -405,7 +477,7 @@ def initramfs(shell, helper, index, blobs, order):
 # ------------------------------------------------------------------- build
 
 def wanted(rel, key, info):
-    if key in ALWAYS:
+    if key in ALWAYS or key in LINK:
         return True
     return not rel.startswith(SKIP) and any(
         a.startswith(("of:", "i2c:", "spi:", "spmi:")) for a in info.get("alias", []))
@@ -453,7 +525,7 @@ def extract(packages, work: Path):
 
 
 def build(cache: Path, helper: Path | None, token: str, board=None, dtb: Path | None = None,
-          display=False, extra="", options=(), packages=None, shell=None):
+          display=False, extra="", options=(), packages=None, shell=None, linkd: Path | None = None):
     """Returns {file name: bytes} for SWIFTOS/LIVE."""
     if packages is None:
         zstd_backend()
@@ -461,7 +533,7 @@ def build(cache: Path, helper: Path | None, token: str, board=None, dtb: Path | 
         work = cache / f"kernel-{FORMAT}"
     else:
         packages = [Path(p) for p in packages]
-        work = cache / ("custom-" + hashlib.sha256("".join(digest(p) for p in packages).encode()).hexdigest()[:16])
+        work = cache / (f"custom{FORMAT}-" + hashlib.sha256("".join(digest(p) for p in packages).encode()).hexdigest()[:16])
     shell = Path(shell).read_bytes() if shell else busybox(cache)
     extract(packages, work)
     kernel = (work / "vmlinuz").read_bytes()
@@ -478,7 +550,12 @@ def build(cache: Path, helper: Path | None, token: str, board=None, dtb: Path | 
 
     def available(name):
         p = work / "dtb" / f"{name}.dtb"
-        return p.read_bytes() if p.exists() else None
+        if not p.exists():
+            return None
+        blob, fixed = repair_tree(p.read_bytes())
+        for path in fixed if name not in trees else ():
+            print(f"{name}: enabled {path}, which this device tree leaves off")
+        return blob
 
     if dtb:
         config.append(f"force {add('custom', Path(dtb).read_bytes())}")
@@ -509,8 +586,11 @@ def build(cache: Path, helper: Path | None, token: str, board=None, dtb: Path | 
         compatibles |= tree_compatibles(blob)
     index = {k: tuple(v) for k, v in json.loads((work / "index.json").read_text()).items()}
     order = closure(select(index, compatibles, display), index)
-    blobs = {n: (work / "modules" / f"{n}.ko").read_bytes() for n in order}
-    print(f"packing {len(order)} kernel modules for {len(trees)} device tree(s)...", flush=True)
-    files["INITRD.IMG"] = initramfs(shell, helper.read_bytes() if helper and helper.exists() else None, index, blobs, order)
+    link = closure([n for n in LINK if n in index], index) if linkd else []
+    blobs = {n: (work / "modules" / f"{n}.ko").read_bytes() for n in [*order, *link]}
+    print(f"packing {len(blobs)} kernel modules for {len(trees)} device tree(s)...", flush=True)
+    files["INITRD.IMG"] = initramfs(shell, helper.read_bytes() if helper and helper.exists() else None, index, blobs, order,
+                                    linkd.read_bytes() if linkd else None, link,
+                                    [w for _, blob in trees.values() for w in connector_map(blob)])
     files["VMLINUZ.EFI"] = kernel
     return files

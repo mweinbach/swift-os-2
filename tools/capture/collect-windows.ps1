@@ -150,6 +150,54 @@ Step 'drivers' {
     Write-Text 'drivers.json' (ConvertTo-Json -InputObject @($rows))
 }
 
+Step 'USB-C and boot environment' {
+    $usbKeys = 'DEVPKEY_Device_LocationPaths', 'DEVPKEY_Device_BiosDeviceName', 'DEVPKEY_Device_Parent',
+               'DEVPKEY_Device_Children', 'DEVPKEY_Device_Service', 'DEVPKEY_Device_DriverInfPath',
+               'DEVPKEY_Device_HardwareIds', 'DEVPKEY_Device_CompatibleIds', 'DEVPKEY_Device_Address',
+               'DEVPKEY_Device_PowerData', 'DEVPKEY_PciDevice_CurrentLinkSpeed', 'DEVPKEY_PciDevice_CurrentLinkWidth'
+    $rows = foreach ($d in Get-PnpDevice -ErrorAction SilentlyContinue) {
+        $bus = ($d.InstanceId -split '\\')[0]
+        $platform = $bus -in @('ACPI', 'PCI', 'USB4', 'URS', 'UCM')
+        $isUsb = $d.Class -in @('USB', 'UCM', 'USBFunctionController', 'USBDevice') -or
+                 $d.FriendlyName -match 'USB|UCSI|Type-C|xHCI|USB4|Thunderbolt|Dual.?Role|Connector|Glink|PMIC'
+        if (-not $isUsb -or -not ($platform -or $d.InstanceId -match '^USB\\ROOT_HUB')) { continue }
+        $row = [ordered]@{ Id = Hide-Instance $d.InstanceId; Class = $d.Class; Name = $d.FriendlyName
+                           Status = "$($d.Status)"; Present = [bool]$d.Present }
+        foreach ($p in Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName $usbKeys -ErrorAction SilentlyContinue) {
+            if ($null -eq $p.Data) { continue }
+            $k = $p.KeyName -replace '^DEVPKEY_(Pci)?Device_', ''
+            $row[$k] = switch ($k) {
+                'Parent' { Hide-Instance $p.Data }
+                'Children' { @($p.Data | ForEach-Object { Hide-Instance $_ }) }
+                'PowerData' { ($p.Data | ForEach-Object { $_.ToString('x2') }) -join '' }
+                default { $p.Data }
+            }
+        }
+        [pscustomobject]$row
+    }
+    Write-Text 'usb-link\windows-usb.json' (ConvertTo-Json -InputObject @($rows) -Depth 4)
+
+    $secure = try { (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\State' -ErrorAction Stop).UEFISecureBootEnabled } catch { 'unknown' }
+    $lines = @("secure_boot=$secure", "firmware_type=$env:firmware_type")
+    $dg = Get-CimInstance -Namespace root\Microsoft\Windows\DeviceGuard -ClassName Win32_DeviceGuard -ErrorAction SilentlyContinue
+    if ($dg) { $lines += "vbs_status=$($dg.VirtualizationBasedSecurityStatus)"; $lines += "vbs_running=$($dg.SecurityServicesRunning -join ',')" }
+    $lines += "hypervisor_present=$((Get-CimInstance Win32_ComputerSystem).HypervisorPresent)"
+    # Keep only descriptions and loader paths from the boot configuration.
+    $bcd = & bcdedit /enum firmware 2>$null
+    if ($LASTEXITCODE -eq 0) { $lines += @($bcd | Where-Object { $_ -match '^(description|path)\s' }) }
+    Write-Text 'boot\windows-boot.txt' $lines
+
+    # Driver setup files describe how Windows binds the USB controllers.
+    foreach ($pkg in Get-ChildItem -Path $DriverStore -Directory -ErrorAction SilentlyContinue) {
+        if ($pkg.Name -notmatch '^(qc|urs|ucm).*(usb|ucsi|ucm|urs|xhci|glink|pmic|typec|dwc|fn|smmu|pep)') { continue }
+        foreach ($f in Get-ChildItem -Path $pkg.FullName -Filter '*.inf' -File -ErrorAction SilentlyContinue) {
+            $dest = Join-Path $Out ('usb-link\inf\' + $pkg.Name)
+            New-Item -ItemType Directory -Force -Path $dest | Out-Null
+            Copy-Item -LiteralPath $f.FullName -Destination $dest -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 if (-not $NoFirmware) {
     Step 'firmware files' {
         $always = '\.(mbn|mdt|elf|jsn|dtb|dtbo|b\d\d)$'

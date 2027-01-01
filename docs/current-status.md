@@ -142,8 +142,14 @@ unless a guest implementation and a repeatable test sit behind it.
 - A UEFI hardware probe that boots under EDK2 at EL1 and EL2 and saves a
   hardware capture with ACPI tables and can hand off to a minimal Linux
   system for live state, plus host tools that prepare the USB drive and
-  decode pins and bus wiring. See
-  [Snapdragon X2 bring-up](snapdragon-x2.md).
+  decode pins, bus wiring, and a survey of the whole SoC. See
+  [Snapdragon X2 bring-up](snapdragon-x2.md) and the
+  [kernel plan](snapdragon-x2-kernel-plan.md) drawn from that survey.
+- A relocatable bring-up path for the kernel, started by the SwiftOS
+  bootloader. It drops to EL1, reads the handoff record and device tree,
+  draws on the firmware framebuffer, and passes its log back to the USB link.
+  It has run on one Lenovo Yoga Slim 7x. Interrupts, secondary CPUs, and the
+  rest of the kernel do not run on that path yet.
 
 The QEMU SMP path keeps two proofs distinct. First, every managed secondary
 performs affinity-pinned, timer-gated Swift kernel computation; this remains a
@@ -335,8 +341,12 @@ target. The installed macOS QEMU lacks the device, so this gate is deliberately
 outside `make test` and currently reports unavailable rather than manufacturing
 accelerated evidence.
 
-`make test` also runs the driver core and firmware module tests,
-`driver-core-smoke`, `capture-tool-test`, and `uefi-smoke`.
+`make test` also runs the driver core, firmware, and boot core module tests,
+`driver-core-smoke`, `capture-tool-test`, `uefi-smoke`, `bootloader-smoke`,
+and `bringup-smoke`. The [bootloader and USB-C link](bootloader-and-link.md)
+have started a capture, carried link traffic, and run unattended kernel tests
+on one Lenovo Yoga Slim 7x, where the link falls back to USB 2 when a USB 3
+connection keeps resetting.
 
 The visual artifacts include `.build/swiftos-frame.ppm`, the low/peak
 `.build/swiftos-animation*.ppm` pair, and `.build/swiftos-virtio-gpu.ppm`. They

@@ -137,6 +137,39 @@ public struct DeviceTreeInventory {
         return result
     }
 
+    /// Reads a property of a node directly below the root.
+    public func topLevelProperty(_ node: StaticString, _ name: StaticString) -> UnsafeRawBufferPointer? {
+        var cursor = 0, depth = 0
+        var inside = false
+        while let token = Bytes.be32(structure, cursor) {
+            cursor += 4
+            switch token {
+            case 1:
+                guard let n = Self.cString(structure, cursor) else { return nil }
+                cursor += (n.count + 4) & ~3
+                depth += 1
+                if depth == 2 { inside = Bytes.equal(n, node) }
+            case 2:
+                if depth == 2 { if inside { return nil }; inside = false }
+                depth -= 1
+                if depth <= 0 { return nil }
+            case 3:
+                guard let length = Bytes.be32(structure, cursor),
+                      let nameOffset = Bytes.be32(structure, cursor + 4),
+                      let value = Bytes.slice(structure, at: cursor + 8, length: Int(length)),
+                      let key = Self.cString(strings, Int(nameOffset))
+                else { return nil }
+                cursor += 8 + ((Int(length) + 3) & ~3)
+                if inside && depth == 2 && Bytes.equal(key, name) { return value }
+            case 4:
+                continue
+            default:
+                return nil
+            }
+        }
+        return nil
+    }
+
     public var socFamily: SoCFamily {
         var family = SoCFamily.unknown
         forEachRootCompatible { item in

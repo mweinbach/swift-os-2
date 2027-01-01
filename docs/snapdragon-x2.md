@@ -1,9 +1,10 @@
 # Snapdragon X2 bring-up
 
 This is the starting point for running SwiftOS on Snapdragon X2 laptops such
-as the Lenovo Yoga Slim 7x Gen 11. Nothing here has run on that hardware. The
-UEFI probe has been booted only under EDK2 in QEMU, and the parsers have been
-run over published firmware tables.
+as the Lenovo Yoga Slim 7x Gen 11. The UEFI probe and the live Linux capture
+have run on one 83QR with an X2E-88-100 and BIOS TCCN35WW, and so has an
+early bring-up path of the SwiftOS kernel. The
+[kernel plan](snapdragon-x2-kernel-plan.md) lays out what the rest takes.
 
 ## Target hardware
 
@@ -22,7 +23,7 @@ All 83QR units report the same SMBIOS model, so the SoC must be identified
 separately. Booting the Glymur tree on another variant fails.
 
 Facts for the Glymur Yoga, taken from the upstream device tree
-`glymur-lenovo-yoga-slim7x.dts`, its bindings, and a published ACPI dump:
+`glymur-lenovo-yoga-slim7x.dts`, its bindings, and captures from one laptop:
 
 - UEFI boot with ACPI. Firmware provides no device tree.
 - GICv4 with distributor at `0x17000000`, PSCI over SMC, timer PPI 30.
@@ -33,7 +34,11 @@ Facts for the Glymur Yoga, taken from the upstream device tree
 - Keyboard, touchpad, and touchscreen are HID over I2C.
 - Compal embedded controller at I2C `0x70`. It enforces no thermal limit on
   manual fan control.
-- Battery and USB-C depend on the ADSP, which needs Lenovo-signed firmware.
+- On the captured 83QR, battery and USB-C management run on the SoCCP
+  coprocessor, which firmware leaves running. Linux attached to it without
+  extra firmware. The ADSP and CDSP need Lenovo-signed firmware.
+- USB-C controllers: `0xa600000` is the left rear port, `0xa800000` the left
+  front, and `0xa000000` the right.
 - Three USB-C ports and no exposed serial port. The debug UART in the tables
   is a GENI UART at `0x894000`.
 
@@ -66,7 +71,8 @@ new `SWIFTOS/RUNnnn` folder containing:
 - `CAPTURE.TXT`: CPU ID and MMU registers, cache sizes, firmware component
   versions, display modes and EDID, TPM capabilities, full PCI configuration
   space and BARs, disks and partitions, USB and HID descriptors, UEFI variable
-  names, and installed protocols.
+  names, and installed protocols. It also lists boot entries, USB host and
+  function controllers, serial ports, and loaded firmware drivers.
 - `MEMMAP.BIN`, `SMBIOS.BIN` with serial numbers and UUIDs removed, and
   `FIRMWARE.DTB` if firmware supplies a device tree.
 - `FWnnnn.BIN`: firmware images found on FAT volumes of internal disks.
@@ -87,8 +93,11 @@ python3 tools/swiftos_capture.py prepare --live --board glymur-lenovo-yoga-slim7
 
 With `--live`, the probe hands off to a minimal Linux system after saving its
 own capture. That system records live state into `SWIFTOS/LINUXnnn` and powers
-the machine off. It needs no input. During the five-second countdown, S skips
-it and A boots without a device tree.
+the machine off. It needs no input. A boot menu appears first, and after the
+capture the machine waits three minutes for a USB-C connection from a development
+computer. [Bootloader and USB-C link](bootloader-and-link.md) covers both.
+`--no-link` leaves them out; then a five-second countdown offers S to skip
+Linux and A to boot without a device tree.
 
 The live system is a pinned mainline Linux 7.4 build from Ubuntu's kernel
 archive plus BusyBox. The first `prepare --live` downloads about 340 MB into
@@ -101,6 +110,11 @@ from the SMBIOS model and SoC, installs it, and starts the kernel. If none
 matches a Qualcomm machine, live capture is skipped. `--board NAME` or
 `--dtb FILE` forces a choice, and `--board acpi` boots without one.
 
+The Linux 7.4 tree for the Yoga leaves the SMB2370 power chip for the right
+USB-C port disabled. That port then never starts, and Linux abandons USB-C
+management on all three. `prepare` enables the chip in the bundled tree, as
+upstream commit 6b47d66669c8 does. A tree given with `--dtb` is used as is.
+
 The live system collects:
 
 - GPIO lines with their consumers, direction, and bias, and the pin
@@ -109,16 +123,23 @@ The live system collects:
 - Every bus device with its bound driver, and devices still waiting to probe.
 - HID report descriptors and HID-over-I2C descriptors.
 - PCI, USB, storage, and CPU details and the kernel log.
+- USB-C roles, Type-C and power delivery state, USB controller registers,
+  IOMMU groups, and coprocessor state.
+- A survey of the whole SoC, described [below](#soc-survey).
 - Firmware from the Windows driver store or a Linux firmware directory.
 
 Internal disks are set read-only and mounted read-only. BitLocker volumes
 cannot be read, so on an encrypted laptop use `COLLECT-WINDOWS.cmd` for
 firmware. Coprocessor drivers load last, after a first snapshot is saved,
-using any firmware just copied. The native display driver stays off so the
+using any firmware just copied. When the drive is on a USB-C port that those
+coprocessors manage, they load at once and use firmware from earlier
+captures. The native display driver stays off so the
 firmware framebuffer survives; `--display` loads it to read EDID.
 `--i2c-scan` probes every I2C address.
 
-This path has been exercised only in QEMU. If the laptop hangs in Linux, hold
+This path has completed on one 83QR and in QEMU. With the repaired device
+tree, that laptop brought up USB-C management on all three ports and carried
+the USB link on the right port. If the laptop hangs in Linux, hold
 the power button. The UEFI capture and any finished stage remain on the drive.
 
 ### Data the boot probe cannot reach
@@ -144,13 +165,54 @@ python3 tools/swiftos_capture.py decode DIR --dtb board.dtb
 `collect` copies each capture into a local `capture-*` folder and adds a
 `decoded` folder with `SUMMARY.md`, `acpi-devices.txt`, `pins.csv`,
 `buses.csv`, `memory-map.csv`, `capture.json`, and the firmware files under
-their original names. `capture-share.zip` leaves out firmware binaries.
+their original names. `BRINGUP.md` gathers what a custom bootloader or USB-C
+link needs, and `SOC.md` surveys the SoC. `capture-share.zip` leaves out
+firmware binaries.
 
 Pins, I2C and SPI addresses, interrupts, and HID descriptor registers are
 extracted from ACPI without executing it. Alternatives for optional parts all
 appear, and values computed at run time are missing or marked with `?`.
 Qualcomm ACPI GPIO numbers do not always equal SoC pin numbers. Passing the
 board's device tree adds its pin assignments and lists required firmware.
+
+### SoC survey
+
+Every Linux capture includes a `soc/` folder with what kernel planning needs:
+
+- CPU topology, caches, idle states, and frequency levels.
+- The memory layout, including ranges that must stay unmapped.
+- PSCI features, SoC and firmware versions, SCMI protocols, mailboxes, and
+  services offered by coprocessors.
+- Every interrupt with its controller, and the dependencies between devices.
+- Clock limits, operating points, power domains, the interconnect graph, and
+  thermal trip points.
+- IOMMU clients, PCIe links, and NVMe identify data with serial numbers
+  removed.
+- Names and sizes of UEFI variables. Their contents are not read.
+
+While it boots, the live system also records the order in which drivers load
+and what they ask of firmware and power hardware: RPMh, SCMI, SCM, clock,
+regulator, interconnect, GPIO, and IOMMU requests. Every capture from that
+boot includes them in `soc/trace.txt` and `soc/probe-order.txt`.
+
+The survey reads interfaces that drivers provide and sends only queries. It
+does not dump register maps, because reading some of them resets the machine.
+
+Decoding writes `SOC.md` and `soc.json`, with tables beside them:
+
+| File | Contents |
+| --- | --- |
+| `soc-devices.csv` | Each device with subsystem, registers, interrupts, resources, and Linux driver |
+| `soc-dependencies.csv` | Which device needs which |
+| `soc-interrupts.csv` | Every wired interrupt and its GIC number |
+| `soc-memory.csv` | RAM and reserved regions |
+| `soc-rpmh.csv` | RPMh resources and their levels |
+| `soc-clocks.csv` | Clock tree with rates and consumers |
+| `soc-cpu-levels.csv` | CPU frequency steps |
+| `soc-trace.csv`, `soc-rpmh-trace.csv` | Requests seen during boot |
+
+`SOC.md` also lists errata and probe failures, everything each peripheral
+depends on, and a bring-up order derived from the device tree.
 
 ### Manual use
 
@@ -159,40 +221,36 @@ make uefi-probe                         # .build/uefi/esp/
 make uefi-image UEFI_DTB=board.dtb      # .build/uefi/swiftos-probe.img
 make uefi-smoke                         # boot it under EDK2 in QEMU
 make live-capture-smoke                 # boot the live system in QEMU
+make bootloader-smoke link-smoke        # boot menu, slots, and USB link
 make inventory
 .build/swiftos-inventory /path/to/RUN001
 .build/swiftos-inventory board.dtb
 ```
 
-## What the first report should settle
+## What the first capture showed
 
-- `cpu.el`: whether firmware enters at EL1 or EL2. Glymur can run a kernel at
-  EL2.
-- `memory.kernel_slot` and the `memmap` lines: where a kernel can be placed.
-- `display`: whether GOP leaves a linear framebuffer.
-- `soc` and `cpu.version`: whether the SMBIOS processor string identifies the
-  part.
-- `security.entropy_sources` and `acpi.tpm_start_method`.
+- Firmware enters at EL2 on CPU 0.
+- The SMBIOS processor string identifies the part.
+- 31.6 GiB of RAM is usable. The lowest range that fits a 64 MiB kernel
+  starts at `0x94000000`.
+- GOP leaves a linear 1920x1200 BGRX framebuffer.
+- Two entropy sources and a TPM 2.0 with ACPI start method 9 are present.
 
 ## Remaining work to boot the kernel
 
-1. **Loader.** Extend the probe into a loader that places the kernel, builds a
-   handoff record, and calls `ExitBootServices`. `Boot.S` and `Kernel/linker.ld`
-   assume a fixed load address, so the kernel needs relocation or a fixed
-   virtual mapping.
-2. **Early console.** `Platform.discover` requires a PL011. Add a framebuffer
-   console, since laptops expose no usable UART.
-3. **Memory.** Feed the UEFI memory map to the allocator and keep `no-map` and
-   reserved ranges out of every mapping, including the bootstrap map. The
-   256-entry range map and 16-entry MMIO set need review against a real map.
-4. **Platform discovery.** Accept ACPI or a supplied device tree, `arm,psci-1.0`
-   without the `arm,psci-0.2` alias, and GICv3 extended SPIs. Raise the
-   four-CPU limit.
-5. **SoC resources.** Implement RPMh clocks, regulators, and power domains,
-   GCC, TLMM, and the SMMU behind the driver core contracts.
-6. **Peripherals.** GENI I2C and HID over I2C for input, PCIe and NVMe for
-   storage, xHCI for USB.
-7. **Firmware-backed devices.** SCM-authenticated DSP boot for battery and
-   USB-C, then Wi-Fi and Adreno. Each needs vendor firmware.
+The [kernel plan](snapdragon-x2-kernel-plan.md) has the full survey results,
+the gaps in the current kernel, and an ordered set of stages:
 
-Until step 6, keep the internal NVMe drive untouched.
+1. A repeatable test loop through the [bootloader](bootloader-and-link.md#kernel-test-loop). Done.
+2. Handoff, relocation, and a framebuffer console. Done.
+3. Memory, interrupts, timers, and all 18 CPUs.
+4. A device model that handles dependencies.
+5. Power, clocks, and pins.
+6. Keyboard and touch input.
+7. IOMMU and USB.
+8. Battery and USB-C through the SoCCP, which needs no extra firmware.
+9. CPU frequency and idle states.
+10. PCIe and read-only NVMe.
+11. Devices that need vendor firmware: DSPs, Wi-Fi, GPU, and audio.
+
+Until the NVMe stage, keep the internal drive untouched.
