@@ -267,6 +267,12 @@ class Loop(unittest.TestCase):
         self.assertIn("panicked", kloop.verdict("SWIFTOS:PANIC:HANDOFF\n", "b"))
         self.assertIn("no log", kloop.verdict("", "b"))
         self.assertIn("did not finish", kloop.verdict("SWIFTOS:ID=b\n", "b"))
+        self.go("--args", "watchdog=2 hang=bite")
+        self.assertEqual(kloop.hang_test("cpus=2 hang=bark"), "bark")
+        self.assertIsNone(kloop.hang_test("nohang=bark"))
+        self.assertIsNone(kloop.verdict("SWIFTOS:ID=b\nSWIFTOS:FAULT watchdog pc=0x1\n", "b", hang="bark"))
+        self.assertIn("watchdog", kloop.verdict("SWIFTOS:ID=b\nSWIFTOS:BRINGUP_OK\n", "b", hang="bark"))
+        self.assertIn("watchdog", kloop.verdict("SWIFTOS:ID=b\n", "b", hang="bite"))
 
     def test_saved_copy(self):
         self.m.outcome = "saved"

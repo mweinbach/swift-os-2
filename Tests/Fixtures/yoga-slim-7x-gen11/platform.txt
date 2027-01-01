@@ -307,25 +307,49 @@ memmap 0 0xd6f00000+0x100000 0x1
 memmap 0 0xf9a20000+0x2300000 0x100f
 memmap 0 0xffe00000+0x200000 0x1
 node / interrupt-parent=c:1 #address-cells=c:2 #size-cells=c:2 model=s:Lenovo~Yoga~Slim~7x~Gen~11 compatible=s:lenovo,yoga-slim7x-gen11|qcom,glymur
+node /clocks
+node /clocks/sleep-clk compatible=s:fixed-clock clock-frequency=c:7d00 #clock-cells=c:0 phandle=c:3c
 node /cpus #address-cells=c:2 #size-cells=c:0
-node /cpus/cpu@0 device_type=s:cpu compatible=s:qcom,oryon-2-2 reg=c:0,0 phandle=c:18
-node /cpus/cpu@100 device_type=s:cpu compatible=s:qcom,oryon-2-2 reg=c:0,100 phandle=c:19
-node /cpus/cpu@200 device_type=s:cpu compatible=s:qcom,oryon-2-2 reg=c:0,200 phandle=c:1a
-node /cpus/cpu@300 device_type=s:cpu compatible=s:qcom,oryon-2-2 reg=c:0,300 phandle=c:1b
-node /cpus/cpu@400 device_type=s:cpu compatible=s:qcom,oryon-2-2 reg=c:0,400 phandle=c:1c
-node /cpus/cpu@500 device_type=s:cpu compatible=s:qcom,oryon-2-2 reg=c:0,500 phandle=c:1d
-node /cpus/cpu@10000 device_type=s:cpu compatible=s:qcom,oryon-2-1 reg=c:0,10000 phandle=c:1e
-node /cpus/cpu@10100 device_type=s:cpu compatible=s:qcom,oryon-2-1 reg=c:0,10100 phandle=c:1f
-node /cpus/cpu@10200 device_type=s:cpu compatible=s:qcom,oryon-2-1 reg=c:0,10200 phandle=c:20
-node /cpus/cpu@10300 device_type=s:cpu compatible=s:qcom,oryon-2-1 reg=c:0,10300 phandle=c:21
-node /cpus/cpu@10400 device_type=s:cpu compatible=s:qcom,oryon-2-1 reg=c:0,10400 phandle=c:22
-node /cpus/cpu@10500 device_type=s:cpu compatible=s:qcom,oryon-2-1 reg=c:0,10500 phandle=c:23
-node /cpus/cpu@20000 device_type=s:cpu compatible=s:qcom,oryon-2-1 reg=c:0,20000 phandle=c:24
-node /cpus/cpu@20100 device_type=s:cpu compatible=s:qcom,oryon-2-1 reg=c:0,20100 phandle=c:25
-node /cpus/cpu@20200 device_type=s:cpu compatible=s:qcom,oryon-2-1 reg=c:0,20200 phandle=c:26
-node /cpus/cpu@20300 device_type=s:cpu compatible=s:qcom,oryon-2-1 reg=c:0,20300 phandle=c:27
-node /cpus/cpu@20400 device_type=s:cpu compatible=s:qcom,oryon-2-1 reg=c:0,20400 phandle=c:28
-node /cpus/cpu@20500 device_type=s:cpu compatible=s:qcom,oryon-2-1 reg=c:0,20500 phandle=c:29
+node /cpus/cpu-map
+node /cpus/cpu-map/cluster0
+node /cpus/cpu-map/cluster0/core0 cpu=c:18
+node /cpus/cpu-map/cluster0/core1 cpu=c:19
+node /cpus/cpu-map/cluster0/core2 cpu=c:1a
+node /cpus/cpu-map/cluster0/core3 cpu=c:1b
+node /cpus/cpu-map/cluster0/core4 cpu=c:1c
+node /cpus/cpu-map/cluster0/core5 cpu=c:1d
+node /cpus/cpu-map/cluster1
+node /cpus/cpu-map/cluster1/core0 cpu=c:1e
+node /cpus/cpu-map/cluster1/core1 cpu=c:1f
+node /cpus/cpu-map/cluster1/core2 cpu=c:20
+node /cpus/cpu-map/cluster1/core3 cpu=c:21
+node /cpus/cpu-map/cluster1/core4 cpu=c:22
+node /cpus/cpu-map/cluster1/core5 cpu=c:23
+node /cpus/cpu-map/cluster2
+node /cpus/cpu-map/cluster2/core0 cpu=c:24
+node /cpus/cpu-map/cluster2/core1 cpu=c:25
+node /cpus/cpu-map/cluster2/core2 cpu=c:26
+node /cpus/cpu-map/cluster2/core3 cpu=c:27
+node /cpus/cpu-map/cluster2/core4 cpu=c:28
+node /cpus/cpu-map/cluster2/core5 cpu=c:29
+node /cpus/cpu@0 device_type=s:cpu compatible=s:qcom,oryon-2-2 reg=c:0,0 phandle=c:18 enable-method=s:psci capacity-dmips-mhz=c:400
+node /cpus/cpu@100 device_type=s:cpu compatible=s:qcom,oryon-2-2 reg=c:0,100 phandle=c:19 enable-method=s:psci capacity-dmips-mhz=c:400
+node /cpus/cpu@200 device_type=s:cpu compatible=s:qcom,oryon-2-2 reg=c:0,200 phandle=c:1a enable-method=s:psci capacity-dmips-mhz=c:400
+node /cpus/cpu@300 device_type=s:cpu compatible=s:qcom,oryon-2-2 reg=c:0,300 phandle=c:1b enable-method=s:psci capacity-dmips-mhz=c:400
+node /cpus/cpu@400 device_type=s:cpu compatible=s:qcom,oryon-2-2 reg=c:0,400 phandle=c:1c enable-method=s:psci capacity-dmips-mhz=c:400
+node /cpus/cpu@500 device_type=s:cpu compatible=s:qcom,oryon-2-2 reg=c:0,500 phandle=c:1d enable-method=s:psci capacity-dmips-mhz=c:400
+node /cpus/cpu@10000 device_type=s:cpu compatible=s:qcom,oryon-2-1 reg=c:0,10000 phandle=c:1e enable-method=s:psci capacity-dmips-mhz=c:55c
+node /cpus/cpu@10100 device_type=s:cpu compatible=s:qcom,oryon-2-1 reg=c:0,10100 phandle=c:1f enable-method=s:psci capacity-dmips-mhz=c:55c
+node /cpus/cpu@10200 device_type=s:cpu compatible=s:qcom,oryon-2-1 reg=c:0,10200 phandle=c:20 enable-method=s:psci capacity-dmips-mhz=c:55c
+node /cpus/cpu@10300 device_type=s:cpu compatible=s:qcom,oryon-2-1 reg=c:0,10300 phandle=c:21 enable-method=s:psci capacity-dmips-mhz=c:55c
+node /cpus/cpu@10400 device_type=s:cpu compatible=s:qcom,oryon-2-1 reg=c:0,10400 phandle=c:22 enable-method=s:psci capacity-dmips-mhz=c:55c
+node /cpus/cpu@10500 device_type=s:cpu compatible=s:qcom,oryon-2-1 reg=c:0,10500 phandle=c:23 enable-method=s:psci capacity-dmips-mhz=c:55c
+node /cpus/cpu@20000 device_type=s:cpu compatible=s:qcom,oryon-2-1 reg=c:0,20000 phandle=c:24 enable-method=s:psci capacity-dmips-mhz=c:55c
+node /cpus/cpu@20100 device_type=s:cpu compatible=s:qcom,oryon-2-1 reg=c:0,20100 phandle=c:25 enable-method=s:psci capacity-dmips-mhz=c:55c
+node /cpus/cpu@20200 device_type=s:cpu compatible=s:qcom,oryon-2-1 reg=c:0,20200 phandle=c:26 enable-method=s:psci capacity-dmips-mhz=c:55c
+node /cpus/cpu@20300 device_type=s:cpu compatible=s:qcom,oryon-2-1 reg=c:0,20300 phandle=c:27 enable-method=s:psci capacity-dmips-mhz=c:55c
+node /cpus/cpu@20400 device_type=s:cpu compatible=s:qcom,oryon-2-1 reg=c:0,20400 phandle=c:28 enable-method=s:psci capacity-dmips-mhz=c:55c
+node /cpus/cpu@20500 device_type=s:cpu compatible=s:qcom,oryon-2-1 reg=c:0,20500 phandle=c:29 enable-method=s:psci capacity-dmips-mhz=c:55c
 node /psci compatible=s:arm,psci-1.0 method=s:smc
 node /reserved-memory #address-cells=c:2 #size-cells=c:2 ranges=c:
 node /reserved-memory/pdp@81400000 reg=c:0,81400000,0,100000 no-map
@@ -353,6 +377,9 @@ node /reserved-memory/adsp-rpc-remote-heap compatible=s:shared-dma-pool no-map p
 node /soc@0 compatible=s:simple-bus #address-cells=c:2 #size-cells=c:2 ranges=c:0,0,0,0,100,0
 node /soc@0/geniqup@8c0000 compatible=s:qcom,geni-se-qup reg=c:0,8c0000,0,3000 #address-cells=c:2 #size-cells=c:2 ranges=c:
 node /soc@0/geniqup@8c0000/serial@894000 compatible=s:qcom,geni-debug-uart reg=c:0,894000,0,4000 interrupts=c:0,24b,4
+node /soc@0/geniqup@bc0000 compatible=s:qcom,geni-se-qup reg=c:0,bc0000,0,3000 #address-cells=c:2 #size-cells=c:2 ranges=c:
+node /soc@0/geniqup@bc0000/i2c@b80000 compatible=s:qcom,geni-i2c reg=c:0,b80000,0,4000 interrupts=c:2,5c,4 status=s:okay
 node /soc@0/interrupt-controller@17000000 compatible=s:arm,gic-v3 reg=c:0,17000000,0,10000,0,17080000,0,480000 interrupts=c:1,9,4 #interrupt-cells=c:3 #address-cells=c:2 #size-cells=c:2 ranges=c: phandle=c:1
 node /soc@0/interrupt-controller@17000000/msi-controller@17040000 compatible=s:arm,gic-v3-its reg=c:0,17040000,0,40000 phandle=c:bf
+node /soc@0/watchdog@17600000 compatible=s:qcom,apss-wdt-glymur|qcom,kpss-wdt reg=c:0,17600000,0,1000 clocks=c:3c interrupts=c:0,0,1
 node /timer compatible=s:arm,armv8-timer interrupts=c:1,d,8,1,e,8,1,b,8,1,a,8,1,c,8

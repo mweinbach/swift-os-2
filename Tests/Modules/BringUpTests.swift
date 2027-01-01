@@ -115,6 +115,7 @@ struct BringUpTests {
         laptop()
         mapping()
         screen()
+        CoreTests.run()
         print("bring-up tests: \(checksRun) checks passed")
     }
 

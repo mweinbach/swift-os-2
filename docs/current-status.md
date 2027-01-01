@@ -148,8 +148,11 @@ unless a guest implementation and a repeatable test sit behind it.
 - A relocatable bring-up path for the kernel, started by the SwiftOS
   bootloader. It drops to EL1, reads the handoff record and device tree,
   draws on the firmware framebuffer, and passes its log back to the USB link.
-  It has run on one Lenovo Yoga Slim 7x. Interrupts, secondary CPUs, and the
-  rest of the kernel do not run on that path yet.
+  It also manages RAM from the UEFI map, drives a GICv3 with extended SPIs,
+  takes timer interrupts on every CPU, seeds entropy, runs one EL0 thread,
+  and uses a Qualcomm watchdog to recover from hangs. All of that has run on
+  one Lenovo Yoga Slim 7x with 18 CPUs. The scheduler and the rest of the
+  kernel do not run on that path yet.
 
 The QEMU SMP path keeps two proofs distinct. First, every managed secondary
 performs affinity-pinned, timer-gated Swift kernel computation; this remains a

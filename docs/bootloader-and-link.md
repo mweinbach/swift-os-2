@@ -163,8 +163,13 @@ again through firmware and `test` reports that no log came back. If nobody
 connects within five minutes after a run, the live system restarts through
 firmware, and `test` looks for the saved copy on the drive.
 
-Nothing recovers a kernel that hangs. Hold the power button, and the next
-boot returns to the default entry.
+When the device tree has a `qcom,kpss-wdt` watchdog, the kernel arms it. A
+hang with interrupts on produces `SWIFTOS:FAULT watchdog` with the address
+where the kernel was stuck, and the log comes back. A hang with interrupts
+off resets the machine, and no log comes back. Without that watchdog, or
+before it is armed, hold the power button. The next boot returns to the
+default entry. To test both cases, pass `--args 'watchdog=2 hang=bark'` and
+then `--args 'watchdog=2 hang=bite'`.
 
 ### Kernel image and options
 
@@ -175,10 +180,15 @@ and count of a fixup table at 0x20 and 0x28. Each 32-bit fixup is the offset
 of a 64-bit address that the loader adjusts.
 
 The loader reserves an arena of whole 2 MiB blocks for the image, the handoff
-record, the memory map, the device tree, and the buffers. The kernel maps
-only that arena, the framebuffer, and a PL011 if the device tree has one.
-This bring-up path in `Kernel/BringUp/` runs on one CPU without interrupts
-and does not start the rest of the kernel.
+record, the memory map, the device tree, and the buffers. The kernel starts
+with only that arena mapped.
+
+The bring-up path in `Kernel/BringUp/` then arms the watchdog, seeds entropy,
+maps free RAM, starts the GIC and timer, starts the other CPUs, and runs one
+EL0 thread. Interrupts need a GICv3 and a generic timer in the device tree.
+Before leaving, the kernel powers the other CPUs off and restores the GIC.
+If a CPU will not stop, it resets the machine. The rest of the kernel does
+not run on this path.
 
 | Kernel option | Meaning |
 | --- | --- |
@@ -186,6 +196,11 @@ and does not start the rest of the kernel.
 | `exit=auto\|link\|reset\|off` | Where to go. `auto` picks `link` when available, else `reset` |
 | `fault` | Raise an exception on purpose |
 | `id=TOKEN` | Echoed as `SWIFTOS:ID=` |
+| `stage=early\|memory\|irq\|smp\|user` | Last stage to run (default `user`). `early` skips the watchdog too |
+| `watchdog=SECONDS\|off` | Seconds before the watchdog interrupt (default 10). The reset follows later, within the 32 second range |
+| `hang=bark\|bite` | Hang on purpose after the last stage |
+| `timer=phys\|virt` | Timer to use (default `phys`, falling back to `virt`) |
+| `cpus=N` | Start at most N CPUs |
 
 ## USB-C link
 

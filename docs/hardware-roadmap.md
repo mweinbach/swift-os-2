@@ -74,8 +74,9 @@ physical Pi SD read, write, mount, or recovery is claimed.
 ## Stage 2b: UEFI Arm laptops
 
 Snapdragon X2 laptops are the next physical target. A UEFI probe with ACPI,
-SMBIOS, and PCI discovery, a live Linux survey, and a single-CPU bring-up
-kernel with framebuffer output have run on one Lenovo Yoga Slim 7x. See [Snapdragon X2 bring-up](snapdragon-x2.md)
+SMBIOS, and PCI discovery, a live Linux survey, and a bring-up kernel with
+framebuffer output, timer interrupts on all 18 CPUs, and one EL0 thread have
+run on one Lenovo Yoga Slim 7x. See [Snapdragon X2 bring-up](snapdragon-x2.md)
 and the [kernel plan](snapdragon-x2-kernel-plan.md) for the remaining steps.
 
 ## Stage 3: Apple Silicon research port

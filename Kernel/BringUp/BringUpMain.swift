@@ -21,6 +21,11 @@ struct BringUpState {
     var psci = PSCIConduitKind.none
     var state: UInt64 = 0
     var flushed = 0
+    var core = false
+}
+
+extension BringUp {
+    var core: BringUpCore? { shared.pointee.core ? BringUpCore(s: BringUpCore.storage) : nil }
 }
 
 /// Every access goes straight to shared storage, so that a fault in the
@@ -56,14 +61,15 @@ struct BringUp {
 
     func say(_ text: StaticString) { emit { $0.line(text) } }
 
-    func emit(_ body: (inout TextWriter) -> Void) {
+    /// `quiet` keeps detail off the screen.
+    func emit(quiet: Bool = false, _ body: (inout TextWriter) -> Void) {
         var w = log
         body(&w)
         log = w
-        flush()
+        flush(quiet: quiet)
     }
 
-    func flush() {
+    func flush(quiet: Bool = false) {
         guard log.count > flushed else { return }
         let fresh = UnsafeRawBufferPointer(rebasing: log.written[flushed..<log.count])
         flushed = log.count
@@ -76,7 +82,7 @@ struct BringUp {
                 i += 1
             }
         }
-        if let s = screen {
+        if !quiet, let s = screen {
             let bad = Bytes.hasPrefix(fresh, "SWIFTOS:FAULT") || Bytes.hasPrefix(fresh, "SWIFTOS:PANIC")
             var s = s
             s.write(fresh, bad ? s.color(0xff6060) : nil)
@@ -205,22 +211,44 @@ struct BringUp {
             raiseFault()
         }
 
+        if plan.runs(.memory) {
+            let c = BringUpCore.create(map)
+            shared.pointee.core = true
+            c.run(tree: platform.tree == .valid ? tree : nil, memory: memory)
+        }
+
         say("SWIFTOS:BRINGUP_OK")
         finish()
     }
 
     func panic(_ text: StaticString) -> Never {
+        AArch64.disableIRQs()
+        openReserve()
         say(text)
         finish()
     }
 
-    func fault(esr: UInt64, elr: UInt64, far: UInt64, vector: UInt64, lr: UInt64) -> Never {
-        // Reopen the writer over the whole buffer to use the reserve.
+    /// Reopens the writer over the whole buffer to use the reserve.
+    func openReserve() {
         let used = log.count
         var w = TextWriter(storage: logStorage)
         var i = 0
         while i < used { w.byte(logStorage[i]); i += 1 }
         log = w
+    }
+
+    func barked(pc: UInt64, lr: UInt64) -> Never {
+        openReserve()
+        let image = KernelLinkerLayout.kernelImage.start
+        emit { w in
+            w.text("SWIFTOS:FAULT watchdog pc="); w.hex(pc); w.text(" image+"); w.hex(pc &- image)
+            w.text(" lr="); w.hex(lr); w.text(" image+"); w.hex(lr &- image); w.byte(10)
+        }
+        finish()
+    }
+
+    func fault(esr: UInt64, elr: UInt64, far: UInt64, vector: UInt64, lr: UInt64) -> Never {
+        openReserve()
         let image = KernelLinkerLayout.kernelImage.start
         emit { w in
             w.text("SWIFTOS:FAULT vector="); w.decimal(vector)
@@ -233,10 +261,17 @@ struct BringUp {
     }
 
     func finish() -> Never {
-        let p = plan
+        AArch64.disableIRQs()
+        var p = plan
+        if let c = core {
+            c.service()
+            if !c.tearDown() && p.exit == .link { p.exit = .reset }
+            c.stopWatchdog()
+        }
+        let chosen = p
         emit { w in
             w.text("SWIFTOS:EXIT=")
-            if let h = p.hold { w.text(p.exitName); w.text(" after "); w.decimal(h); w.line("s") }
+            if let h = chosen.hold { w.text(chosen.exitName); w.text(" after "); w.decimal(h); w.line("s") }
             else { w.line("never") }
         }
         if let s = screen, record.screen.isValid { _ = s.snapshot(into: Self.area(record.screen)) }
@@ -271,4 +306,15 @@ func swiftOSHandoffMain(_ record: UInt64, _ state: UInt64, _ root: UInt64) {
 @_cdecl("swiftos_handoff_fault")
 func swiftOSHandoffFault(_ esr: UInt64, _ elr: UInt64, _ far: UInt64, _ vector: UInt64, _ lr: UInt64) {
     BringUp(shared: BringUp.storage).fault(esr: esr, elr: elr, far: far, vector: vector, lr: lr)
+}
+
+@_cdecl("swiftos_handoff_exception")
+func swiftOSHandoffException(_ frame: UInt64) -> UInt64 {
+    guard let c = BringUp(shared: BringUp.storage).core else { return 1 }
+    return c.exception(BringUpFrame(w: BringUp.words(frame)))
+}
+
+@_cdecl("swiftos_handoff_secondary")
+func swiftOSHandoffSecondary(_ index: UInt64, _ level: UInt64) {
+    BringUpCore(s: BringUpCore.storage).secondary(Int(index), level: level)
 }

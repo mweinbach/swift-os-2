@@ -41,7 +41,10 @@ bringup-host-test: $(HOST_MODULE_LIBS) $(HOST_BOOT_CORE_LIB)
 		-module-cache-path $(BUILD_DIR)/host-module-cache \
 		-I $(HOST_MODULE_DIR) Tests/Modules/TestSupport.swift \
 		Kernel/Graphics/BitmapFont.swift Kernel/BringUp/BringUpMap.swift \
-		Kernel/BringUp/BringUpScreen.swift Tests/Modules/BringUpTests.swift \
+		Kernel/BringUp/BringUpScreen.swift Kernel/BringUp/BringUpMemory.swift \
+		Kernel/BringUp/BringUpGIC.swift Kernel/BringUp/BringUpWatchdog.swift \
+		Kernel/BringUp/BringUpUser.swift \
+		Tests/Modules/BringUpTests.swift Tests/Modules/BringUpCoreTests.swift \
 		$(HOST_BOOT_CORE_LIB) $(HOST_MODULE_LIBS) -o $(BUILD_DIR)/bringup-host-tests
 	$(BUILD_DIR)/bringup-host-tests
 	$(PYTHON) Tests/Host/bringup_tool_test.py

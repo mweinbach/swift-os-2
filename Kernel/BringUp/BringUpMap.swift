@@ -6,13 +6,22 @@ struct BringUpMap {
     enum Kind {
         case device
         case uncached
+        case memory
+        case userCode
+        case userData
+        case userStack
 
-        /// Access flag and execute-never, with the MAIR index.
+        /// Access flag and execute permissions, with the MAIR index.
         var bits: UInt64 {
             let common: UInt64 = 0x0060_0000_0000_0400
             switch self {
             case .device: return common
             case .uncached: return common | 0x308
+            case .memory: return common | 0x304
+            // EL0 read-only and executable, never executable at EL1.
+            case .userCode: return 0x0020_0000_0000_07c4
+            case .userData: return common | 0x3c4
+            case .userStack: return common | 0x344
             }
         }
     }
@@ -29,6 +38,10 @@ struct BringUpMap {
     let level3Count: Int
     private(set) var used2 = 0
     private(set) var used3 = 0
+    /// More tables for either level once a pool runs out.
+    var spare: UnsafeMutablePointer<UInt64>?
+    var spareCount = 0
+    private(set) var usedSpare = 0
 
     /// Counts the second-level tables that the entry code already took.
     init(root: UnsafeMutablePointer<UInt64>, level2: UnsafeMutablePointer<UInt64>, level2Count: Int,
@@ -55,6 +68,28 @@ struct BringUpMap {
         return address(t) | 3
     }
 
+    mutating func extend(with tables: UnsafeMutablePointer<UInt64>, count: Int) {
+        spare = tables; spareCount = count; usedSpare = 0
+    }
+
+    var tableCount: Int { used2 + used3 + usedSpare }
+
+    private mutating func take(_ level: Int) -> UInt64 {
+        if level == 2 && used2 < level2Count { used2 += 1; return Self.fresh(level2, used2 - 1) }
+        if level == 3 && used3 < level3Count { used3 += 1; return Self.fresh(level3, used3 - 1) }
+        usedSpare += 1
+        return Self.fresh(spare!, usedSpare - 1)
+    }
+
+    var spareLeft: Int { spareCount - usedSpare }
+
+    /// A zeroed table outside both pools, for building a second address space.
+    mutating func spareTable() -> UnsafeMutablePointer<UInt64>? {
+        guard spareLeft > 0 else { return nil }
+        usedSpare += 1
+        return Self.table(Self.fresh(spare!, usedSpare - 1))
+    }
+
     func second(_ a: UInt64) -> UnsafeMutablePointer<UInt64>? {
         let e = root[Int(a >> 30)]
         return e & 3 == 3 ? Self.table(e) : nil
@@ -62,7 +97,10 @@ struct BringUpMap {
 
     /// The descriptor that maps `a`, or nil.
     func entry(for a: UInt64) -> UInt64? {
-        guard a < Self.limit, let t = second(a) else { return nil }
+        guard a < Self.limit else { return nil }
+        let top = root[Int(a >> 30)]
+        if top & 3 == 1 { return top }
+        guard let t = second(a) else { return nil }
         let e = t[Int((a >> 21) & 511)]
         if e & 3 == 1 { return e }
         guard e & 3 == 3 else { return nil }
@@ -71,8 +109,8 @@ struct BringUpMap {
     }
 
     /// Maps every page that `range` touches. Whole 2 MiB blocks get one
-    /// descriptor. Fails without changes when part of the range is mapped
-    /// already or the tables run out.
+    /// descriptor, and so do whole gigabytes of RAM. Fails without changes
+    /// when part of the range is mapped already or the tables run out.
     mutating func map(_ range: MMIORange, _ kind: Kind) -> Bool {
         guard range.isValid, range.base + range.length <= Self.limit else { return false }
         let start = range.base & ~(Self.page - 1)
@@ -83,6 +121,8 @@ struct BringUpMap {
         var b = start & ~(Self.block - 1)
         while b < end {
             let whole = b >= start && b + Self.block <= end
+            if root[Int(b >> 30)] & 3 == 1 { return false }
+            if Self.gigabyte(b, start, end, kind) && root[Int(b >> 30)] == 0 { b += Self.giga; continue }
             if let t = second(b) {
                 let e = t[Int((b >> 21) & 511)]
                 if e & 3 == 1 { return false }
@@ -99,19 +139,25 @@ struct BringUpMap {
             }
             b += Self.block
         }
-        guard need2 <= level2Count - used2, need3 <= level3Count - used3 else { return false }
+        let over = max(0, need2 - (level2Count - used2)) + max(0, need3 - (level3Count - used3))
+        guard over <= spareLeft else { return false }
 
         let bits = kind.bits
         b = start & ~(Self.block - 1)
         while b < end {
             let g = Int(b >> 30)
-            if root[g] & 3 != 3 { root[g] = Self.fresh(level2, used2); used2 += 1 }
+            if root[g] == 0 && Self.gigabyte(b, start, end, kind) {
+                root[g] = b | bits | 1
+                b += Self.giga
+                continue
+            }
+            if root[g] & 3 != 3 { root[g] = take(2) }
             let t = Self.table(root[g])
             let i = Int((b >> 21) & 511)
             if b >= start && b + Self.block <= end && t[i] == 0 {
                 t[i] = b | bits | 1
             } else {
-                if t[i] == 0 { t[i] = Self.fresh(level3, used3); used3 += 1 }
+                if t[i] == 0 { t[i] = take(3) }
                 let pages = Self.table(t[i])
                 var a = max(b, start)
                 while a < min(b + Self.block, end) {
@@ -122,5 +168,69 @@ struct BringUpMap {
             b += Self.block
         }
         return true
+    }
+
+    static var giga: UInt64 { 1 << 30 }
+
+    static func gigabyte(_ b: UInt64, _ start: UInt64, _ end: UInt64, _ kind: Kind) -> Bool {
+        kind == .memory && b & (giga - 1) == 0 && b >= start && b + giga <= end
+    }
+
+    /// Copies the root so that permissions inside mapped blocks can change
+    /// without editing live descriptors. Other tables stay shared.
+    mutating func fork() -> BringUpMap? {
+        guard let copy = spareTable() else { return nil }
+        var i = 0
+        while i < 512 { copy[i] = root[i]; i += 1 }
+        var m = BringUpMap(root: copy, level2: level2, level2Count: 0, level3: level3, level3Count: 0)
+        m.used2 = 0; m.used3 = 0
+        if let s = spare { m.extend(with: s + usedSpare * 512, count: spareLeft) }
+        usedSpare = spareCount
+        return m
+    }
+
+    /// Changes the permissions of pages inside mapped 2 MiB blocks of a
+    /// forked map. A nil kind unmaps them.
+    mutating func protect(_ range: MMIORange, _ kind: Kind?) -> Bool {
+        guard range.isValid, range.base + range.length <= Self.limit else { return false }
+        let start = range.base & ~(Self.page - 1)
+        let end = (range.base + range.length + Self.page - 1) & ~(Self.page - 1)
+        var b = start & ~(Self.block - 1)
+        while b < end {
+            let g = Int(b >> 30)
+            guard var t = second(b) else { return false }
+            if !owns(t) {
+                guard let copy = spareTable() else { return false }
+                var i = 0
+                while i < 512 { copy[i] = t[i]; i += 1 }
+                root[g] = Self.address(copy) | 3
+                t = copy
+            }
+            let i = Int((b >> 21) & 511)
+            let e = t[i]
+            if e & 3 == 1 {
+                guard let pages = spareTable() else { return false }
+                let attrs = e & ~Self.addressMask
+                var k = 0
+                while k < 512 { pages[k] = (b + UInt64(k) * Self.page) | attrs | 3; k += 1 }
+                t[i] = Self.address(pages) | 3
+            } else if e & 3 != 3 || !owns(Self.table(e)) {
+                return false
+            }
+            let pages = Self.table(t[i])
+            var a = max(b, start)
+            while a < min(b + Self.block, end) {
+                let k = Int((a >> 12) & 511)
+                if let kind { pages[k] = a | kind.bits | 3 } else { pages[k] = 0 }
+                a += Self.page
+            }
+            b += Self.block
+        }
+        return true
+    }
+
+    private func owns(_ t: UnsafeMutablePointer<UInt64>) -> Bool {
+        guard let s = spare else { return false }
+        return t >= s && t < s + usedSpare * 512
     }
 }

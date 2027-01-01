@@ -174,7 +174,12 @@ def options(a, token):
     return " ".join(filter(None, [f"id={token}", f"hold={a.hold}", "fault" if a.fault else "", a.args.strip()]))
 
 
-def verdict(log: str, token: str, fault=False):
+def hang_test(args: str):
+    m = re.search(r"(?:^|\s)hang=(bark|bite)(?:\s|$)", args or "")
+    return m.group(1) if m else None
+
+
+def verdict(log: str, token: str, fault=False, hang=None):
     """Returns None for a good run, or what went wrong."""
     lines = log.splitlines()
     if not lines:
@@ -184,6 +189,11 @@ def verdict(log: str, token: str, fault=False):
     if f"SWIFTOS:ID={token}" not in lines:
         return "the log belongs to another run"
     faulted = any(l.startswith("SWIFTOS:FAULT ") for l in lines)
+    if hang == "bark":
+        barked = any(l.startswith("SWIFTOS:FAULT watchdog ") for l in lines)
+        return None if barked else "the watchdog did not report the requested hang"
+    if hang == "bite":
+        return "the watchdog did not reset the machine"
     if fault:
         return None if faulted else "the kernel did not report the requested fault"
     if faulted:
@@ -238,6 +248,7 @@ def run(a, connect, reopen, errors, lost):
     if not path.exists():
         raise LoopError(f"{path} does not exist; run `make kernel-image`")
     token = secrets.token_hex(6)
+    hang = hang_test(a.args)
     settings = {"args": options(a, token), "return": "link"}
     if a.load:
         try:
@@ -275,10 +286,14 @@ def run(a, connect, reopen, errors, lost):
         elif saved := saved_result(link, status.get("", ""), token):
             log, screen = saved
             note("the link did not come up after the run; using the copy saved on the drive")
+        elif hang == "bite":
+            note(f"the machine restarted after {took:.0f} s without a log, as a watchdog reset should")
+            return
         else:
             if status.get("failed", "none") != "none" and status.get("trial", "none") == "none":
                 raise LoopError(f"the machine restarted after {took:.0f} s without a log. The loader refused "
-                                "the kernel, the kernel reset early, or the live system failed to start.")
+                                "the kernel, the kernel reset early, the watchdog reset the machine, "
+                                "or the live system failed to start.")
             raise LoopError(f"the machine came back after {took:.0f} s without a log")
     finally:
         link.close()
@@ -291,6 +306,6 @@ def run(a, connect, reopen, errors, lost):
     sys.stdout.write(log if log.endswith("\n") or not log else log + "\n")
     sys.stdout.flush()
     note(f"back after {took:.0f} s; saved in {out}")
-    problem = verdict(log, token, a.fault)
+    problem = verdict(log, token, a.fault, hang)
     if problem:
         raise LoopError(problem)

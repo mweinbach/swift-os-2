@@ -4,7 +4,7 @@ This plan covers what the SwiftOS kernel needs to run on the Lenovo Yoga
 Slim 7x Gen 11 (83QR, Snapdragon X2E-88-100 "Glymur", BIOS TCCN35WW, EC 1.35).
 Every hardware fact comes from one laptop, observed through the UEFI probe
 and the live Linux 7.4 survey described in
-[Snapdragon X2 bring-up](snapdragon-x2.md). Stages 0 and 1 have run on that
+[Snapdragon X2 bring-up](snapdragon-x2.md). Stages 0 to 2 have run on that
 laptop. The later stages are proposed work.
 
 Addresses are listed to explain the hardware. Drivers should still take them
@@ -87,8 +87,11 @@ must be mapped on demand by their drivers: the RPMh command database
   the SPMI arbiter, IPCC, and SMP2P.
 - Generic timer at 19.2 MHz, PPI 30 physical and 27 virtual. A memory-mapped
   timer at `0x17810000` serves as the broadcast timer.
-- Watchdog at `0x17600000` (`qcom,kpss-wdt`). The live system does not load
-  its driver, so it is untested.
+- Watchdog at `0x17600000` (`qcom,kpss-wdt`), INTID 32. Its device tree clock
+  is 32000 Hz and the counter measured about 32600 Hz. The live system does
+  not load its driver.
+- Firmware hands over `GICD_CTLR` as `0x10`: affinity routing on, two
+  security states, and no shared interrupts enabled.
 
 ### Shared SoC infrastructure
 
@@ -134,9 +137,9 @@ no device under UEFI.
 
 ## Where the current kernel falls short
 
-This table describes the main kernel path. The bring-up path from stage 1
-covers the load address, entry, bootstrap map, console, and PSCI rows for
-itself only.
+This table describes the main kernel path. The bring-up path from stages 1
+and 2 meets the memory, entry, console, PSCI, CPU, and extended SPI needs
+for itself only.
 
 | Area | Today | Needed |
 | --- | --- | --- |
@@ -181,8 +184,7 @@ in the firmware boot order. A round took 24 seconds. See
 - `make bringup-host-test` feeds the captured memory map and the relevant
   parts of the board tree to the kernel's parsers.
 
-A hung kernel still needs someone at the power button. The watchdog at
-`0x17600000` is the candidate fix.
+The watchdog from stage 2 recovers a hung kernel.
 
 ### 1. First output (done)
 
@@ -210,28 +212,59 @@ SWIFTOS:PSCI=1.1
 SWIFTOS:BRINGUP_OK
 ```
 
-### 2. Core kernel
+### 2. Core kernel (done)
 
-Extend the bring-up path one piece at a time, so that each step still returns
-its log. Once the GIC or other CPUs are in use, stop them and undo GIC
-changes before jumping to Linux.
+The bring-up path grew one piece at a time, and each piece returned its log.
 
-- Add the board to `BoardKind`, `Platform.discover`, and `BoardPolicy`, with
-  an optional serial port and `arm,psci-1.0`.
-- Feed the UEFI memory map to the allocator. Merge adjacent ranges, exclude
-  `no-map` and reserved ranges from every mapping, and grow the page table
-  and MMIO pools.
-- Bring up the GIC and timer. Add extended SPI support now, because the
-  keyboard needs it.
-- Start secondary CPUs. Replace the four hand-written per-CPU slots and the
-  three secondary stacks with tables. Record cluster and capacity for the
-  scheduler.
-- Seed entropy from FEAT_RNG.
+- **Watchdog.** `BringUpWatchdog` drives `qcom,kpss-wdt` behind
+  `WatchdogDriver`. After 10 seconds without service its interrupt reports
+  where the kernel was stuck and returns the log. After 20 seconds it resets
+  the machine. Both were tested on the laptop.
+- **Memory.** `BringUpMemory` adopts conventional memory from the UEFI map,
+  merges neighbors, and removes reserved and `no-map` ranges, the arena, and
+  the framebuffer. Loader and boot services memory is left alone. The map
+  uses 1 GiB blocks for whole gigabytes and has 128 spare tables.
+- **Interrupts.** `BringUpGIC` handles standard and extended SPIs. The kernel
+  raises one of each in software to prove delivery, and takes its tick from
+  the physical timer, with the virtual timer as a fallback. Both timers
+  worked on the laptop.
+- **CPUs.** `CorePlatform` reads affinity, cluster, and capacity from the
+  device tree. A table holds up to 32 CPUs. Each secondary starts through
+  PSCI, takes timer interrupts, and answers an inter-processor interrupt.
+- **Entropy.** FEAT_RNG seeds the ChaCha20 generator through the health
+  checks in `EntropyHealthMonitor`.
+- **EL0.** The existing `swiftos_user_init` workload runs with only its code,
+  constants, and stack accessible. The kernel checks its checksums and that
+  timer interrupts arrive while it runs.
+- Before jumping to Linux the kernel powers the secondaries off and restores
+  the GIC state it found. Linux then brought all 18 CPUs up again.
 
-Done when all 18 CPUs take timer interrupts and an EL0 thread runs.
+```text
+SWIFTOS:WATCHDOG=0x17600000 bark=10s bite=20s irq=32 clock=32000Hz measured=32650Hz
+SWIFTOS:ENTROPY=rndr bits=4096
+SWIFTOS:RAM free=31913MiB runs=23 largest=0x8c0000000+0x740000000 tables=34
+SWIFTOS:GIC_OK iidr=0x402143b ctlr=0x10 spi=960 espi=1024 masked=0 r=0x17080000
+SWIFTOS:TIMER_OK phys irq=30 ticks=10 ms=20
+SWIFTOS:IRQ_OK sgi=1 spi=991 espi=4172
+SWIFTOS:CPU17 mpidr=0x20500 cluster=2 cap=1024 midr=0x511f0021 el=2 ticks=10 ipi=1
+SWIFTOS:CLUSTER0 cpus=6/6 cap=764 midr=0x512f0021 ticks>=13
+SWIFTOS:CLUSTER1 cpus=6/6 cap=1024 midr=0x511f0021 ticks>=11
+SWIFTOS:CLUSTER2 cpus=6/6 cap=1024 midr=0x511f0021 ticks>=10
+SWIFTOS:SMP_OK cpus=18/18 online=18 clusters=3
+SWIFTOS:EL0_OK entry=0x82aaf000 calls=9 reports=8 ticks=5
+SWIFTOS:QUIESCED stopped=17 gic=restored
+```
+
+This is a proof that the pieces work. The secondaries only count interrupts,
+one EL0 thread runs on the boot CPU, and the main kernel's scheduler, monitor,
+and drivers are not connected to this path. QEMU's GIC has no extended SPIs
+and no KPSS watchdog, so those two rely on host tests and the laptop.
 
 ### 3. Device model
 
+- Connect the main kernel to the bring-up path: add the board to
+  `BoardKind`, `Platform.discover`, and `BoardPolicy` with an optional serial
+  port, and move the scheduler onto the larger CPU table.
 - Parse the device tree once into an indexed table, so lookups by phandle
   and supplier do not rescan the blob.
 - Give `DeviceDescriptor` variable-length lists of registers, interrupts, and
@@ -348,7 +381,6 @@ Each of Wi-Fi, GPU, and audio is a project on the scale of all earlier stages.
   registers would answer this.
 - Does the framebuffer stay lit indefinitely when nothing touches display
   clocks?
-- Does the watchdog at `0x17600000` reset the machine?
 - Is the PCIe link still up after `ExitBootServices`, and can firmware's
   SMMUv3 setup be reused?
 - Why does the USB 3 link reset? See

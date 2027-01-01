@@ -2,8 +2,9 @@
 
 This is the starting point for running SwiftOS on Snapdragon X2 laptops such
 as the Lenovo Yoga Slim 7x Gen 11. The UEFI probe and the live Linux capture
-have run on one 83QR with an X2E-88-100 and BIOS TCCN35WW, and so has an
-early bring-up path of the SwiftOS kernel. The
+have run on one 83QR with an X2E-88-100 and BIOS TCCN35WW, and so has a
+bring-up path of the SwiftOS kernel that takes timer interrupts on all 18
+CPUs and runs one EL0 thread. The
 [kernel plan](snapdragon-x2-kernel-plan.md) lays out what the rest takes.
 
 ## Target hardware
@@ -243,7 +244,7 @@ the gaps in the current kernel, and an ordered set of stages:
 
 1. A repeatable test loop through the [bootloader](bootloader-and-link.md#kernel-test-loop). Done.
 2. Handoff, relocation, and a framebuffer console. Done.
-3. Memory, interrupts, timers, and all 18 CPUs.
+3. Memory, interrupts, timers, and all 18 CPUs. Done.
 4. A device model that handles dependencies.
 5. Power, clocks, and pins.
 6. Keyboard and touch input.

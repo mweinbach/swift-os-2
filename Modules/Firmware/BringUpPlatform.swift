@@ -146,18 +146,34 @@ public extension TextWriter {
 
 public enum BringUpExit: UInt8 { case link, reset, off }
 
+/// How far a bring-up run goes. Each stage includes the ones before it.
+public enum BringUpStage: UInt8 { case early, memory, interrupts, smp, user }
+
+public enum BringUpHang: UInt8 { case none, bark, bite }
+
 /// How an early kernel run ends, from its command line:
 ///
 ///     hold=SECONDS|forever     time the screen stays up (default 10)
 ///     exit=auto|link|reset|off where control goes afterwards
 ///     fault                    raise an exception on purpose
 ///     id=TOKEN                 echoed in the log
+///     stage=early|memory|irq|smp|user   last stage to run (default user)
+///     watchdog=SECONDS|off     watchdog timeout (default 10)
+///     hang=bark|bite           stop responding, to test the watchdog
+///     timer=virt               use the virtual timer
+///     cpus=N                   start at most N CPUs
 public struct BringUpPlan {
     public static var defaultHold: UInt64 { 10 }
     /// Nil holds forever.
     public var hold: UInt64? = BringUpPlan.defaultHold
     public var exit = BringUpExit.reset
     public var fault = false
+    public var stage = BringUpStage.user
+    /// Zero leaves the watchdog off.
+    public var watchdog: UInt64 = 10
+    public var hang = BringUpHang.none
+    public var virtualTimer = false
+    public var cpuLimit = 0
     public var token = UnsafeRawBufferPointer(start: nil, count: 0)
     /// True when an option was not understood or could not be honored.
     public var ignored = false
@@ -176,8 +192,35 @@ public struct BringUpPlan {
             else { ignored = true }
         }
         fault = o.has("fault")
+        if o.has("stage") {
+            if o.is("stage", "early") { stage = .early }
+            else if o.is("stage", "memory") { stage = .memory }
+            else if o.is("stage", "irq") { stage = .interrupts }
+            else if o.is("stage", "smp") { stage = .smp }
+            else if !o.is("stage", "user") { ignored = true }
+        }
+        if o.has("watchdog") {
+            if o.is("watchdog", "off") { watchdog = 0 }
+            else if let n = o.number("watchdog"), n > 0 { watchdog = min(n, 30) }
+            else { ignored = true }
+        }
+        if o.has("hang") {
+            if o.is("hang", "bark") { hang = .bark }
+            else if o.is("hang", "bite") { hang = .bite }
+            else { ignored = true }
+        }
+        if o.has("timer") {
+            if o.is("timer", "virt") { virtualTimer = true }
+            else if !o.is("timer", "phys") { ignored = true }
+        }
+        if o.has("cpus") {
+            if let n = o.number("cpus"), n > 0 { cpuLimit = Int(min(n, 4096)) }
+            else { ignored = true }
+        }
         if let t = o.value("id") { token = t }
     }
+
+    public func runs(_ s: BringUpStage) -> Bool { stage.rawValue >= s.rawValue }
 
     public var exitName: StaticString {
         switch exit {

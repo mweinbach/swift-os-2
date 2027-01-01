@@ -19,6 +19,90 @@ public struct DeviceTreeNode {
     public var isMemory: Bool
     public var isReservedMemory: Bool
     public var noMap: Bool
+    public var phandle: UInt32 = 0
+    var properties = UnsafeRawBufferPointer(start: nil, count: 0)
+    var strings = UnsafeRawBufferPointer(start: nil, count: 0)
+    var interruptSpec = UnsafeRawBufferPointer(start: nil, count: 0)
+    /// Bytes per GIC interrupt specifier, or zero for other controllers.
+    var interruptStride = 0
+    var interruptSkew = 0
+    var rawRegisters = UnsafeRawBufferPointer(start: nil, count: 0)
+    /// Nonzero only when `reg` entries are plain physical addresses.
+    var flatCells = 0
+
+    /// The raw value of any property of this node.
+    public func property(_ name: StaticString) -> UnsafeRawBufferPointer? {
+        var cursor = 0
+        while let token = Bytes.be32(properties, cursor) {
+            cursor += 4
+            if token == 4 { continue }
+            guard token == 3, let length = Bytes.be32(properties, cursor),
+                  let nameOffset = Bytes.be32(properties, cursor + 4),
+                  let value = Bytes.slice(properties, at: cursor + 8, length: Int(length)),
+                  let key = DeviceTreeInventory.cString(strings, Int(nameOffset))
+            else { return nil }
+            if Bytes.equal(key, name) { return value }
+            cursor += 8 + ((Int(length) + 3) & ~3)
+        }
+        return nil
+    }
+
+    public func cell(_ name: StaticString, _ index: Int = 0) -> UInt32? {
+        guard let v = property(name) else { return nil }
+        return Bytes.be32(v, index * 4)
+    }
+
+    /// A property holding one or two cells, such as `redistributor-stride`.
+    public func number(_ name: StaticString) -> UInt64? {
+        guard let v = property(name), v.count == 4 || v.count == 8 else { return nil }
+        return DeviceTreeInventory.cells(v, 0, v.count / 4)
+    }
+
+    public func string(_ name: StaticString) -> UnsafeRawBufferPointer? {
+        guard let v = property(name) else { return nil }
+        return DeviceTreeInventory.cString(v, 0)
+    }
+
+    public func isCompatible(_ name: StaticString) -> Bool {
+        var hit = false
+        forEachCompatible { c in
+            hit = Bytes.equal(c, name)
+            return !hit
+        }
+        return hit
+    }
+
+    /// The interrupt at `index`. Only GIC interrupts resolve past the first.
+    public func interrupt(at index: Int) -> InterruptRoute {
+        if index == 0 { return interrupt }
+        guard index > 0, interruptStride > 0, index < interruptSpec.count / interruptStride else {
+            return InterruptRoute()
+        }
+        let o = index * interruptStride
+        if interruptSkew > 0 && Bytes.be32(interruptSpec, o) != Bytes.be32(interruptSpec, 0) {
+            return InterruptRoute()
+        }
+        return DeviceTreeInventory.gicRoute(interruptSpec, o + interruptSkew)
+    }
+
+    /// Every `reg` entry of a node whose addresses need no translation, as
+    /// memory and reserved-memory nodes do. Others yield the first two.
+    public func forEachRange(_ body: (MMIORange) -> Void) {
+        let ac = flatCells >> 4, sc = flatCells & 0xf
+        guard flatCells != 0 else {
+            if registers.isValid { body(registers) }
+            if auxiliaryRegisters.isValid { body(auxiliaryRegisters) }
+            return
+        }
+        let step = (ac + sc) * 4
+        var o = 0
+        while o + step <= rawRegisters.count {
+            let r = MMIORange(base: DeviceTreeInventory.cells(rawRegisters, o, ac) ?? 0,
+                              length: DeviceTreeInventory.cells(rawRegisters, o + ac * 4, sc) ?? 0)
+            if r.isValid { body(r) }
+            o += step
+        }
+    }
 
     public func forEachCompatible(_ body: (UnsafeRawBufferPointer) -> Bool) {
         var start = 0
@@ -83,6 +167,7 @@ public struct DeviceTreeInventory {
 
     let structure: UnsafeRawBufferPointer
     let strings: UnsafeRawBufferPointer
+    let reservations: UnsafeRawBufferPointer
     public let totalSize: Int
 
     public static func declaredSize(_ header: UnsafeRawBufferPointer) -> Int? {
@@ -103,6 +188,10 @@ public struct DeviceTreeInventory {
         else { return nil }
         self.structure = structure
         self.strings = strings
+        let reserved = Int(Bytes.be32(blob, 16) ?? 0)
+        reservations = reserved >= 40 && reserved < size
+            ? UnsafeRawBufferPointer(rebasing: whole[reserved..<size])
+            : UnsafeRawBufferPointer(start: nil, count: 0)
         totalSize = size
     }
 
@@ -125,6 +214,17 @@ public struct DeviceTreeInventory {
             index += 1
         }
         return value
+    }
+
+    /// Visits the entries of the header's memory reservation block.
+    public func forEachReservation(_ body: (MMIORange) -> Void) {
+        var o = 0
+        while let base = Bytes.be64(reservations, o), let length = Bytes.be64(reservations, o + 8),
+              base != 0 || length != 0 {
+            let r = MMIORange(base: base, length: length)
+            if r.isValid { body(r) }
+            o += 16
+        }
     }
 
     /// Reads a property of the root node.
@@ -296,6 +396,24 @@ public struct DeviceTreeInventory {
                 node.auxiliaryRegisters = translate(pending.reg, 1, depth, levels)
             }
             node.interrupt = route(pending, parent: level.interruptParent, controllers)
+            node.phandle = pending.phandle
+            node.strings = strings
+            node.rawRegisters = pending.reg
+            if level.addressCells <= 2 && level.sizeCells >= 1 && level.sizeCells <= 2,
+               depth == 1 || (depth == 2 && parent.hasRanges && parent.ranges.count == 0 && !parent.isPCI) {
+                node.flatCells = level.addressCells << 4 | level.sizeCells
+            }
+            if node.interrupt.domain == .system {
+                if pending.interrupts.count > 0 {
+                    node.interruptSpec = pending.interrupts
+                    node.interruptStride = (controllers.find(level.interruptParent)?.cells ?? 0) * 4
+                } else if let owner = Bytes.be32(pending.interruptsExtended, 0),
+                          let c = controllers.find(owner) {
+                    node.interruptSpec = pending.interruptsExtended
+                    node.interruptStride = (c.cells + 1) * 4
+                    node.interruptSkew = 4
+                }
+            }
             if node.dma.translation != .iommu {
                 node.dma.translation = node.registers.isValid ? .identity : .none
             }
@@ -325,6 +443,7 @@ public struct DeviceTreeInventory {
                 levels[depth] = level
                 pending = Pending(node: Self.blankNode())
                 pending.node.name = name
+                pending.node.properties = UnsafeRawBufferPointer(rebasing: structure[min(cursor, structure.count)...])
                 pending.open = true
             case 2:
                 flush()
@@ -413,24 +532,27 @@ public struct DeviceTreeInventory {
               spec.count >= controller.cells * 4,
               let first = Bytes.be32(spec, 0)
         else { return InterruptRoute() }
-        if controller.isGIC && controller.cells >= 3 {
-            let number = Bytes.be32(spec, 4) ?? 0
-            let flags = Bytes.be32(spec, 8) ?? 0
-            let id: UInt32
-            switch first {
-            case 0 where number < 988: id = number + 32
-            case 1 where number < 16: id = number + 16
-            case 2 where number < 1024: id = number + 4096 // extended SPI
-            case 3 where number < 64: id = number + 1056   // extended PPI
-            default: return InterruptRoute()
-            }
-            return InterruptRoute(domain: .system, number: id, trigger: Self.trigger(flags & 0xf))
-        }
+        if controller.isGIC && controller.cells >= 3 { return Self.gicRoute(spec, 0) }
         return InterruptRoute(
             domain: .secondary, number: first,
             trigger: controller.cells == 2 ? Self.trigger((Bytes.be32(spec, 4) ?? 0) & 0xf) : .unspecified,
             controller: owner
         )
+    }
+
+    static func gicRoute(_ spec: UnsafeRawBufferPointer, _ o: Int) -> InterruptRoute {
+        guard let first = Bytes.be32(spec, o), let number = Bytes.be32(spec, o + 4),
+              let flags = Bytes.be32(spec, o + 8)
+        else { return InterruptRoute() }
+        let id: UInt32
+        switch first {
+        case 0 where number < 988: id = number + 32
+        case 1 where number < 16: id = number + 16
+        case 2 where number < 1024: id = number + 4096 // extended SPI
+        case 3 where number < 64: id = number + 1056   // extended PPI
+        default: return InterruptRoute()
+        }
+        return InterruptRoute(domain: .system, number: id, trigger: trigger(flags & 0xf))
     }
 
     static func trigger(_ flags: UInt32) -> InterruptTrigger {
