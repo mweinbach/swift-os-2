@@ -89,6 +89,8 @@ public struct ACPITable {
     public var revision: UInt8 { bytes[8] }
     public var oemID: UnsafeRawBufferPointer { field(10, 6) }
     public var oemTableID: UnsafeRawBufferPointer { field(16, 8) }
+    public var oemRevision: UInt32 { u32(24) }
+    public var creatorID: UnsafeRawBufferPointer { field(28, 4) }
 
     public func `is`(_ text: StaticString) -> Bool { signature == ACPISignature.make(text) }
 
@@ -446,6 +448,7 @@ public struct ACPITPM2Table {
         case 2: interface = .acpiStart
         case 6: interface = .fifo
         case 7, 8: interface = .commandResponseBuffer
+        case 13: interface = .pluton
         case 11: interface = .firmwareSMC
         default: interface = .unknown
         }
@@ -539,31 +542,68 @@ public struct FirmwareSerialPort {
 /// are reported too, and computed identifiers are missed.
 public enum AMLIdentifierScanner {
     public static func scan(_ table: ACPITable, _ body: (HardwareName, _ isCompatible: Bool) -> Void) {
+        walk(table) { name, compatible, _ in body(name, compatible) }
+    }
+
+    /// Visits each `_HID`, classified by itself or by a `_CID` declared
+    /// immediately after it.
+    public static func scanDevices(_ table: ACPITable, _ body: (HardwareName, HardwareClassification) -> Void) {
+        let bytes = table.bytes
+        walk(table) { name, compatible, next in
+            guard !compatible, !name.isEmpty else { return }
+            var found = HardwareCatalog.classify(DeviceIdentity(bus: .acpi, name: name))
+            if found.deviceClass == .unknown, kind(bytes, next) == 0x43 {
+                _ = values(bytes, next + 5) { cid in
+                    guard found.deviceClass == .unknown else { return }
+                    let fallback = HardwareCatalog.classify(DeviceIdentity(bus: .acpi, name: cid))
+                    if fallback.deviceClass != .unknown {
+                        found.deviceClass = fallback.deviceClass
+                        found.requirements = fallback.requirements
+                        if found.vendor == .unknown { found.vendor = fallback.vendor }
+                    }
+                }
+            }
+            body(name, found)
+        }
+    }
+
+    private static func kind(_ bytes: UnsafeRawBufferPointer, _ offset: Int) -> UInt8? {
+        guard offset + 6 < bytes.count, bytes[offset] == 0x08, bytes[offset + 1] == 0x5f,
+              bytes[offset + 3] == 0x49, bytes[offset + 4] == 0x44
+        else { return nil }
+        let k = bytes[offset + 2]
+        return k == 0x48 || k == 0x43 ? k : nil
+    }
+
+    private static func walk(_ table: ACPITable, _ body: (HardwareName, Bool, Int) -> Void) {
         let bytes = table.bytes
         var offset = ACPITable.headerSize
         while offset + 6 < bytes.count {
             defer { offset += 1 }
-            guard bytes[offset] == 0x08, bytes[offset + 1] == 0x5f, bytes[offset + 3] == 0x49,
-                  bytes[offset + 4] == 0x44
-            else { continue }
-            let kind = bytes[offset + 2]
-            guard kind == 0x48 || kind == 0x43 else { continue }
-            let value = offset + 5
-            if bytes[value] == 0x12 {
-                // Package of identifiers.
-                guard let (length, used) = packageLength(bytes, value + 1),
-                      length > used, Bytes.fits(bytes.count, at: value + 1, length: length)
-                else { continue }
-                let end = value + 1 + length
-                var cursor = value + 1 + used + 1
-                while cursor < end, let (name, next) = constant(bytes, cursor, end) {
-                    body(name, kind == 0x43)
-                    cursor = next
-                }
-            } else if let (name, _) = constant(bytes, value, bytes.count) {
-                body(name, kind == 0x43)
-            }
+            guard let k = kind(bytes, offset) else { continue }
+            let end = values(bytes, offset + 5) { _ in }
+            _ = values(bytes, offset + 5) { body($0, k == 0x43, end) }
         }
+    }
+
+    /// Returns the offset after the value.
+    private static func values(_ bytes: UnsafeRawBufferPointer, _ value: Int, _ body: (HardwareName) -> Void) -> Int {
+        if bytes[value] == 0x12 {
+            // Package of identifiers.
+            guard let (length, used) = packageLength(bytes, value + 1),
+                  length > used, Bytes.fits(bytes.count, at: value + 1, length: length)
+            else { return value }
+            let end = value + 1 + length
+            var cursor = value + 1 + used + 1
+            while cursor < end, let (name, next) = constant(bytes, cursor, end) {
+                body(name)
+                cursor = next
+            }
+            return end
+        }
+        guard let (name, next) = constant(bytes, value, bytes.count) else { return value }
+        body(name)
+        return next
     }
 
     static func packageLength(_ bytes: UnsafeRawBufferPointer, _ offset: Int) -> (Int, Int)? {

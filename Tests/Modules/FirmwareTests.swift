@@ -109,6 +109,7 @@ struct FirmwareTests {
         body += [0x08] + Array("_HID".utf8) + [0x0c, 0x41, 0xd0, 0x0c, 0x0a]
         let pkg = [0x02, 0x0c, 0x41, 0xd0, 0x0c, 0x50] + [0x0d] + Array("MSFT0101".utf8) + [0]
         body += [0x08] + Array("_CID".utf8) + [0x12, UInt8(pkg.count + 1)] + pkg
+        body += hid("_HID", "QTEC0001") + hid("_CID", "PNP0C50")
         body += [0x08] + Array("_HID".utf8) + [0x0d, 0x41]
         var t = Blob("DSDT", 36 + body.count, rev: 2)
         t.put(36, body)
@@ -117,6 +118,7 @@ struct FirmwareTests {
 
     static func acpi() {
         var fadt = Blob("FACP", 276, rev: 6)
+        fadt.le(24, 0x8380, 4)
         fadt.le(112, 1 << 20, 4); fadt.le(129, 1, 2); fadt.le(140, 0x9000, 8)
         var gtdt = Blob("GTDT", 104 + 28, rev: 3)
         gtdt.le(56, 30, 4); gtdt.le(60, 6, 4); gtdt.le(64, 27, 4)
@@ -151,7 +153,7 @@ struct FirmwareTests {
         let root = ACPIRoot(rsdp: ACPIRootPointer(keep(rsdp.b))!, memory: mem)!
         check(root.count == 7 && root.find("SSDT") == nil)
         let s = ACPIPlatformSummary(root: root)
-        check(s.vendor == .qualcomm && s.malformedTables == 0)
+        check(s.vendor == .qualcomm && s.family == .snapdragonX1 && s.malformedTables == 0)
         check(s.processorCount == 2 && s.efficiencyClasses == 3)
         check(s.gicDistributor == 0x1700_0000 && s.gicVersion == 3 && s.itsCount == 1)
         check(s.gicRedistributor == MMIORange(base: 0x1708_0000, length: 0x48_0000))
@@ -174,10 +176,10 @@ struct FirmwareTests {
         AMLIdentifierScanner.scan(table(aml())) { n, c in
             ids.append((c ? "c:" : "h:") + String(decoding: (0..<Int(n.count)).map { n.byte(at: $0) }, as: UTF8.self))
         }
-        check(ids == ["h:QCOM0F10", "h:QCOM0F10", "c:PNP0C50", "h:PNP0C0A", "c:PNP0C50", "c:MSFT0101"], "\(ids)")
+        check(ids == ["h:QCOM0F10", "h:QCOM0F10", "c:PNP0C50", "h:PNP0C0A", "c:PNP0C50", "c:MSFT0101", "h:QTEC0001", "c:PNP0C50"], "\(ids)")
         var seen = 0
         let listed = render { InventoryReport.writeAMLIdentifiers(table(aml()), seen: storage(8), seenCount: &seen, to: &$0) }
-        check(listed == "device acpi QCOM0F10 unknown qualcomm\ndevice acpi PNP0C0A power-supply standard\n", listed)
+        check(listed == "device acpi QCOM0F10 i2c qualcomm\ndevice acpi PNP0C0A power-supply standard\ndevice acpi QTEC0001 input standard\n", listed)
 
         // x86 tables.
         var x86 = Blob("APIC", 44 + 8 + 12 + 16)
@@ -333,7 +335,7 @@ struct FirmwareTests {
         f.begin("")
         f.str("model", "Test Board")
         f.str("compatible", "lenovo,yoga-slim7x-gen11", "qcom,glymur")
-        f.cells("#address-cells", 2); f.cells("#size-cells", 2)
+        f.cells("#address-cells", 2); f.cells("#size-cells", 2); f.cells("interrupt-parent", 1)
         f.begin("cpus"); f.cells("#address-cells", 2); f.cells("#size-cells", 0)
         for i: UInt32 in 0..<3 { f.begin("cpu@\(i)"); f.str("device_type", "cpu"); f.cells("reg", 0, i << 8); f.end() }
         f.end()
@@ -345,12 +347,16 @@ struct FirmwareTests {
         f.begin("rng@10c3000"); f.str("compatible", "qcom,glymur-trng", "qcom,trng")
         f.cells("reg", 0, 0x010c_3000, 0, 0x1000); f.cells("interrupts", 0, 100, 4); f.end()
         f.begin("usb@a600000"); f.str("compatible", "qcom,glymur-dwc3", "qcom,snps-dwc3")
-        f.cells("reg", 0, 0x0a60_0000, 0, 0xfc100); f.cells("iommus", 5, 0x40); f.prop("dma-coherent", []); f.end()
+        f.cells("reg", 0, 0x0a60_0000, 0, 0xfc100); f.cells("iommus", 5, 0x40); f.prop("dma-coherent", [])
+        f.cells("interrupts-extended", 1, 2, 7, 4); f.end()
         f.begin("mmc@8804000"); f.str("compatible", "qcom,sdhci-msm-v5"); f.str("status", "disabled"); f.end()
         f.begin("i2c@a80000"); f.str("compatible", "qcom,geni-i2c"); f.cells("reg", 0, 0xa8_0000, 0, 0x4000)
         f.cells("#address-cells", 1); f.cells("#size-cells", 0)
-        f.begin("keyboard@3a"); f.str("compatible", "hid-over-i2c"); f.cells("reg", 0x3a); f.end()
+        f.begin("keyboard@3a"); f.str("compatible", "hid-over-i2c"); f.cells("reg", 0x3a)
+        f.cells("interrupts-extended", 2, 67, 8); f.end()
         f.end()
+        f.begin("intc"); f.str("compatible", "arm,gic-v3"); f.cells("#interrupt-cells", 3); f.cells("phandle", 1); f.end()
+        f.begin("tlmm"); f.str("compatible", "qcom,glymur-tlmm"); f.cells("#interrupt-cells", 2); f.cells("phandle", 2); f.end()
         f.end()
         f.end()
         let blob = f.finish()
@@ -360,6 +366,8 @@ struct FirmwareTests {
         check(tree.forEachNode { nodes[String(decoding: $0.name, as: UTF8.self)] = $0 })
         check(nodes["rng@10c3000"]?.registers == MMIORange(base: 0x10_010c_3000, length: 0x1000))
         check(nodes["rng@10c3000"]?.interrupt.number == 132)
+        check(nodes["usb@a600000"]?.interrupt.number == 4103)
+        check(nodes["keyboard@3a"]?.interrupt == InterruptRoute(domain: .secondary, number: 67, trigger: .levelLow, controller: 2))
         check(nodes["usb@a600000"]?.dma == DMARequirements(translation: .iommu, coherent: true, streamID: 0x40))
         check(nodes["mmc@8804000"]?.enabled == false)
         check(nodes["keyboard@3a"]?.rawAddress == 0x3a && nodes["keyboard@3a"]?.registers.isValid == false)

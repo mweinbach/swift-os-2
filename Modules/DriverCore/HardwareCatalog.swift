@@ -36,7 +36,9 @@ public enum HardwareCatalog {
         arm,pl031 rtc
         arm,sbsa-gwdt watchdog
         arm,psci* firmware
-        arm,scmi* perf
+        arm,scmi perf
+        arm,scmi-smc perf
+        arm,scmi-smc-param perf
         arm,smmu-v3 iommu
         arm,mmu-500 iommu
         arm,smmu-v2 iommu
@@ -150,6 +152,7 @@ public enum HardwareCatalog {
     static var acpiTable: StaticString {
         """
         PNP0C0A power-supply
+        QEMU0002 firmware
         ACPI0003 power-supply
         PNP0C0B cooling
         PNP0C0C input
@@ -168,6 +171,33 @@ public enum HardwareCatalog {
         ACPI000E rtc
         MSFT0101 tpm
         ARMH0011 serial
+        PNP0CA0 power-supply
+        PNP0CA1 usb-host
+        PNP0CA2 spmi
+        PNP0CA3 power-supply
+        PNP0D80 power-domain
+        ACPI0011 input
+        QCOM0F0A dma
+        QCOM0F0B spmi
+        QCOM0F0C gpio
+        QCOM0F10 i2c
+        QCOM0F16 serial
+        QCOM0F1B remoteproc fs
+        QCOM0F25 camera
+        QCOM0F32 camera
+        QCOM0F6B bluetooth f
+        QCOM0F85 entropy
+        QCOM0F8B usb-host
+        QCOM0F8C usb-host
+        QCOM0FED usb-host
+        QCOM0F8D security-proc fs
+        QCOM0F8E power-supply d
+        QCOM0FA6 npu fs
+        QCOM0FCA cellular f
+        QCOM1036 remoteproc fs
+        QCOM1045 audio d
+        QCOM1046 mailbox
+        QCOM24A5 storage
         QCOM0220 i2c
         QCOM0411 i2c
         QCOM2066 bluetooth f
@@ -264,7 +294,7 @@ public enum HardwareCatalog {
     }
 
     public static func classifyACPI(_ name: UnsafeRawBufferPointer) -> HardwareClassification {
-        let vendor = HardwareVendor(acpiID: name)
+        let vendor: HardwareVendor = Bytes.hasPrefix(name, "QEMU") ? .qemu : HardwareVendor(acpiID: name)
         guard let row = lookup(name, in: Bytes.view(acpiTable)) else {
             return HardwareClassification(.unknown, vendor)
         }

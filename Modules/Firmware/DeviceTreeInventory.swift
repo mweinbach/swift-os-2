@@ -11,7 +11,6 @@ public struct DeviceTreeNode {
     public var auxiliaryRegisters: MMIORange
     /// Raw first `reg` cell, meaningful for I2C, SPI, and CPU nodes.
     public var rawAddress: UInt64
-    /// Inferred from the property shape; see `DeviceTreeInventory`.
     public var interrupt: InterruptRoute
     public var dma: DMARequirements
     public var requirements: DeviceRequirements
@@ -57,10 +56,19 @@ public struct DeviceTreeNode {
 }
 
 struct DeviceTreeLevel {
-    var addressCells = 2
-    var sizeCells = 1
-    var childAddressCells = 2
-    var childSizeCells = 1
+    // Kept compact so the whole stack fits in a stack temporary.
+    var addressCells: Int { Int(packedCells & 0xff) }
+    var sizeCells: Int { Int(packedCells >> 8 & 0xff) }
+    var childAddressCells: Int {
+        get { Int(packedCells >> 16 & 0xff) }
+        set { packedCells = packedCells & ~0xff_0000 | UInt32(newValue & 0xff) << 16 }
+    }
+    var childSizeCells: Int {
+        get { Int(packedCells >> 24) }
+        set { packedCells = packedCells & 0xff_ffff | UInt32(newValue & 0xff) << 24 }
+    }
+    var packedCells: UInt32 = 0x0102_0102
+    var interruptParent: UInt32 = 0
     var ranges = UnsafeRawBufferPointer(start: nil, count: 0)
     var hasRanges = false
     var enabled = true
@@ -69,7 +77,7 @@ struct DeviceTreeLevel {
     var isPCI = false
 }
 
-/// Single-pass reader for flattened device trees, sized for large SoC trees.
+/// Allocation-free reader for flattened device trees, sized for large SoC trees.
 public struct DeviceTreeInventory {
     public static var maximumDepth: Int { 16 }
 
@@ -123,7 +131,8 @@ public struct DeviceTreeInventory {
     public func rootProperty(_ name: StaticString) -> UnsafeRawBufferPointer? {
         var result: UnsafeRawBufferPointer?
         withUnsafeTemporaryAllocation(of: DeviceTreeLevel.self, capacity: Self.maximumDepth) { levels in
-            _ = walk(levels, rootOnly: name, found: &result) { _ in }
+            var none = Controllers(items: UnsafeMutableBufferPointer(start: nil, count: 0))
+            _ = walk(levels, rootOnly: name, found: &result, controllers: &none, collect: false) { _ in }
         }
         return result
     }
@@ -162,7 +171,14 @@ public struct DeviceTreeInventory {
     public func forEachNode(_ body: (DeviceTreeNode) -> Void) -> Bool {
         var unused: UnsafeRawBufferPointer?
         return withUnsafeTemporaryAllocation(of: DeviceTreeLevel.self, capacity: Self.maximumDepth) { levels in
-            walk(levels, rootOnly: nil, found: &unused, body)
+            // Stays under 1 KiB so the compiler keeps it on the stack.
+            withUnsafeTemporaryAllocation(of: Controller.self, capacity: 64) { controllers in
+                var table = Controllers(items: controllers)
+                guard walk(levels, rootOnly: nil, found: &unused, controllers: &table, collect: true, { _ in }) else {
+                    return false
+                }
+                return walk(levels, rootOnly: nil, found: &unused, controllers: &table, collect: false, body)
+            }
         }
     }
 
@@ -172,12 +188,44 @@ public struct DeviceTreeInventory {
         var interrupts = DeviceTreeInventory.empty
         var interruptsExtended = DeviceTreeInventory.empty
         var open = false
+        var phandle: UInt32 = 0
+        var interruptCells = 0
+    }
+
+    struct Controller {
+        var phandle: UInt32
+        var packed: UInt32
+
+        init(phandle: UInt32, cells: Int, isGIC: Bool) {
+            self.phandle = phandle
+            packed = UInt32(truncatingIfNeeded: cells) | (isGIC ? 0x100 : 0)
+        }
+
+        var cells: Int { Int(packed & 0xff) }
+        var isGIC: Bool { packed & 0x100 != 0 }
+    }
+
+    struct Controllers {
+        let items: UnsafeMutableBufferPointer<Controller>
+        var count = 0
+
+        func find(_ phandle: UInt32) -> Controller? {
+            guard phandle != 0 else { return nil }
+            var i = 0
+            while i < count {
+                if items[i].phandle == phandle { return items[i] }
+                i += 1
+            }
+            return nil
+        }
     }
 
     private func walk(
         _ levels: UnsafeMutableBufferPointer<DeviceTreeLevel>,
         rootOnly: StaticString?,
         found: inout UnsafeRawBufferPointer?,
+        controllers: inout Controllers,
+        collect: Bool,
         _ body: (DeviceTreeNode) -> Void
     ) -> Bool {
         var cursor = 0
@@ -188,6 +236,21 @@ public struct DeviceTreeInventory {
             guard pending.open else { return }
             pending.open = false
             guard depth > 0, rootOnly == nil else { return }
+            if collect {
+                if pending.phandle != 0, pending.interruptCells > 0, controllers.count < controllers.items.count {
+                    var gic = false
+                    pending.node.forEachCompatible { c in
+                        gic = Bytes.equal(c, "arm,gic-v3") || Bytes.equal(c, "arm,gic-400")
+                            || Bytes.equal(c, "arm,cortex-a15-gic") || Bytes.equal(c, "arm,gic-v2")
+                        return !gic
+                    }
+                    controllers.items[controllers.count] = Controller(
+                        phandle: pending.phandle, cells: pending.interruptCells, isGIC: gic
+                    )
+                    controllers.count += 1
+                }
+                return
+            }
             var node = pending.node
             let level = levels[depth]
             let parent = levels[depth - 1]
@@ -199,7 +262,7 @@ public struct DeviceTreeInventory {
                 node.registers = translate(pending.reg, 0, depth, levels)
                 node.auxiliaryRegisters = translate(pending.reg, 1, depth, levels)
             }
-            node.interrupt = route(pending)
+            node.interrupt = route(pending, parent: level.interruptParent, controllers)
             if node.dma.translation != .iommu {
                 node.dma.translation = node.registers.isValid ? .identity : .none
             }
@@ -220,8 +283,8 @@ public struct DeviceTreeInventory {
                 var level = DeviceTreeLevel()
                 if depth > 0 {
                     let parent = levels[depth - 1]
-                    level.addressCells = parent.childAddressCells
-                    level.sizeCells = parent.childSizeCells
+                    level.packedCells = level.packedCells & 0xffff_0000 | parent.packedCells >> 16
+                    level.interruptParent = parent.interruptParent
                     level.enabled = parent.enabled
                     level.coherent = parent.coherent
                 }
@@ -281,6 +344,9 @@ public struct DeviceTreeInventory {
         else if `is`("reg") { pending.reg = value }
         else if `is`("#address-cells") { level.childAddressCells = Int(min(cell ?? 2, 8)) }
         else if `is`("#size-cells") { level.childSizeCells = Int(min(cell ?? 1, 8)) }
+        else if `is`("interrupt-parent") { level.interruptParent = cell ?? 0 }
+        else if `is`("#interrupt-cells") { pending.interruptCells = Int(min(cell ?? 0, 8)) }
+        else if `is`("phandle") || `is`("linux,phandle") { pending.phandle = cell ?? 0 }
         else if `is`("ranges") { level.ranges = value; level.hasRanges = true }
         else if `is`("status") {
             if !(Bytes.equal(text, "okay") || Bytes.equal(text, "ok")) { level.enabled = false }
@@ -303,32 +369,34 @@ public struct DeviceTreeInventory {
         else if `is`("firmware-name") { pending.node.requirements = pending.node.requirements.union(.firmware) }
     }
 
-    /// This walker does not resolve `interrupt-parent`. It infers the GIC
-    /// three-cell layout from the property shape, which suits inventory.
-    /// Drivers that enable interrupts must resolve the route exactly.
-    private func route(_ pending: Pending) -> InterruptRoute {
-        let spec = pending.interrupts
-        if spec.count == 0, pending.interruptsExtended.count >= 8 {
-            return InterruptRoute(
-                domain: .secondary,
-                number: Bytes.be32(pending.interruptsExtended, 4) ?? 0,
-                controller: Bytes.be32(pending.interruptsExtended, 0) ?? 0
-            )
+    private func route(_ pending: Pending, parent: UInt32, _ controllers: Controllers) -> InterruptRoute {
+        var spec = pending.interrupts
+        var owner = parent
+        if spec.count == 0, let phandle = Bytes.be32(pending.interruptsExtended, 0) {
+            owner = phandle
+            spec = UnsafeRawBufferPointer(rebasing: pending.interruptsExtended[4...])
         }
-        guard spec.count >= 4 else { return InterruptRoute() }
-        let width = spec.count % 12 == 0 ? 3 : (spec.count == 8 ? 2 : 1)
-        let first = Bytes.be32(spec, 0) ?? 0
-        if width == 3, let number = Bytes.be32(spec, 4), let flags = Bytes.be32(spec, 8),
-           first <= 1, number < 988 {
-            return InterruptRoute(
-                domain: .system,
-                number: number + (first == 0 ? 32 : 16),
-                trigger: Self.trigger(flags & 0xf)
-            )
+        guard let controller = controllers.find(owner),
+              spec.count >= controller.cells * 4,
+              let first = Bytes.be32(spec, 0)
+        else { return InterruptRoute() }
+        if controller.isGIC && controller.cells >= 3 {
+            let number = Bytes.be32(spec, 4) ?? 0
+            let flags = Bytes.be32(spec, 8) ?? 0
+            let id: UInt32
+            switch first {
+            case 0 where number < 988: id = number + 32
+            case 1 where number < 16: id = number + 16
+            case 2 where number < 1024: id = number + 4096 // extended SPI
+            case 3 where number < 64: id = number + 1056   // extended PPI
+            default: return InterruptRoute()
+            }
+            return InterruptRoute(domain: .system, number: id, trigger: Self.trigger(flags & 0xf))
         }
         return InterruptRoute(
             domain: .secondary, number: first,
-            trigger: width == 2 ? Self.trigger((Bytes.be32(spec, 4) ?? 0) & 0xf) : .unspecified
+            trigger: controller.cells == 2 ? Self.trigger((Bytes.be32(spec, 4) ?? 0) & 0xf) : .unspecified,
+            controller: owner
         )
     }
 

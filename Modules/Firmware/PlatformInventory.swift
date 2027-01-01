@@ -21,15 +21,23 @@ public struct ACPIPlatformSummary {
     public var debugSerial: FirmwareSerialPort?
     public var malformedTables = 0
     public var vendor = HardwareVendor.unknown
+    public var family = SoCFamily.unknown
 
     public init<M: FirmwareMemory>(root: ACPIRoot<M>) {
-        vendor = Self.vendor(oem: root.table.oemID)
+        vendor = Self.vendor(root.table)
+        if let fadt = root.find("FACP") {
+            if vendor == .unknown { vendor = Self.vendor(fadt) }
+            // Qualcomm firmware commonly stores the SoC number here.
+            if vendor == .qualcomm && fadt.oemRevision == 0x8380 { family = .snapdragonX1 }
+        }
         if let fadt = root.find("FACP").flatMap({ ACPIFixedDescription($0) }) {
             psci = fadt.psci
             hardwareReduced = fadt.hardwareReduced
             dsdtAddress = fadt.dsdtAddress
         }
         if let madt = root.find("APIC").flatMap({ ACPIInterruptTable($0) }) {
+            var frameLow = UInt64.max
+            var frameHigh: UInt64 = 0
             let ok = madt.forEach { entry in
                 switch entry {
                 case .localAPIC(_, let enabled):
@@ -40,8 +48,9 @@ public struct ACPIPlatformSummary {
                     guard enabled else { return }
                     processorCount += 1
                     efficiencyClasses |= UInt64(1) << UInt64(efficiency & 63)
-                    if gicRedistributor.length == 0 && redistributor != 0 {
-                        gicRedistributor = MMIORange(base: redistributor, length: 0x20000)
+                    if redistributor != 0 && redistributor <= UInt64.max - 0x20000 {
+                        frameLow = min(frameLow, redistributor)
+                        frameHigh = max(frameHigh, redistributor + 0x20000)
                     }
                 case let .gicDistributor(address, version):
                     gicDistributor = address
@@ -55,6 +64,10 @@ public struct ACPIPlatformSummary {
                 }
             }
             if !ok { malformedTables += 1 }
+            // Without a GICR entry, span the per-CPU frames from GICC entries.
+            if gicRedistributor.length == 0 && frameHigh > frameLow {
+                gicRedistributor = MMIORange(base: frameLow, length: frameHigh - frameLow)
+            }
         }
         timer = root.find("GTDT").flatMap { ACPITimerTable($0) }
         if let mcfg = root.find("MCFG").flatMap({ ACPIPCIConfigurationTable($0) }) {
@@ -78,9 +91,23 @@ public struct ACPIPlatformSummary {
         tpm = root.find("TPM2").flatMap { ACPITPM2Table($0) }
         serial = root.find("SPCR").flatMap { FirmwareSerialPort(spcr: $0) }
         debugSerial = root.find("DBG2").flatMap { FirmwareSerialPort(dbg2: $0) }
+
+        if vendor == .unknown && (serial ?? debugSerial)?.kind == .qualcommGENI { vendor = .qualcomm }
+        if family == .unknown {
+            switch vendor {
+            case .qualcomm: family = .qualcommGeneric
+            case .qemu: family = .qemuVirt
+            case .nvidia: family = .nvidiaGeneric
+            default: break
+            }
+        }
     }
 
-    static func vendor(oem: UnsafeRawBufferPointer) -> HardwareVendor {
+    static func vendor(_ table: ACPITable) -> HardwareVendor {
+        if Bytes.equal(table.creatorID, "QCOM") || Bytes.equal(table.oemTableID, "QCOMEDK2") {
+            return .qualcomm
+        }
+        let oem = table.oemID
         if Bytes.hasPrefix(oem, "QCOM") { return .qualcomm }
         if Bytes.hasPrefix(oem, "INTEL") { return .intel }
         if Bytes.hasPrefix(oem, "AMD") { return .amd }
@@ -321,8 +348,8 @@ public enum InventoryReport {
         seenCount: inout Int, to out: inout TextWriter
     ) {
         var count = seenCount
-        AMLIdentifierScanner.scan(table) { name, compatible in
-            guard !compatible, !name.isEmpty, count < seen.count else { return }
+        AMLIdentifierScanner.scanDevices(table) { name, found in
+            guard count < seen.count else { return }
             var index = 0
             while index < count {
                 if seen[index] == name { return }
@@ -330,9 +357,11 @@ public enum InventoryReport {
             }
             seen[count] = name
             count += 1
-            write(HardwareCatalog.classified(DeviceDescriptor(
-                identity: DeviceIdentity(bus: .acpi, name: name)
-            )), to: &out)
+            write(DeviceDescriptor(
+                identity: DeviceIdentity(bus: .acpi, name: name),
+                deviceClass: found.deviceClass, vendor: found.vendor,
+                requirements: found.requirements
+            ), to: &out)
         }
         seenCount = count
     }

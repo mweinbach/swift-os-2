@@ -84,6 +84,8 @@ public enum TPMInterface: UInt8, Equatable {
     case commandResponseBuffer
     case firmwareSMC
     case acpiStart
+    /// Command response buffer with Pluton.
+    case pluton
 }
 
 /// Moves one complete TPM 2.0 command and returns the response length.

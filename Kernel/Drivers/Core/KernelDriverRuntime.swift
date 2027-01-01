@@ -44,7 +44,17 @@ enum KernelDriverRuntime {
 
     /// Enumerates hardware and binds every available driver.
     static func start(console: EarlyConsole, platform: Platform) {
-        guard registryPointer == nil else { return }
+        guard bootPlatform == nil else { return }
+        bootPlatform = platform
+        bootConsole = console
+        if platform.policy.defersDriverActivation {
+            // Board services must work even if the registry cannot be allocated.
+            resolver = { bytes, count, now, out in
+                deliverResolverResult(RP1GEMNetworkRuntime.startDNS(
+                    hostname: UnsafeRawBufferPointer(start: bytes, count: count), nowTicks: now
+                ), to: out)
+            }
+        }
         let header: UnsafeMutableBufferPointer<DeviceRegistry>? = allocate(1)
         let deviceStorage: UnsafeMutableBufferPointer<DeviceRecord>? = allocate(deviceCapacity)
         let driverStorage: UnsafeMutableBufferPointer<DriverDescriptor>? = allocate(driverCapacity)
@@ -59,8 +69,6 @@ enum KernelDriverRuntime {
         registry.initialize(to: DeviceRegistry(storage: devices))
         registryPointer = registry
         interfaces = NetworkInterfaceTable(storage: links)
-        bootPlatform = platform
-        bootConsole = console
 
         enumerateCore(platform, into: &registry.pointee)
         KernelSecurityRuntime.discover(platform: platform, into: &registry.pointee)
@@ -82,11 +90,6 @@ enum KernelDriverRuntime {
         if QEMUVirtIOInputRuntime.finishActivation(console: console) {
             installService(swiftOSServiceQEMUVirtIOInput, owner: .input, in: .cooperative)
         }
-        if platform.policy.defersDriverActivation,
-           let hook = RaspberryPi5CooperativeRuntime.cooperativeServiceHook(for: platform.kind) {
-            installService(hook, owner: .board, in: .cooperative)
-        }
-
         KernelSecurityRuntime.report(to: console)
         console.write("SWIFTOS:DRIVERS_BOUND=")
         console.writeHex(UInt64(report.bound))
@@ -319,11 +322,6 @@ enum KernelDriverRuntime {
             supportedRequirements: .clocks,
             hooks: DriverHooks(probe: { _, raw in
                 KernelDriverRuntime.deferredNetwork = DeviceHandle(rawValue: raw)
-                KernelDriverRuntime.resolver = { bytes, count, now, out in
-                    deliverResolverResult(RP1GEMNetworkRuntime.startDNS(
-                        hostname: UnsafeRawBufferPointer(start: bytes, count: count), nowTicks: now
-                    ), to: out)
-                }
                 return ProbeResult.pending.rawValue
             })
         ))
@@ -408,7 +406,14 @@ enum KernelDriverRuntime {
     }
 
     static var cooperativeHook: KernelMonitorServiceHook? {
-        services.hasWork(in: .cooperative) ? swiftOSServiceDrivers : nil
+        if let platform = bootPlatform, platform.policy.defersDriverActivation {
+            if let hook = RaspberryPi5CooperativeRuntime.cooperativeServiceHook(for: platform.kind) {
+                installService(hook, owner: .board, in: .cooperative)
+            } else {
+                removeService(owner: .board)
+            }
+        }
+        return services.hasWork(in: .cooperative) ? swiftOSServiceDrivers : nil
     }
 
     static func attachNetwork(

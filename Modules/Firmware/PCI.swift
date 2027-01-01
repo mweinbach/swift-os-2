@@ -45,6 +45,7 @@ public struct PCIFunction: Equatable {
     /// Base of the first memory BAR assigned by firmware, or zero.
     public var firstMemoryBAR: UInt64
     public var parentBus: UInt8?
+    public var multifunction: Bool
 
     public var descriptor: DeviceDescriptor {
         HardwareCatalog.classified(DeviceDescriptor(
@@ -77,30 +78,10 @@ public enum PCIEnumerator {
                 while function < functions {
                     defer { function += 1 }
                     let address = PCIAddress(segment: window.segment, bus: bus, device: device, function: function)
-                    let id = access.read32(address, 0x00)
-                    let vendor = UInt16(truncatingIfNeeded: id)
-                    if vendor == 0xffff || vendor == 0 || vendor == 0x0001 { continue }
-                    let classWord = access.read32(address, 0x08)
-                    let header = UInt8(truncatingIfNeeded: access.read32(address, 0x0c) >> 16)
-                    if function == 0 && header & 0x80 != 0 { functions = 8 }
-                    let layout = header & 0x7f
-                    var entry = PCIFunction(
-                        address: address, vendorID: vendor,
-                        deviceID: UInt16(truncatingIfNeeded: id >> 16),
-                        classCode: classWord >> 8,
-                        revision: UInt8(truncatingIfNeeded: classWord),
-                        isBridge: layout == 1, secondaryBus: 0,
-                        firstMemoryBAR: 0, parentBus: parent
-                    )
-                    if layout <= 1 {
-                        entry.firstMemoryBAR = firstMemoryBAR(address, count: layout == 1 ? 2 : 6, &access)
-                    }
-                    if layout == 1 {
-                        let secondary = UInt8(truncatingIfNeeded: access.read32(address, 0x18) >> 8)
-                        entry.secondaryBus = secondary
-                        if secondary > bus && secondary <= window.endBus {
-                            queue.push(secondary, parent: bus)
-                        }
+                    guard let entry = inspect(address, parentBus: parent, access: &access) else { continue }
+                    if function == 0 && entry.multifunction { functions = 8 }
+                    if entry.isBridge && entry.secondaryBus > bus && entry.secondaryBus <= window.endBus {
+                        queue.push(entry.secondaryBus, parent: bus)
                     }
                     guard found < limit else { return found }
                     body(entry)
@@ -109,6 +90,29 @@ public enum PCIEnumerator {
             }
         }
         return found
+    }
+
+    public static func inspect<A: PCIConfigAccess>(
+        _ address: PCIAddress, parentBus: UInt8? = nil, access: inout A
+    ) -> PCIFunction? {
+        let id = access.read32(address, 0x00)
+        let vendor = UInt16(truncatingIfNeeded: id)
+        // 0x0001 signals a configuration retry on newer root ports.
+        if vendor == 0xffff || vendor == 0 || vendor == 0x0001 { return nil }
+        let classWord = access.read32(address, 0x08)
+        let header = UInt8(truncatingIfNeeded: access.read32(address, 0x0c) >> 16)
+        let layout = header & 0x7f
+        return PCIFunction(
+            address: address, vendorID: vendor,
+            deviceID: UInt16(truncatingIfNeeded: id >> 16),
+            classCode: classWord >> 8,
+            revision: UInt8(truncatingIfNeeded: classWord),
+            isBridge: layout == 1,
+            secondaryBus: layout == 1 ? UInt8(truncatingIfNeeded: access.read32(address, 0x18) >> 8) : 0,
+            firstMemoryBAR: layout <= 1 ? firstMemoryBAR(address, count: layout == 1 ? 2 : 6, &access) : 0,
+            parentBus: parentBus,
+            multifunction: header & 0x80 != 0
+        )
     }
 
     static func firstMemoryBAR<A: PCIConfigAccess>(_ address: PCIAddress, count: Int, _ access: inout A) -> UInt64 {
