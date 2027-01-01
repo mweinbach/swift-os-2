@@ -146,7 +146,7 @@ def read_tree(path: Path) -> dict:
 
 
 def extract(image: Path, folder: str, dest: Path) -> None:
-    """Copy the files of one top-level directory out of an image."""
+    """Copy the files of one directory out of an image."""
     raw = image.read_bytes()
     vol = raw[PART_START * SECTOR:(PART_START + PART_SECTORS) * SECTOR]
     reserved, = struct.unpack_from("<H", vol, 14)
@@ -176,13 +176,15 @@ def extract(image: Path, folder: str, dest: Path) -> None:
             yield (f"{base}.{ext}" if ext else base), e[11], (hi << 16) | lo, size
 
     dest.mkdir(parents=True, exist_ok=True)
-    for name, attr, cluster, _ in entries(root):
-        if name == folder.upper() and attr & 0x10:
-            for child, cattr, c, size in entries(cluster):
-                if not cattr & 0x10:
-                    (dest / child).write_bytes(chain(c)[:size])
-            return
-    raise SystemExit(f"{folder} not found in {image}")
+    current = root
+    for part in folder.upper().split("/"):
+        match = [c for name, attr, c, _ in entries(current) if name == part and attr & 0x10]
+        if not match:
+            raise SystemExit(f"{folder} not found in {image}")
+        current = match[0]
+    for child, cattr, c, size in entries(current):
+        if not cattr & 0x10:
+            (dest / child).write_bytes(chain(c)[:size])
 
 
 def main() -> int:

@@ -37,40 +37,86 @@ Facts for the Glymur Yoga, taken from the upstream device tree
 - Three USB-C ports and no exposed serial port. The debug UART in the tables
   is a GENI UART at `0x894000`.
 
-## Step 1: run the UEFI probe
+## Step 1: capture hardware data
 
-The probe is an EFI application written in Embedded Swift. It reports the
-exception level, CPU identity and security features, SMBIOS identity, memory
-map, framebuffer, Secure Boot state, entropy sources, ACPI summary, and PCI
-functions.
+`tools/swiftos_capture.py` turns a FAT32 USB drive into a capture drive:
 
 ```sh
-make uefi-probe                         # .build/uefi/esp/
-make uefi-image UEFI_DTB=board.dtb      # .build/uefi/swiftos-probe.img
-make uefi-smoke                         # boot it under EDK2 in QEMU
+python3 tools/swiftos_capture.py prepare            # or: make capture-drive
+python3 tools/swiftos_capture.py prepare /Volumes/USB --dtb board.dtb
 ```
 
-Copy the contents of `.build/uefi/esp/` to a FAT32 USB stick, or write the
-image to one. `UEFI_DTB` is optional and adds an inventory of that tree.
+It picks the only mounted USB drive, or takes a mount point. It copies files
+and never erases the drive. Options: `--no-firmware` skips firmware binaries,
+`--poweroff` shuts down when done, and `--basic` saves only the summary and
+ACPI tables if a later stage hangs.
 
 Before booting it on a laptop:
 
 1. Save the BitLocker recovery key. Changing Secure Boot can trigger recovery.
 2. Disable Secure Boot in firmware setup. The probe is unsigned.
-3. Boot from the USB stick through the one-time boot menu.
+3. Boot from the USB drive through the one-time boot menu.
 
-The probe does not call `ExitBootServices`, change UEFI variables, or touch
-device registers. It reads PCI configuration through firmware. It writes only
-inside `\SWIFTOS` on the volume it was loaded from, and only if that directory
-exists: `REPORT.TXT` plus each ACPI table. It skips MSDM and SLIC, which hold
-product keys, and omits SMBIOS serial numbers. Press R to restart, S to shut
-down, or another key to return to firmware.
+The probe is an EFI application written in Embedded Swift. Each boot writes a
+new `SWIFTOS/RUNnnn` folder containing:
 
-Inspect saved tables or a device tree offline:
+- `REPORT.TXT`: exception level, identity, memory, framebuffer, Secure Boot,
+  entropy, and an ACPI summary.
+- Every ACPI table except MSDM and SLIC, which hold product keys.
+- `CAPTURE.TXT`: CPU ID and MMU registers, cache sizes, firmware component
+  versions, display modes and EDID, TPM capabilities, full PCI configuration
+  space and BARs, disks and partitions, USB and HID descriptors, UEFI variable
+  names, and installed protocols.
+- `MEMMAP.BIN`, `SMBIOS.BIN` with serial numbers and UUIDs removed, and
+  `FIRMWARE.DTB` if firmware supplies a device tree.
+- `FWnnnn.BIN`: firmware images found on FAT volumes of internal disks.
+
+`STATUS.TXT` names the stage in progress, so a hang leaves partial results.
+The probe stays inside UEFI boot services and writes only to its own volume.
+It asks firmware to attach drivers to internal storage so those volumes are
+visible. It reads no device registers directly and saves the contents of only
+a few boot-state variables. Press R to restart, S to shut down, or another key
+to return to firmware.
+
+### Data the boot probe cannot reach
+
+UEFI cannot read the NTFS or BitLocker volume where Windows keeps the signed
+DSP, GPU, and Wi-Fi firmware, and the probe does not read GPIO registers. The
+drive carries two collectors for that:
+
+- `COLLECT-WINDOWS.cmd` copies SoC firmware from the driver store, plus the
+  device list, assigned memory and interrupts, EDID, and ACPI tables, into
+  `SWIFTOS/WINnnn`.
+- `sudo sh SWIFTOS/collect-linux.sh` records live pin configuration, GPIO
+  state, clocks, regulators, power domains, HID descriptors, and the kernel
+  log into `SWIFTOS/LINUXnnn`.
+
+### Bring the results back
 
 ```sh
+python3 tools/swiftos_capture.py collect            # or: make capture-collect
+python3 tools/swiftos_capture.py decode DIR --dtb board.dtb
+```
+
+`collect` copies each capture into a local `capture-*` folder and adds a
+`decoded` folder with `SUMMARY.md`, `acpi-devices.txt`, `pins.csv`,
+`buses.csv`, `memory-map.csv`, `capture.json`, and the firmware files under
+their original names. `capture-share.zip` leaves out firmware binaries.
+
+Pins, I2C and SPI addresses, interrupts, and HID descriptor registers are
+extracted from ACPI without executing it. Alternatives for optional parts all
+appear, and values computed at run time are missing or marked with `?`.
+Qualcomm ACPI GPIO numbers do not always equal SoC pin numbers. Passing the
+board's device tree adds its pin assignments and lists required firmware.
+
+### Manual use
+
+```sh
+make uefi-probe                         # .build/uefi/esp/
+make uefi-image UEFI_DTB=board.dtb      # .build/uefi/swiftos-probe.img
+make uefi-smoke                         # boot it under EDK2 in QEMU
 make inventory
-.build/swiftos-inventory /path/to/SWIFTOS
+.build/swiftos-inventory /path/to/RUN001
 .build/swiftos-inventory board.dtb
 ```
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -19,10 +20,23 @@ def builder(*args) -> None:
     subprocess.run([sys.executable, str(BUILDER), *map(str, args)], check=True)
 
 
+FIRMWARE_BLOB = b"\x7fELF" + bytes(range(256)) * 6000  # Spans several copy chunks.
+
+
+def internal_disk(scratch: Path) -> Path:
+    tree = scratch / "internal"
+    (tree / "EFI/OEM").mkdir(parents=True)
+    (tree / "EFI/OEM/ADSP.MBN").write_bytes(FIRMWARE_BLOB)
+    (tree / "PRIVATE.TXT").write_bytes(b"personal")
+    image = scratch / "nvme.img"
+    builder(tree, image)
+    return image
+
+
 def boot(qemu: str, firmware: Path, image: Path, scratch: Path, timeout: float,
          machine: str, extra: list[str]) -> str:
     nvme = scratch / "nvme.img"
-    nvme.write_bytes(bytes(1 << 20))
+    before = hashlib.sha256(nvme.read_bytes()).digest()
     cmd = [qemu, "-machine", machine, "-cpu", "max", "-smp", "4", "-m", "1024M",
            "-bios", str(firmware), "-display", "none", "-monitor", "none",
            "-serial", "stdio", "-no-reboot", "-nic", "none",
@@ -37,7 +51,7 @@ def boot(qemu: str, firmware: Path, image: Path, scratch: Path, timeout: float,
         output = result.stdout
     except subprocess.TimeoutExpired as error:
         raise AssertionError("probe timed out:\n" + (error.stdout or b"").decode("utf-8", "replace"))
-    if nvme.read_bytes() != bytes(1 << 20):
+    if hashlib.sha256(nvme.read_bytes()).digest() != before:
         raise AssertionError("probe modified an unrelated disk")
     return output.decode("utf-8", "replace").replace("\r", "")
 
@@ -77,11 +91,13 @@ def main() -> int:
         subprocess.run([qemu, "-machine", f"virt,gic-version=3,dumpdtb={dtb}", "-cpu", "max",
                         "-smp", "4", "-display", "none"], check=True, capture_output=True)
 
+        internal_disk(scratch)
         image = stage(args.app, scratch, dtb)
         smbios = ["-smbios", "type=1,manufacturer=LENOVO,product=83QR,"
                   "version=Yoga Slim 7 14Q8Y11,serial=SECRET123,family=Yoga Slim 7 14Q8Y11",
                   "-smbios", "type=4,manufacturer=Qualcomm,"
-                  "version=Snapdragon X2 Elite Extreme - X2E96100"]
+                  "version=Snapdragon X2 Elite Extreme - X2E96100",
+                  "-device", "qemu-xhci", "-device", "usb-kbd"]
         console = boot(qemu, args.firmware, image, scratch, args.timeout,
                        "virt,gic-version=3,iommu=smmuv3", smbios)
         expect(console, r"SWIFTOS:UEFI_PROBE$", r"^cpu.el: 1$", r"^uefi.boot_current: 0x", r"^board: lenovo-yoga-slim-7x-gen11$",
@@ -89,16 +105,32 @@ def main() -> int:
                r"^acpi.cpus: 4$", r"^acpi.psci: hvc$", r"^acpi.gic_version: 3$",
                r"^acpi.timer_irq: 30$", r"^acpi.iommu_kind: smmu-v3$",
                r"^display: \d+x\d+ .*bgrx", r"^security.entropy_sources: [12]$",
-               r"^saved \d+ files to \\SWIFTOS$", r"SWIFTOS:UEFI_PROBE_DONE")
-        builder("--extract", "SWIFTOS", image, scratch / "out")
+               r"^saved \d+ files to \\SWIFTOS\\RUN001$", r"SWIFTOS:UEFI_PROBE_DONE")
+        builder("--extract", "SWIFTOS/RUN001", image, scratch / "out")
         files = {f.name: f.read_bytes() for f in (scratch / "out").iterdir()}
         report = files["REPORT.TXT"].decode()
         expect(report, r"^device pci [0-9a-f]{4}:[0-9a-f]{4} class=010802 .* storage ",
                r"^device pci 1af4:10[04][45] .* entropy virtio", r"^device acpi ",
                r"^dt.source: file$", r"^dt.soc_mismatch: yes$", r"^dt.cpus: 4$", r"^device dt arm,pl011 serial arm mmio=0x9000000",
                r"^memmap 7 ")
-        if "SECRET123" in report:
-            raise AssertionError("report leaked the SMBIOS serial number")
+        capture = files["CAPTURE.TXT"].decode()
+        if "SECRET123" in report + capture or b"SECRET123" in files["SMBIOS.BIN"]:
+            raise AssertionError("capture leaked the SMBIOS serial number")
+        if b"LENOVO" not in files["SMBIOS.BIN"]:
+            raise AssertionError("SMBIOS copy lost the manufacturer")
+        if files["STATUS.TXT"] != b"complete\n":
+            raise AssertionError(f"capture stopped at {files['STATUS.TXT']!r}")
+        expect(capture, r"^reg name=id_aa64mmfr0_el1 value=0x[1-9a-f]", r"^reg name=sctlr_elx value=0x",
+               r"^cache level=1 ", r"^config guid=8868e871-", r"^acpi .* sig=FACP .* checksum_ok=1$",
+               r"^gop index=0 ", r"^mode gop=0 ", r"^pci .* config=361b1000", r"^bar .* size=0x",
+               r"^block .* boot=1 ", r"^var .* name=BootCurrent .* value=",
+               r"^protocol guid=964e5b22-6459-11d2-8e39-00a0c969723b ",
+               r"^usb device=1201.* product=QEMU%20USB%20Keyboard hid=0501",
+               r"^file .* path=/efi/oem/adsp.mbn firmware=1 saved=FW0.BIN$")
+        if re.search(r"^var .* name=Boot0000 .* value=", capture, re.M) or "private.txt" in capture:
+            raise AssertionError("capture recorded data outside its allowlist")
+        if files.get("FW0.BIN") != FIRMWARE_BLOB:
+            raise AssertionError("copied firmware differs from the source")
         tables = [v for k, v in files.items() if k.endswith(".AML")]
         signatures = {t[:4] for t in tables}
         if not {b"DSDT", b"FACP", b"APIC", b"GTDT", b"MCFG", b"IORT"} <= signatures:
@@ -116,7 +148,7 @@ def main() -> int:
         console = boot(qemu, args.firmware, image, scratch, args.timeout,
                        "virt,gic-version=3,virtualization=on", [])
         expect(console, r"^cpu.el: 2$", r"^acpi.psci: smc$", r"^soc: qemu-virt$",
-               r"SWIFTOS:UEFI_PROBE_DONE")
+               r"^capture finished$", r"SWIFTOS:UEFI_PROBE_DONE")
 
     print(f"uefi probe smoke: EL1 and EL2 boots passed, {len(tables)} ACPI tables saved")
     return 0

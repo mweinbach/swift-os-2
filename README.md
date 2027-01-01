@@ -190,6 +190,8 @@ make virtio-block-swiftfs-smoke
 make smp-el0-smoke
 make cpu-config-smoke
 make uefi-smoke
+make capture-drive                      # USB drive that captures hardware data
+make capture-collect                    # fetch and decode the results
 make test
 ```
 

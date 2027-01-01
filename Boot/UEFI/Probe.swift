@@ -81,7 +81,10 @@ struct EFIRandom: EntropySource {
 struct Probe {
     let system: EFISystem
     let volume: EFIVolume?
-    let saving: Bool
+    let sink: CaptureSink?
+    var saving: Bool { sink != nil }
+    var rawMap = UnsafeRawBufferPointer(start: nil, count: 0)
+    var mapStride = 0
     let console: UnsafeMutableBufferPointer<UInt16>
     var out: TextWriter
     var memory: ProbeMemory
@@ -101,9 +104,11 @@ struct Probe {
         out = TextWriter(storage: report)
         registry = DeviceRegistry(storage: records)
         volume = EFIVolume(system: system)
-        saving = volume?.exists("\\SWIFTOS") ?? false
+        if let volume, volume.exists("\\SWIFTOS") { sink = CaptureSink(volume: volume) } else { sink = nil }
         memory = ProbeMemory(map: nil)
         if let (size, stride) = system.memoryMap(into: mapBuffer) {
+            rawMap = UnsafeRawBufferPointer(start: mapBuffer.baseAddress, count: size)
+            mapStride = stride
             memory = ProbeMemory(map: EFIMemoryMap(
                 bytes: UnsafeRawBufferPointer(start: mapBuffer.baseAddress, count: size),
                 descriptorSize: stride
@@ -178,19 +183,26 @@ struct Probe {
         reportMemoryMap()
         if let tree { InventoryReport.write(tree: tree, to: &out) }
         if out.truncated { say("warning: report truncated\n") }
-        if saving {
+        if let sink {
             save("REPORT.TXT", out.written)
+            if volume?.exists("\\SWIFTOS\\BASIC") != true, var capture = Capture(system: system, sink: sink) {
+                say("capturing hardware details...\n")
+                capture.run(memoryMap: rawMap, stride: mapStride, root: root,
+                            copyFirmware: volume?.exists("\\SWIFTOS\\NOFW") != true)
+                say("capture finished\n")
+            }
             var line = LineBuffer()
             withUnsafeMutableBytes(of: &line) { raw in
                 var w = TextWriter(storage: raw)
-                w.text("saved "); w.decimal(UInt64(saved)); w.text(" files to \\SWIFTOS")
+                w.text("saved "); w.decimal(UInt64(saved)); w.text(" files to \\SWIFTOS\\")
+                CaptureSink.writeRun(sink.run, to: &w)
                 if saveFailures > 0 { w.text(", failed "); w.decimal(UInt64(saveFailures)) }
                 w.byte(10)
                 system.print(w.written, scratch: console)
             }
         } else {
             flush()
-            say("report not saved: no \\SWIFTOS directory on the boot volume\n")
+            say("report not saved: no writable \\SWIFTOS directory on the boot volume\n")
         }
         finish()
     }
@@ -202,6 +214,12 @@ struct Probe {
     func finish() {
         if volume?.exists("\\SWIFTOS\\AUTOEXIT") == true {
             say("SWIFTOS:UEFI_PROBE_DONE\n")
+            system.reset(shutdown: true)
+            return
+        }
+        if volume?.exists("\\SWIFTOS\\POWEROFF") == true {
+            say("SWIFTOS:UEFI_PROBE_DONE\nPowering off in 10 seconds.\n")
+            system.stall(microseconds: 10_000_000)
             system.reset(shutdown: true)
             return
         }
@@ -227,15 +245,8 @@ struct Probe {
     }
 
     mutating func save(_ name: UnsafeRawBufferPointer, _ data: UnsafeRawBufferPointer) {
-        guard saving, let volume else { return }
-        var line = LineBuffer()
-        let ok = withUnsafeMutableBytes(of: &line) { raw -> Bool in
-            var w = TextWriter(storage: raw)
-            w.text("\\SWIFTOS\\")
-            w.raw(name)
-            return volume.write(w.written, data)
-        }
-        if ok { saved += 1 } else { saveFailures += 1 }
+        guard let sink else { return }
+        if sink.save(name, data) { saved += 1 } else { saveFailures += 1 }
     }
 
     mutating func saveTable(_ table: ACPITable, index: Int) {
@@ -318,7 +329,7 @@ struct Probe {
     /// Prefers `\SWIFTOS\BOARD.DTB` from the boot volume over a tree
     /// installed by firmware.
     mutating func loadDeviceTree() -> DeviceTreeInventory? {
-        if saving, let volume, volume.exists("\\SWIFTOS\\BOARD.DTB") {
+        if let volume, volume.exists("\\SWIFTOS\\BOARD.DTB") {
             if let buffer = system.allocate(4 << 20),
                let size = volume.read("\\SWIFTOS\\BOARD.DTB", into: buffer),
                let tree = DeviceTreeInventory(UnsafeRawBufferPointer(start: buffer.baseAddress, count: size)) {

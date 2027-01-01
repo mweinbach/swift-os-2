@@ -31,6 +31,7 @@ typealias Fn1 = @convention(c) (UInt64, UInt64) -> UInt64
 typealias Fn2 = @convention(c) (UInt64, UInt64, UInt64) -> UInt64
 typealias Fn3 = @convention(c) (UInt64, UInt64, UInt64, UInt64) -> UInt64
 typealias Fn4 = @convention(c) (UInt64, UInt64, UInt64, UInt64, UInt64) -> UInt64
+typealias Fn6 = @convention(c) (UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64) -> UInt64
 
 /// Calls `body` with the address of a temporary value.
 func withOut<T, R>(_ value: inout T, _ body: (UInt64) -> R) -> R {
@@ -64,6 +65,13 @@ struct GUID {
     static var rng: GUID { GUID(0x3152bca5, 0xeade, 0x433d, 0x862e_c01c_dc29_1f44) }
     static var tcg2: GUID { GUID(0x607f766c, 0x7455, 0x42be, 0x930b_e4d7_6db2_720f) }
     static var pciIO: GUID { GUID(0x4cf5b200, 0x68b8, 0x4ca5, 0x9eec_b23e_3f50_029a) }
+    static var blockIO: GUID { GUID(0x964e5b21, 0x6459, 0x11d2, 0x8e39_00a0_c969_723b) }
+    static var devicePath: GUID { GUID(0x09576e91, 0x6d3f, 0x11d2, 0x8e39_00a0_c969_723b) }
+    static var fileInfo: GUID { GUID(0x09576e92, 0x6d3f, 0x11d2, 0x8e39_00a0_c969_723b) }
+    static var edidDiscovered: GUID { GUID(0x1c0c34f6, 0xd380, 0x41fa, 0xa049_8ad0_6c1a_66aa) }
+    static var edidActive: GUID { GUID(0xbd8c1056, 0x9f36, 0x44ec, 0x92a8_a633_7f81_7986) }
+    static var usbIO: GUID { GUID(0x2b2f68d6, 0x0cd2, 0x44cf, 0x8e8b_bba2_0b1b_5b75) }
+    static var esrt: GUID { GUID(0xb122a263, 0x3661, 0x4f68, 0x9929_78f8_b5d6_2180) }
 }
 
 struct EFISystem {
@@ -124,14 +132,18 @@ struct EFISystem {
 
     func forEachHandle(_ guid: GUID, _ body: (EFIHandle) -> Void) {
         var guid = guid
+        withOut(&guid) { locateHandles(2, $0, 1024, body) }
+    }
+
+    func forEachHandle(_ body: (EFIHandle) -> Void) { locateHandles(0, 0, 8192, body) }
+
+    private func locateHandles(_ type: UInt64, _ guid: UInt64, _ limit: UInt64, _ body: (EFIHandle) -> Void) {
         var count: UInt64 = 0
         var handles: UInt64 = 0
-        let status = withOut(&guid) { g in
-            withOut(&count) { c in withOut(&handles) { service(36, Fn4.self)(2, g, 0, c, $0) } }
-        }
+        let status = withOut(&count) { c in withOut(&handles) { service(36, Fn4.self)(type, guid, 0, c, $0) } }
         guard status == EFI.success, handles != 0 else { return }
         var index: UInt64 = 0
-        while index < min(count, 1024) {
+        while index < min(count, limit) {
             body(EFI.u64(handles + index * 8))
             index += 1
         }
@@ -173,6 +185,11 @@ struct EFISystem {
             withOut(&value) { v in EFI.function(runtime, 24 + 6 * 8, Fn4.self)(n, g, 0, s, v) }
         } } }
         return status == EFI.success && size == bytes ? value : nil
+    }
+
+    var bootDevice: EFIHandle {
+        guard let loaded = handleProtocol(image, .loadedImage) else { return 0 }
+        return EFI.u64(loaded + 24)
     }
 
     func reset(shutdown: Bool) {
@@ -246,17 +263,20 @@ struct UTF16Scratch {
     var a: (W, W, W, W) = ((0, 0, 0, 0), (0, 0, 0, 0), (0, 0, 0, 0), (0, 0, 0, 0))
 }
 
-/// The filesystem the probe was loaded from. No other volume is opened.
+/// Opens the root directory of the filesystem on `device`.
+func openVolumeRoot(_ system: EFISystem, _ device: EFIHandle) -> UInt64? {
+    guard device != 0, let fs = system.handleProtocol(device, .fileSystem) else { return nil }
+    var root: UInt64 = 0
+    let status = withOut(&root) { EFI.function(fs, 8, Fn1.self)(fs, $0) }
+    return status == EFI.success && root != 0 ? root : nil
+}
+
+/// The filesystem the probe was loaded from. It is the only writable volume.
 struct EFIVolume {
     let root: UInt64
 
     init?(system: EFISystem) {
-        guard let loaded = system.handleProtocol(system.image, .loadedImage) else { return nil }
-        let device = EFI.u64(loaded + 24)
-        guard device != 0, let fs = system.handleProtocol(device, .fileSystem) else { return nil }
-        var root: UInt64 = 0
-        let status = withOut(&root) { EFI.function(fs, 8, Fn1.self)(fs, $0) }
-        guard status == EFI.success, root != 0 else { return nil }
+        guard let root = openVolumeRoot(system, system.bootDevice) else { return nil }
         self.root = root
     }
 
@@ -274,8 +294,16 @@ struct EFIVolume {
 
     static func close(_ file: UInt64) { _ = EFI.function(file, 16, Fn0.self)(file) }
 
-    func exists(_ path: StaticString) -> Bool {
-        guard let file = open(Bytes.view(path), mode: Self.read) else { return false }
+    func exists(_ path: StaticString) -> Bool { exists(Bytes.view(path)) }
+
+    func exists(_ path: UnsafeRawBufferPointer) -> Bool {
+        guard let file = open(path, mode: Self.read) else { return false }
+        Self.close(file)
+        return true
+    }
+
+    func makeDirectory(_ path: UnsafeRawBufferPointer) -> Bool {
+        guard let file = open(path, mode: Self.create, attributes: 0x10) else { return false }
         Self.close(file)
         return true
     }
@@ -290,7 +318,8 @@ struct EFIVolume {
         let status = withOut(&size) {
             EFI.function(file, 40, Fn2.self)(file, $0, EFI.address(data.baseAddress))
         }
-        return status == EFI.success && size == UInt64(data.count)
+        let flushed = EFI.function(file, 80, Fn0.self)(file)
+        return status == EFI.success && flushed == EFI.success && size == UInt64(data.count)
     }
 
     /// Reads a whole file; fails if it does not fit in `buffer`.

@@ -139,8 +139,10 @@ unless a guest implementation and a repeatable test sit behind it.
   network, input, and entropy devices, with a `DEVICES` monitor command. See
   [Driver core](driver-core.md).
 - Entropy from FEAT_RNG and VirtIO RNG seeding a ChaCha20 generator.
-- A UEFI hardware probe that boots under EDK2 at EL1 and EL2 and saves an
-  inventory with ACPI tables. See [Snapdragon X2 bring-up](snapdragon-x2.md).
+- A UEFI hardware probe that boots under EDK2 at EL1 and EL2 and saves a
+  hardware capture with ACPI tables, plus host tools that prepare the USB
+  drive and decode pins and bus wiring. See
+  [Snapdragon X2 bring-up](snapdragon-x2.md).
 
 The QEMU SMP path keeps two proofs distinct. First, every managed secondary
 performs affinity-pinned, timer-gated Swift kernel computation; this remains a
@@ -333,7 +335,7 @@ outside `make test` and currently reports unavailable rather than manufacturing
 accelerated evidence.
 
 `make test` also runs the driver core and firmware module tests,
-`driver-core-smoke`, and `uefi-smoke`.
+`driver-core-smoke`, `capture-tool-test`, and `uefi-smoke`.
 
 The visual artifacts include `.build/swiftos-frame.ppm`, the low/peak
 `.build/swiftos-animation*.ppm` pair, and `.build/swiftos-virtio-gpu.ppm`. They

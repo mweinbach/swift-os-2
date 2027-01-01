@@ -53,3 +53,16 @@ uefi-smoke: $(UEFI_DIR)/probe.efi
 		(echo "UEFI_FIRMWARE must name an AArch64 EDK2 firmware image" >&2; exit 2)
 	QEMU=$(QEMU) PYTHONDONTWRITEBYTECODE=1 $(PYTHON) Tests/Smoke/uefi_probe_smoke.py \
 		$(UEFI_DIR)/probe.efi --firmware "$(UEFI_FIRMWARE)"
+
+# Prepares a USB capture drive: make capture-drive DRIVE=/Volumes/USB
+.PHONY: capture-drive capture-collect capture-tool-test
+DRIVE ?=
+capture-drive: $(UEFI_DIR)/probe.efi
+	$(PYTHON) tools/swiftos_capture.py prepare --probe $(UEFI_DIR)/probe.efi \
+		$(if $(UEFI_DTB),--dtb "$(UEFI_DTB)") $(if $(DRIVE),"$(DRIVE)")
+
+capture-collect: inventory
+	$(PYTHON) tools/swiftos_capture.py collect --no-build $(if $(DRIVE),"$(DRIVE)")
+
+capture-tool-test:
+	$(PYTHON) Tests/Host/capture_tool_test.py
