@@ -33,12 +33,16 @@ enum QEMUSwiftFSRuntime {
         qemuUserFileSystemProvider
     }
 
-    static func activate(console: EarlyConsole, platform: Platform) {
-        guard case .qemuVirt = platform.kind,
-              !qemuSwiftFSActivationAttempted
-        else { return }
+    static var hasActiveDevice: Bool { qemuVirtIOBlockDevice != nil }
+    static var holdsQuarantinedMemory: Bool {
+        qemuVirtIOBlockDevice == nil && qemuVirtIOBlockDMAAllocation != nil
+    }
+
+    /// Binds the coherent, modern VirtIO block transport chosen by the
+    /// driver manager.
+    static func activate(console: EarlyConsole, resource: DeviceResource) {
+        guard !qemuSwiftFSActivationAttempted else { return }
         qemuSwiftFSActivationAttempted = true
-        guard let resource = blockResource(platform: platform) else { return }
 
         guard let allocations = allocateRuntimePages() else {
             console.write("SWIFTOS:VIRTIO_BLOCK_MEMORY_UNAVAILABLE\n")
@@ -210,23 +214,6 @@ private extension QEMUSwiftFSRuntime {
     enum WelcomeFileState: Equatable {
         case seeded
         case writtenByEL0
-    }
-
-    static func blockResource(platform: Platform) -> DeviceResource? {
-        var index = 0
-        while index < 64, let resource = platform.virtioTransport(at: index) {
-            defer { index += 1 }
-            guard platform.virtioTransportIsDMACoherent(at: index),
-                  let transport = VirtIOMMIOTransport(resource: resource),
-                  transport.hasVirtIOMagic,
-                  transport.identity.version
-                    == VirtIOMMIOTransport.modernVersion,
-                  transport.identity.deviceID
-                    == VirtIOBlockMMIODevice.blockDeviceID
-            else { continue }
-            return resource
-        }
-        return nil
     }
 
     static func allocateRuntimePages() -> Allocations? {

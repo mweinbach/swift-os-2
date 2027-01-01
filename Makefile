@@ -6,6 +6,7 @@ KERNEL_ELF := $(BUILD_DIR)/swiftos.elf
 KERNEL_BIN := $(BUILD_DIR)/swiftos.bin
 SWIFT_OBJECT := $(BUILD_DIR)/kernel.o
 BOOT_OBJECT := $(BUILD_DIR)/boot.o
+ID_OBJECT := $(BUILD_DIR)/identification.o
 USERLAND_INIT_RAW := $(BUILD_DIR)/userland-init.raw.o
 USERLAND_SVC_RAW := $(BUILD_DIR)/userland-svc.raw.o
 USERLAND_OBJECT := $(BUILD_DIR)/userland.o
@@ -64,9 +65,9 @@ QEMU_FLAGS := \
 	-serial stdio \
 	-no-reboot
 
-.PHONY: all build run inspect smoke monitor-smoke frame-smoke animation-smoke virtio-gpu-smoke virtio-gpu-3d-acceptance virtio-net-smoke virtio-input-smoke virtio-block-swiftfs-smoke smp-el0-smoke cpu-config-smoke test host-test per-cpu-interrupt-host-test interrupt-subsystem-host-test boot-liveness-policy-host-test vfs-host-test filesystem-host-test file-manager-host-test input-host-test storage-host-test boot-update-host-test boot-update-orchestrator-host-test boot-update-runtime-executor-host-test pi-ab-selector-host-test rpi5-ab-update-port-host-test persistent-log-host-test deferred-persistent-log-host-test rpi5-cooperative-policy-host-test rpi5-swiftfs-storage-policy-host-test rpi5-log-tool-host-test rpi5-card-logs rpi5-live-logs sdhci-block-device-host-test bcm2712-sd-card-host-test watchdog-host-test kernel-monitor-service-host-test debug-observability-host-test sdbg-protocol-host-test network-wire-host-test network-stack-host-test network-boot-coordinator-host-test virtio-net-host-test virtio-input-host-test virtio-block-host-test cadence-gem-device-host-test cadence-gem-mac-address-selector-host-test rp1-gem-bootstrap-memory-host-test rp1-gem-board-preparation-host-test platform-deferred-activation-host-test platform-network-discovery-host-test platform-network-pinned-fdt-test platform-storage-pinned-fdt-test firmware-mailbox-host-test usb-gadget-host-test usb-dwc2-host-test usb-debug-display-host-test usb-kernel-update-guest-host-test kernel-update-activation-host-test usb-display-viewer-host-test usb-display-viewer usb-update-host-test usb-update swiftos-control-host-test swiftosctl userland-test qemu-fdt-test rpi5-fdt-test rpi5-package-test rpi5-boot-verifier-test rpi5-build rpi5-inspect rpi5-package clean toolchain-check source-check
+.PHONY: all build run inspect smoke monitor-smoke driver-core-smoke frame-smoke animation-smoke virtio-gpu-smoke virtio-gpu-3d-acceptance virtio-net-smoke virtio-input-smoke virtio-block-swiftfs-smoke smp-el0-smoke cpu-config-smoke test host-test per-cpu-interrupt-host-test interrupt-subsystem-host-test boot-liveness-policy-host-test vfs-host-test filesystem-host-test file-manager-host-test input-host-test storage-host-test boot-update-host-test boot-update-orchestrator-host-test boot-update-runtime-executor-host-test pi-ab-selector-host-test rpi5-ab-update-port-host-test persistent-log-host-test deferred-persistent-log-host-test rpi5-cooperative-policy-host-test rpi5-swiftfs-storage-policy-host-test rpi5-log-tool-host-test rpi5-card-logs rpi5-live-logs sdhci-block-device-host-test bcm2712-sd-card-host-test watchdog-host-test kernel-monitor-service-host-test debug-observability-host-test sdbg-protocol-host-test network-wire-host-test network-stack-host-test network-boot-coordinator-host-test virtio-net-host-test virtio-input-host-test virtio-block-host-test cadence-gem-device-host-test cadence-gem-mac-address-selector-host-test rp1-gem-bootstrap-memory-host-test rp1-gem-board-preparation-host-test platform-deferred-activation-host-test platform-network-discovery-host-test platform-network-pinned-fdt-test platform-storage-pinned-fdt-test firmware-mailbox-host-test usb-gadget-host-test usb-dwc2-host-test usb-debug-display-host-test usb-kernel-update-guest-host-test kernel-update-activation-host-test usb-display-viewer-host-test usb-display-viewer usb-update-host-test usb-update swiftos-control-host-test swiftosctl userland-test qemu-fdt-test rpi5-fdt-test rpi5-package-test rpi5-boot-verifier-test rpi5-build rpi5-inspect rpi5-package clean toolchain-check source-check
 
-.PHONY: secondary-work-scheduler-host-test rpi5-firmware-console-discovery-host-test runtime-memory-intrinsics-host-test rp1-gem-network-bootstrap-policy-host-test tcp-host-test dns-host-test dns-service-host-test dhcp-host-test swiftfs-power-failure-host-test
+.PHONY: driver-core-smoke secondary-work-scheduler-host-test rpi5-firmware-console-discovery-host-test runtime-memory-intrinsics-host-test rp1-gem-network-bootstrap-policy-host-test tcp-host-test dns-host-test dns-service-host-test dhcp-host-test swiftfs-power-failure-host-test
 
 all: build
 
@@ -89,8 +90,13 @@ toolchain-check: | $(BUILD_DIR)
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR) $(MODULE_CACHE)
 
-$(SWIFT_OBJECT): $(SWIFT_SOURCES) | $(BUILD_DIR)
-	$(SWIFTC) $(SWIFT_FLAGS) -emit-object $(SWIFT_SOURCES) -o $@
+include mk/modules.mk
+
+$(SWIFT_OBJECT): $(SWIFT_SOURCES) $(MODULE_OBJECTS) | $(BUILD_DIR)
+	$(SWIFTC) $(SWIFT_FLAGS) -I $(MODULE_DIR) -emit-object $(SWIFT_SOURCES) -o $@
+
+$(ID_OBJECT): Kernel/Arch/AArch64/Identification.S | $(BUILD_DIR)
+	$(CLANG) --target=$(TARGET) -ffreestanding -fno-stack-protector -c $< -o $@
 
 $(BOOT_OBJECT): Kernel/Arch/AArch64/Boot.S | $(BUILD_DIR)
 	$(CLANG) --target=$(TARGET) -ffreestanding -fno-stack-protector -c $< -o $@
@@ -111,10 +117,12 @@ $(USERLAND_TEST_ELF): $(USERLAND_OBJECT) Tests/Toolchain/Userland.ld
 		--gc-sections --build-id=none -T Tests/Toolchain/Userland.ld \
 		-o $@ $(USERLAND_OBJECT)
 
-$(KERNEL_ELF): $(BOOT_OBJECT) $(SWIFT_OBJECT) $(USERLAND_OBJECT) Kernel/linker.ld
+$(KERNEL_ELF): $(BOOT_OBJECT) $(ID_OBJECT) $(SWIFT_OBJECT) $(MODULE_OBJECTS) \
+		$(USERLAND_OBJECT) Kernel/linker.ld
 	$(LD_LLD) -flavor gnu -m aarch64elf -nostdlib -static \
 		--gc-sections --build-id=none -T Kernel/linker.ld \
-		-o $@ $(BOOT_OBJECT) $(SWIFT_OBJECT) $(USERLAND_OBJECT)
+		-o $@ $(BOOT_OBJECT) $(ID_OBJECT) $(SWIFT_OBJECT) $(MODULE_OBJECTS) \
+		$(USERLAND_OBJECT)
 
 $(KERNEL_BIN): $(KERNEL_ELF)
 	$(LLVM_OBJCOPY) -O binary $< $@
@@ -130,11 +138,12 @@ $(RPI5_HEADER_OBJECT): Boards/RaspberryPi5/ImageHeader.S | $(RPI5_BUILD_DIR)
 	$(CLANG) --target=$(TARGET) -ffreestanding -fno-stack-protector -c $< -o $@
 
 $(RPI5_KERNEL_ELF): $(RPI5_HEADER_OBJECT) $(RPI5_BOOT_OBJECT) \
-		$(SWIFT_OBJECT) $(USERLAND_OBJECT) Boards/RaspberryPi5/linker.ld
+		$(ID_OBJECT) $(SWIFT_OBJECT) $(MODULE_OBJECTS) $(USERLAND_OBJECT) \
+		Boards/RaspberryPi5/linker.ld
 	$(LD_LLD) -flavor gnu -m aarch64elf -nostdlib -static \
 		--gc-sections --build-id=none -T Boards/RaspberryPi5/linker.ld \
-		-o $@ $(RPI5_HEADER_OBJECT) $(RPI5_BOOT_OBJECT) \
-		$(SWIFT_OBJECT) $(USERLAND_OBJECT)
+		-o $@ $(RPI5_HEADER_OBJECT) $(RPI5_BOOT_OBJECT) $(ID_OBJECT) \
+		$(SWIFT_OBJECT) $(MODULE_OBJECTS) $(USERLAND_OBJECT)
 
 $(RPI5_KERNEL_IMAGE): $(RPI5_KERNEL_ELF)
 	$(LLVM_OBJCOPY) -O binary $< $@
@@ -1278,6 +1287,7 @@ rpi5-swiftfs-storage-policy-host-test: | $(BUILD_DIR)
 	$(BUILD_DIR)/rpi5-swiftfs-storage-policy-host-tests
 
 host-test: secondary-work-scheduler-host-test rpi5-firmware-console-discovery-host-test runtime-memory-intrinsics-host-test rp1-gem-network-bootstrap-policy-host-test
+host-test: module-host-test
 host-test: tcp-host-test dns-host-test dns-service-host-test dhcp-host-test
 host-test: per-cpu-interrupt-host-test interrupt-subsystem-host-test boot-liveness-policy-host-test vfs-host-test filesystem-host-test file-manager-host-test input-host-test storage-host-test boot-update-host-test boot-update-orchestrator-host-test boot-update-runtime-executor-host-test pi-ab-selector-host-test rpi5-ab-update-port-host-test persistent-log-host-test deferred-persistent-log-host-test rpi5-cooperative-policy-host-test rpi5-swiftfs-storage-policy-host-test rpi5-log-tool-host-test sdhci-block-device-host-test bcm2712-sd-card-host-test watchdog-host-test kernel-monitor-service-host-test debug-observability-host-test sdbg-protocol-host-test network-wire-host-test network-stack-host-test network-boot-coordinator-host-test virtio-net-host-test virtio-input-host-test virtio-block-host-test cadence-gem-device-host-test cadence-gem-mac-address-selector-host-test rp1-gem-board-preparation-host-test rp1-gem-bootstrap-memory-host-test platform-deferred-activation-host-test platform-network-discovery-host-test firmware-mailbox-host-test usb-gadget-host-test usb-dwc2-host-test usb-debug-display-host-test usb-kernel-update-guest-host-test kernel-update-activation-host-test usb-display-viewer-host-test usb-display-viewer usb-update-host-test swiftos-control-host-test
 	$(SWIFTC) --version
@@ -1761,6 +1771,9 @@ smoke: build
 	QEMU=$(QEMU) $(PYTHON) Tests/Smoke/boot_smoke.py $(KERNEL_BIN) \
 		--boots 1 --virtualization
 
+driver-core-smoke: build
+	QEMU=$(QEMU) $(PYTHON) Tests/Smoke/driver_core_smoke.py $(KERNEL_BIN)
+
 monitor-smoke: build
 	QEMU=$(QEMU) $(PYTHON) Tests/Smoke/monitor_smoke.py $(KERNEL_BIN)
 
@@ -1813,7 +1826,7 @@ cpu-config-smoke: build
 	QEMU=$(QEMU) $(PYTHON) Tests/Smoke/smp_el0_smoke.py \
 		$(KERNEL_BIN) --gic-version 2 --cpus 8
 
-test: toolchain-check source-check host-test userland-test qemu-fdt-test rpi5-package-test inspect smoke monitor-smoke frame-smoke animation-smoke virtio-gpu-smoke virtio-net-smoke virtio-input-smoke virtio-block-swiftfs-smoke smp-el0-smoke cpu-config-smoke rpi5-inspect
+test: toolchain-check source-check host-test userland-test qemu-fdt-test rpi5-package-test inspect smoke monitor-smoke driver-core-smoke frame-smoke animation-smoke virtio-gpu-smoke virtio-net-smoke virtio-input-smoke virtio-block-swiftfs-smoke smp-el0-smoke cpu-config-smoke rpi5-inspect
 
 clean:
 	rm -rf $(BUILD_DIR)

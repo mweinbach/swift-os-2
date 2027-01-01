@@ -85,12 +85,7 @@ struct KernelMonitor {
         terminal.clear()
         serviceStartupTransport()
         emit("SWIFTOS KERNEL MONITOR\n", color: KernelTerminal.cyan)
-        switch boardKind {
-        case .qemuVirt:
-            emit("QEMU VIRT AARCH64  EMBEDDED SWIFT\n", color: KernelTerminal.muted)
-        case .raspberryPi5:
-            emit("RASPBERRY PI 5  EMBEDDED SWIFT\n", color: KernelTerminal.muted)
-        }
+        emit(BoardPolicy.policy(for: boardKind).banner, color: KernelTerminal.muted)
         emit("TYPE HELP FOR COMMANDS\n\n", color: KernelTerminal.muted)
         prompt()
         serviceStartupTransport()
@@ -351,7 +346,7 @@ struct KernelMonitor {
             return
 
         case .help:
-            emit("COMMANDS: HELP UNAME STATUS CLEAR ABOUT UPTIME DNS\n")
+            emit("COMMANDS: HELP UNAME STATUS CLEAR ABOUT UPTIME DNS DEVICES\n")
 
         case .uname:
             emit("SWIFTOS 0.1 AARCH64 EMBEDDED-SWIFT\n", color: KernelTerminal.green)
@@ -412,19 +407,10 @@ struct KernelMonitor {
                 count: range.byteCount
             )
             let nowTicks = AArch64.counterValue
-            let result: PollingDNSStartResult
-            switch boardKind {
-            case .qemuVirt:
-                result = startQEMUVirtIONetworkDNS(
-                    hostname: hostname,
-                    nowTicks: nowTicks
-                )
-            case .raspberryPi5:
-                result = RP1GEMNetworkRuntime.startDNS(
-                    hostname: hostname,
-                    nowTicks: nowTicks
-                )
-            }
+            let result = KernelDriverRuntime.startDNS(
+                hostname: hostname,
+                nowTicks: nowTicks
+            )
             switch result {
             case .started:
                 emit("DNS QUERY STARTED\n", color: KernelTerminal.green)
@@ -436,6 +422,14 @@ struct KernelMonitor {
                 emit("DNS SERVER NOT CONFIGURED\n", color: KernelTerminal.red)
             case .rejected:
                 emit("DNS HOSTNAME INVALID\n", color: KernelTerminal.red)
+            }
+
+        case .devices:
+            let text = KernelDriverRuntime.describe()
+            var index = 0
+            while index < text.count {
+                emitByte(text[index], color: KernelTerminal.white)
+                index += 1
             }
 
         case .unknown:

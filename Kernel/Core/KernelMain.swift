@@ -6,14 +6,6 @@ private nonisolated(unsafe) var activeVirtIOGPU3DAllocation:
     ClassifiedPageAllocationToken?
 private nonisolated(unsafe) var activeKernelUpdateAllocation:
     ClassifiedPageAllocationToken?
-private nonisolated(unsafe) var activeVirtIONetworkAllocation:
-    ClassifiedPageAllocationToken?
-private nonisolated(unsafe) var activeVirtIONetworkService:
-    PollingNetworkService<VirtIONetworkMMIODevice>?
-private nonisolated(unsafe) var activeVirtIONetworkDNSService:
-    PollingDNSService?
-private nonisolated(unsafe) var activeVirtIONetworkConsole: EarlyConsole?
-private nonisolated(unsafe) var activeVirtIONetworkConfigurationReported = false
 
 @_cdecl("swiftos_main")
 func swiftOSMain(_ deviceTreeAddress: UInt64) {
@@ -72,20 +64,9 @@ func swiftOSMain(_ deviceTreeAddress: UInt64) {
     console.writeHex(deviceTreeAddress)
     console.write("\n")
 
-    switch platform.kind {
-    case .qemuVirt:
-        guard platform.serial.baseAddress == 0x0900_0000,
-              let firmware = platform.firmwareConfiguration,
-              firmware.length >= 0x18
-        else {
-            console.write("SWIFTOS:PANIC:FDT\n")
-            park()
-        }
-    case .raspberryPi5:
-        guard platform.serial.baseAddress >= 0x1_0000_0000 else {
-            console.write("SWIFTOS:PANIC:FDT\n")
-            park()
-        }
+    guard BoardPolicy.acceptsConsole(of: platform) else {
+        console.write("SWIFTOS:PANIC:FDT\n")
+        park()
     }
     console.write("SWIFTOS:FDT_OK\n")
     if platform.kind == .raspberryPi5 {
@@ -222,6 +203,7 @@ func swiftOSMain(_ deviceTreeAddress: UInt64) {
             console: console,
             platform: platform
         )
+        KernelDriverRuntime.start(console: console, platform: platform)
         serviceRaspberryPi5Watchdog(console: console, platform: platform)
         if let display = drivers.display {
             console.write(SimpleFramebufferDisplayDriver.readyMarker)
@@ -242,9 +224,7 @@ func swiftOSMain(_ deviceTreeAddress: UInt64) {
         console.write("SWIFTOS:SERIAL_ONLY\n")
         console.write("SWIFTOS:SWIFT_OK\n")
         var timerProofService = RaspberryPi5TimerProofService(
-            hook: RaspberryPi5CooperativeRuntime.cooperativeServiceHook(
-                for: platform.kind
-            )
+            hook: KernelDriverRuntime.cooperativeHook
         )
         if proveTimerInterruptsCooperatively(
             console: console,
@@ -315,342 +295,20 @@ private func runRaspberryPiUSBDesktop(
     )
 }
 
-/// Brings up the optional QEMU VirtIO Ethernet device without making network
-/// presence part of the existing boot contract. Candidate inspection is
-/// read-only until a modern network device is identified, so GPU and empty
-/// VirtIO MMIO transports are not reset or negotiated by this path.
-private func activateQEMUVirtIONetwork(
-    console: EarlyConsole,
-    platform: Platform
-) {
-    guard activeVirtIONetworkAllocation == nil,
-          activeVirtIONetworkService == nil,
-          let description = qemuVirtIONetworkDescription(platform: platform)
-    else {
-        return
-    }
-
-    let requiredCapabilities = PhysicalMemoryCapabilities.cpuAccessible
-        .union(.deviceAccessible)
-        .union(.cacheCoherent)
-    let allocationResult = KernelMemoryRuntime.allocateClassifiedPages(
-        ClassifiedPageAllocationConstraints(
-            pageCount: VirtIONetworkBootstrapMemory.pageCount,
-            requiredCapabilities: requiredCapabilities,
-            domainSelection: .preferred(
-                KernelMemoryRuntime.defaultSystemMemoryDomain,
-                fallback: .disallowed
-            )
-        )
-    )
-    guard case .allocated(let allocation) = allocationResult else {
-        console.write("SWIFTOS:VIRTIO_NET_MEMORY_UNAVAILABLE\n")
-        return
-    }
-    guard let workspace = VirtIONetworkBootstrapMemory(
-              allocation: allocation,
-              deviceBaseAddress: allocation.range.baseAddress,
-              deviceAddressWidth: .bits64,
-              coherency: .hardwareCoherent
-          ), var device = VirtIONetworkMMIODevice(
-              resource: description.registers,
-              storage: workspace.storage
-          )
-    else {
-        _ = KernelMemoryRuntime.releaseClassifiedPages(allocation)
-        console.write("SWIFTOS:VIRTIO_NET_MEMORY_INVALID\n")
-        return
-    }
-
-    let initialization = device.initialize()
-    guard initialization == .ready else {
-        switch initialization {
-        case .invalidState, .invalidPollLimit, .wrongDevice, .legacyTransport:
-            _ = KernelMemoryRuntime.releaseClassifiedPages(allocation)
-        case .ready:
-            break
-        case .deviceResetFailed, .missingRequiredFeature,
-             .featureNegotiationFailed, .queueUnavailable,
-             .invalidDeviceConfiguration:
-            // Initialization may already have published one queue address.
-            // Keep the allocator capability alive so memory potentially
-            // retained by the device is never returned to another owner.
-            activeVirtIONetworkAllocation = allocation
-        }
-        console.write("SWIFTOS:VIRTIO_NET_INIT_FAILED\n")
-        return
-    }
-
-    let frequency = AArch64.counterFrequency
-    guard frequency > 0, frequency <= UInt64.max / 300 else {
-        activeVirtIONetworkAllocation = allocation
-        console.write("SWIFTOS:VIRTIO_NET_CLOCK_INVALID\n")
-        return
-    }
-    let startTicks = AArch64.counterValue
-    let packedMAC = NetworkBootCoordinator.packedMACAddress(device.macAddress)
-    guard var service = NetworkBootCoordinator.makeService(
-              link: device,
-              receiveScratchAddress: workspace.receiveScratchAddress,
-              transmitScratchAddress: workspace.transmitScratchAddress,
-              scratchByteCount: workspace.scratchByteCount,
-              counterFrequency: frequency,
-              startTicks: startTicks
-          )
-    else {
-        activeVirtIONetworkAllocation = allocation
-        console.write("SWIFTOS:VIRTIO_NET_SERVICE_INVALID\n")
-        return
-    }
-
-    // The bounded bootstrap poll obtains an initial lease. The retained
-    // service then stays live through the monitor, accelerated desktop, or
-    // CPU0's EL0 timer hook so ARP, ICMP, and later DHCP work keep progressing.
-    console.write("SWIFTOS:VIRTIO_NET_BOOT_POLLING\n")
-    console.write("SWIFTOS:VIRTIO_NET_READY\n")
-    console.write("SWIFTOS:VIRTIO_NET_MAC=")
-    console.writeHex(packedMAC)
-    console.write("\n")
-
-    var clock = AArch64NetworkBootClock()
-    let outcome = NetworkBootCoordinator.poll(
-        service: &service,
-        startTicks: startTicks,
-        deadlineDeltaTicks: frequency * 3,
-        linkDownPolicy: .fault,
-        clock: &clock
-    )
-
-    activeVirtIONetworkAllocation = allocation
-    activeVirtIONetworkService = service
-    activeVirtIONetworkDNSService = PollingDNSService.runtime(
-        counterFrequency: frequency
-    )
-    activeVirtIONetworkConsole = console
-    switch outcome {
-    case .configured:
-        activeVirtIONetworkConfigurationReported = true
-        console.write("SWIFTOS:DHCP_BOUND\n")
-        if let configuration = service.networkConfiguration {
-            console.write("SWIFTOS:VIRTIO_NET_IPV4=")
-            console.writeHex(UInt64(configuration.address.rawValue))
-            console.write("\n")
-        }
-    case .timedOut:
-        console.write("SWIFTOS:DHCP_TIMEOUT\n")
-    case .fault(let fault):
-        activeVirtIONetworkService = nil
-        activeVirtIONetworkDNSService = nil
-        writeVirtIONetworkFault(fault, console: console)
-        console.write("SWIFTOS:VIRTIO_NET_FAULT\n")
-    }
-}
-
-/// Copies a monitor-owned hostname into the persistent QEMU resolver. The
-/// network frame is emitted only by CPU0's existing cooperative service pass.
-func startQEMUVirtIONetworkDNS(
-    hostname: UnsafeRawBufferPointer,
-    nowTicks: UInt64
-) -> PollingDNSStartResult {
-    guard var resolver = activeVirtIONetworkDNSService else {
-        return .noNetworkConfiguration
-    }
-    let result = resolver.start(
-        hostname: hostname,
-        configuration: activeVirtIONetworkService?.networkConfiguration,
-        nowTicks: nowTicks
-    )
-    activeVirtIONetworkDNSService = resolver
-    return result
-}
-
-/// CPU0 exclusively owns the VirtIO network ring in every runtime mode.
-/// Monitor work and the EL0 timer callback each perform one bounded packet
-/// poll; secondary CPUs never mutate the retained DMA queues.
-@_cdecl("swiftos_service_qemu_virtio_network")
-func swiftOSServiceQEMUVirtIONetwork() {
-    guard AArch64.logicalProcessorID == 0,
-          var service = activeVirtIONetworkService
-    else {
-        return
-    }
-
-    let nowTicks = AArch64.counterValue
-    var event = service.poll(nowTicks: nowTicks)
-    var consumedByDNS = false
-    if var resolver = activeVirtIONetworkDNSService {
-        let outcome = resolver.receive(
-            event,
-            configuration: service.networkConfiguration,
-            nowTicks: nowTicks
-        )
-        activeVirtIONetworkDNSService = resolver
-        switch outcome {
-        case .ignored:
-            break
-        case .resolved(let resolution):
-            consumedByDNS = true
-            if let console = activeVirtIONetworkConsole {
-                console.write("SWIFTOS:DNS_RESOLVED=")
-                console.writeHex(UInt64(resolution.address.rawValue))
-                console.write("\n")
-            }
-        case .rejected:
-            consumedByDNS = true
-            activeVirtIONetworkConsole?.write("SWIFTOS:DNS_RESPONSE_REJECTED\n")
-        case .timedOut:
-            consumedByDNS = true
-            activeVirtIONetworkConsole?.write("SWIFTOS:DNS_TIMEOUT\n")
-        case .networkUnavailable:
-            consumedByDNS = true
-            activeVirtIONetworkConsole?.write("SWIFTOS:DNS_NETWORK_UNAVAILABLE\n")
-        }
-    }
-    if !consumedByDNS,
-       case .fault(let failure) = NetworkDatagramResponder.respond(
-           to: event,
-           using: &service,
-           nowTicks: nowTicks
-       ) {
-        event = .transmitFailed(failure)
-    }
-
-    let hasIdleNetworkSlot: Bool
-    switch event {
-    case .idle, .packetIgnored, .arpNeighborLearned:
-        hasIdleNetworkSlot = true
-    default:
-        hasIdleNetworkSlot = false
-    }
-    if hasIdleNetworkSlot,
-       var resolver = activeVirtIONetworkDNSService {
-        let outcome = resolver.poll(using: &service, nowTicks: nowTicks)
-        activeVirtIONetworkDNSService = resolver
-        switch outcome {
-        case .idle, .sent, .arpRequestSent, .awaitingARP:
-            break
-        case .timedOut:
-            activeVirtIONetworkConsole?.write("SWIFTOS:DNS_TIMEOUT\n")
-        case .networkUnavailable:
-            activeVirtIONetworkConsole?.write("SWIFTOS:DNS_NETWORK_UNAVAILABLE\n")
-        case .noRoute:
-            activeVirtIONetworkConsole?.write("SWIFTOS:DNS_NO_ROUTE\n")
-        case .queryRejected:
-            activeVirtIONetworkConsole?.write("SWIFTOS:DNS_QUERY_INVALID\n")
-        case .transmitFailed(let failure):
-            activeVirtIONetworkConsole?.write("SWIFTOS:DNS_TRANSMIT_FAILED\n")
-            event = .transmitFailed(failure)
-        }
-    }
-    if let fault = NetworkBootCoordinator.pollingFault(
-        for: event,
-        linkDownPolicy: .recoverable
-    ) {
-        activeVirtIONetworkService = nil
-        activeVirtIONetworkDNSService = nil
-        if let console = activeVirtIONetworkConsole {
-            writeVirtIONetworkFault(fault, console: console)
-            console.write("SWIFTOS:VIRTIO_NET_FAULT\n")
-        }
-        return
-    }
-
-    activeVirtIONetworkService = service
-    if !activeVirtIONetworkConfigurationReported,
-       let configuration = service.networkConfiguration,
-       let console = activeVirtIONetworkConsole {
-        activeVirtIONetworkConfigurationReported = true
-        console.write("SWIFTOS:DHCP_BOUND\n")
-        console.write("SWIFTOS:VIRTIO_NET_IPV4=")
-        console.writeHex(UInt64(configuration.address.rawValue))
-        console.write("\n")
-    }
-}
-
-/// A single monitor callback services both independently optional QEMU
-/// peripherals without dropping network polling when input is also present.
-@_cdecl("swiftos_service_qemu_virtio_peripherals")
-func swiftOSServiceQEMUVirtIOPeripherals() {
-    QEMUVirtIOInputRuntime.serviceOnce()
-    swiftOSServiceQEMUVirtIONetwork()
-}
-
-private func qemuCooperativeServiceHook(
-    for platform: Platform
-) -> KernelMonitorServiceHook? {
-    guard case .qemuVirt = platform.kind,
-          platform.processorCount == 1,
-          activeVirtIONetworkService != nil
-            || QEMUVirtIOInputRuntime.cooperativeServiceHook(for: platform)
-                != nil
-    else {
-        return nil
-    }
-    return swiftOSServiceQEMUVirtIOPeripherals
-}
-
-private func writeVirtIONetworkFault(
-    _ fault: NetworkPollingFault,
-    console: EarlyConsole
-) {
-    switch fault {
-    case .device:
-        console.write("SWIFTOS:VIRTIO_NET_DEVICE_FAULT\n")
-    case .identity:
-        console.write("SWIFTOS:VIRTIO_NET_IDENTITY_FAULT\n")
-    case .scratch:
-        console.write("SWIFTOS:VIRTIO_NET_SCRATCH_FAULT\n")
-    case .transmitLinkDown:
-        console.write("SWIFTOS:VIRTIO_NET_TX_LINK_DOWN\n")
-    case .invalidTransmitFrame:
-        console.write("SWIFTOS:VIRTIO_NET_TX_FRAME_INVALID\n")
-    case .transmitTimeout:
-        console.write("SWIFTOS:VIRTIO_NET_TX_TIMEOUT\n")
-    case .transmitDevice:
-        console.write("SWIFTOS:VIRTIO_NET_TX_DEVICE_FAULT\n")
-    }
-}
-
-private func qemuVirtIONetworkDescription(
-    platform: Platform
-) -> PlatformNetworkDeviceDescription? {
-    var index = 0
-    while index < PlatformNetworkDeviceDiscovery.maximumCandidateCount {
-        defer { index += 1 }
-        guard let description = platform.networkDeviceCandidate(at: index),
-              description.controller == .virtioMMIOCandidate,
-              description.dma.addressing == .directSystemPhysical,
-              description.dma.coherency == .hardwareCoherent,
-              let transport = VirtIOMMIOTransport(
-                  resource: description.registers
-              ),
-              transport.hasVirtIOMagic,
-              transport.identity.version == VirtIOMMIOTransport.modernVersion,
-              transport.identity.deviceID
-                == VirtIONetworkMMIODevice.networkDeviceID
-        else {
-            continue
-        }
-        return description
-    }
-    return nil
-}
-
 private func runQEMUDesktop(
     console: EarlyConsole,
     platform: Platform,
     memory: KernelMemoryActivation
 ) -> Never {
-    QEMUSwiftFSRuntime.activate(console: console, platform: platform)
+    KernelDriverRuntime.start(console: console, platform: platform)
     QEMUEL0FileSystemRuntime.activate(
         console: console,
         mappings: memory.userMappings
     )
-    activateQEMUVirtIONetwork(console: console, platform: platform)
-    QEMUVirtIOInputRuntime.activate(console: console, platform: platform)
 
     switch activateVirtIOGPU3D(platform: platform) {
     case .ready(let configuration):
+        KernelDriverRuntime.adoptDisplay(.virtIOGPU)
         runQEMUAcceleratedDesktop(
             console: console,
             platform: platform,
@@ -920,7 +578,7 @@ private func runQEMUAcceleratedDesktop(
     var reportedInteractionFrame = false
     while true {
         QEMUVirtIOInputRuntime.serviceOnce()
-        swiftOSServiceQEMUVirtIONetwork()
+        KernelDriverRuntime.runBackgroundServices()
         switch QEMUAcceleratedFileManagerRuntime.serviceOnce(
             session: &session,
             counterTick: AArch64.counterValue
@@ -1003,6 +661,7 @@ private func runDesktopSession(
     DesktopRenderer.render(on: canvas)
     let display = initialDisplay
     let displayKind = display.kind
+    KernelDriverRuntime.adoptDisplay(displayKind)
     let kernelUpdateStaging = activateKernelUpdateStaging(
         console: console,
         platform: platform,
@@ -1025,11 +684,7 @@ private func runDesktopSession(
         storageAddress: AArch64.terminalStorageAddress,
         serial: PL011(baseAddress: UInt(platform.serial.baseAddress)),
         usbDebug: usbDebug,
-        cooperativeServiceHook:
-            qemuCooperativeServiceHook(for: platform)
-            ?? RaspberryPi5CooperativeRuntime.cooperativeServiceHook(
-                for: platform.kind
-            )
+        cooperativeServiceHook: KernelDriverRuntime.cooperativeHook
     )
     guard monitor.start() else {
         console.write("SWIFTOS:PANIC:DISPLAY_PRESENT\n")
@@ -1049,23 +704,18 @@ private func runDesktopSession(
     console.write("SWIFTOS:FRAMEBUFFER_READY\n")
     console.write("SWIFTOS:SWIFT_OK\n")
 
-    switch platform.kind {
-    case .qemuVirt:
+    let policy = platform.policy
+    if policy.requiresTimerAndSMP {
         // QEMU smoke requires all three IRQ markers and remains fail-stop.
         proveTimerInterrupts(console: console)
-    case .raspberryPi5:
-        if proveTimerInterruptsCooperatively(
-            console: console,
-            service: &monitor
-        ) {
-            RaspberryPi5CooperativeRuntime.markKernelHealthReady()
-        }
+    } else if proveTimerInterruptsCooperatively(
+        console: console,
+        service: &monitor
+    ) {
+        RaspberryPi5CooperativeRuntime.markKernelHealthReady()
     }
-    // QEMU currently hands its SMP BSP to the preemptive EL0 scheduler. A
-    // single-CPU monitor boot instead owns bounded VirtIO-input polling. Until
-    // Pi service work has its own kernel thread, that board also stays in the
-    // monitor loop so polled USB and display presentation keep progressing.
-    if platform.kind == .qemuVirt && platform.processorCount > 1 {
+    // A single-CPU monitor boot keeps ownership of polled driver services.
+    if policy.handsOffToScheduler && platform.processorCount > 1 {
         runScheduledOrPark(
             console: console,
             platform: platform,
@@ -1269,7 +919,7 @@ private func activateKernelUpdateStaging(
     platform: Platform,
     memory: KernelMemoryActivation
 ) -> KernelUpdateStagingLayout? {
-    guard platform.kind == .raspberryPi5 else {
+    guard platform.policy.stagesKernelUpdates else {
         return nil
     }
     guard memory.kernelUpdateDestination
@@ -1519,9 +1169,8 @@ private func runScheduledOrPark(
     // A headless physical board still needs its bounded service work to make
     // progress when both display and USB discovery fail. This path deliberately
     // keeps the BSP observable instead of parking or handing it to EL0.
-    if let cooperativeService = RaspberryPi5CooperativeRuntime.cooperativeServiceHook(
-        for: platform.kind
-    ) {
+    if !platform.policy.handsOffToScheduler,
+       let cooperativeService = KernelDriverRuntime.cooperativeHook {
         console.write("SWIFTOS:READY\n")
         while true {
             cooperativeService()

@@ -1,0 +1,69 @@
+# Separately compiled Embedded Swift modules. Each module builds once and is
+# shared by the kernel, the UEFI probe, and (as a host build) the tests.
+
+MODULE_DIR := $(BUILD_DIR)/modules
+HOST_MODULE_DIR := $(BUILD_DIR)/host-modules
+MODULE_FLAGS := $(filter-out -module-name SwiftOSKernel,$(SWIFT_FLAGS)) \
+	-warnings-as-errors -I $(MODULE_DIR)
+
+DRIVER_CORE_SOURCES := $(sort $(wildcard Modules/DriverCore/*.swift))
+FIRMWARE_SOURCES := $(sort $(wildcard Modules/Firmware/*.swift))
+MODULE_OBJECTS := $(MODULE_DIR)/SwiftOSDriverCore.o $(MODULE_DIR)/SwiftOSFirmware.o
+HOST_MODULE_LIBS := $(HOST_MODULE_DIR)/libSwiftOSFirmware.a \
+	$(HOST_MODULE_DIR)/libSwiftOSDriverCore.a
+
+.PHONY: modules driver-core-host-test firmware-host-test \
+	kernel-driver-adapter-host-test module-host-test
+
+modules: $(MODULE_OBJECTS)
+
+define guest_module
+	@mkdir -p $(MODULE_DIR)
+	$(SWIFTC) $(MODULE_FLAGS) -module-name $(1) \
+		-emit-module -emit-module-path $(MODULE_DIR)/$(1).swiftmodule \
+		-emit-object $(2) -o $@
+endef
+
+define host_module
+	@mkdir -p $(HOST_MODULE_DIR) $(BUILD_DIR)/host-module-cache
+	$(SWIFTC) -parse-as-library -warnings-as-errors -wmo -O \
+		-module-cache-path $(BUILD_DIR)/host-module-cache \
+		-I $(HOST_MODULE_DIR) -module-name $(1) \
+		-emit-module -emit-module-path $(HOST_MODULE_DIR)/$(1).swiftmodule \
+		-emit-library -static $(2) -o $@
+endef
+
+$(MODULE_DIR)/SwiftOSDriverCore.o: $(DRIVER_CORE_SOURCES) mk/modules.mk | $(BUILD_DIR)
+	$(call guest_module,SwiftOSDriverCore,$(DRIVER_CORE_SOURCES))
+
+$(MODULE_DIR)/SwiftOSFirmware.o: $(FIRMWARE_SOURCES) $(MODULE_DIR)/SwiftOSDriverCore.o
+	$(call guest_module,SwiftOSFirmware,$(FIRMWARE_SOURCES))
+
+$(HOST_MODULE_DIR)/libSwiftOSDriverCore.a: $(DRIVER_CORE_SOURCES) mk/modules.mk | $(BUILD_DIR)
+	$(call host_module,SwiftOSDriverCore,$(DRIVER_CORE_SOURCES))
+
+$(HOST_MODULE_DIR)/libSwiftOSFirmware.a: $(FIRMWARE_SOURCES) $(HOST_MODULE_DIR)/libSwiftOSDriverCore.a
+	$(call host_module,SwiftOSFirmware,$(FIRMWARE_SOURCES))
+
+define host_module_test
+	$(SWIFTC) -parse-as-library -warnings-as-errors \
+		-module-cache-path $(BUILD_DIR)/host-module-cache \
+		-I $(HOST_MODULE_DIR) Tests/Modules/TestSupport.swift $(1) \
+		$(HOST_MODULE_LIBS) -o $(BUILD_DIR)/$(2)
+	$(BUILD_DIR)/$(2)
+endef
+
+driver-core-host-test: $(HOST_MODULE_LIBS)
+	$(call host_module_test,Tests/Modules/DriverCoreTests.swift,driver-core-host-tests)
+
+firmware-host-test: $(HOST_MODULE_LIBS)
+	$(call host_module_test,Tests/Modules/FirmwareTests.swift,firmware-host-tests)
+
+kernel-driver-adapter-host-test: $(HOST_MODULE_LIBS)
+	$(call host_module_test,Kernel/Networking/NetworkWire.swift \
+		Kernel/Networking/NetworkLink.swift \
+		Kernel/Drivers/Core/ManagedNetworkLink.swift \
+		Kernel/Drivers/Security/VirtIOEntropyDevice.swift \
+		Tests/Modules/KernelDriverAdapterTests.swift,kernel-driver-adapter-host-tests)
+
+module-host-test: driver-core-host-test firmware-host-test kernel-driver-adapter-host-test

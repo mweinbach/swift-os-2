@@ -8,6 +8,7 @@ private struct RetainedQEMUVirtIOInputDevice {
 }
 
 private nonisolated(unsafe) var qemuVirtIOInputActivationAttempted = false
+private nonisolated(unsafe) var qemuVirtIOInputOrdinal: UInt32 = 0
 private nonisolated(unsafe) var qemuVirtIOInputSerialBaseAddress: UInt = 0
 private nonisolated(unsafe) var qemuVirtIOInputHead:
     UnsafeMutablePointer<RetainedQEMUVirtIOInputDevice>?
@@ -33,62 +34,57 @@ private nonisolated(unsafe) var qemuVirtIOInputWroteProof = false
 /// allocator-owned page, allowing every discovered input candidate to remain
 /// reachable without a heap or a fixed device-count table.
 enum QEMUVirtIOInputRuntime {
-    private static let maximumTransportCandidateCount = 64
     private static let retainedDeviceOffset: UInt64 = 3_072
     private static let maximumEventsPerDevicePass: UInt16 = 16
     private static let maximumDequeuesPerPass = 96
 
-    static func activate(console: EarlyConsole, platform: Platform) {
-        guard case .qemuVirt = platform.kind,
-              platform.processorCount == 1,
-              !qemuVirtIOInputActivationAttempted
-        else {
-            return
-        }
-        qemuVirtIOInputActivationAttempted = true
-        guard platform.serial.baseAddress <= UInt64(UInt.max),
-              hasModernCoherentInputCandidate(platform: platform)
-        else {
-            return
-        }
-        qemuVirtIOInputSerialBaseAddress = UInt(platform.serial.baseAddress)
+    enum AttachResult {
+        case attached
+        case skipped
+        case failed
+        case quarantined
+    }
 
-        guard allocateCanonicalQueue() else {
-            console.write("SWIFTOS:VIRTIO_INPUT_QUEUE_UNAVAILABLE\n")
-            return
+    /// Attaches one modern VirtIO input transport chosen by the driver
+    /// manager. Input polling is owned by the single-CPU monitor loop.
+    static func attach(
+        resource: DeviceResource,
+        coherent: Bool,
+        console: EarlyConsole,
+        platform: Platform
+    ) -> AttachResult {
+        guard platform.processorCount == 1,
+              platform.serial.baseAddress <= UInt64(UInt.max)
+        else { return .skipped }
+        guard coherent else {
+            console.write("SWIFTOS:VIRTIO_INPUT_DMA_UNSUPPORTED\n")
+            return .skipped
         }
-
-        var inputOrdinal: UInt32 = 0
-        var transportIndex = 0
-        while transportIndex < maximumTransportCandidateCount,
-              let resource = platform.virtioTransport(at: transportIndex) {
-            defer { transportIndex += 1 }
-            guard let transport = VirtIOMMIOTransport(resource: resource),
-                  transport.hasVirtIOMagic,
-                  transport.identity.version
-                    == VirtIOMMIOTransport.modernVersion,
-                  transport.identity.deviceID
-                    == VirtIOInputMMIODevice.inputDeviceID
-            else {
-                continue
+        if !qemuVirtIOInputActivationAttempted {
+            qemuVirtIOInputActivationAttempted = true
+            qemuVirtIOInputSerialBaseAddress = UInt(platform.serial.baseAddress)
+            guard allocateCanonicalQueue() else {
+                console.write("SWIFTOS:VIRTIO_INPUT_QUEUE_UNAVAILABLE\n")
+                return .failed
             }
-            guard inputOrdinal < UInt32.max else {
-                console.write("SWIFTOS:VIRTIO_INPUT_ID_EXHAUSTED\n")
-                break
-            }
-            inputOrdinal += 1
-            guard platform.virtioTransportIsDMACoherent(at: transportIndex)
-            else {
-                console.write("SWIFTOS:VIRTIO_INPUT_DMA_UNSUPPORTED\n")
-                continue
-            }
-            activateCandidate(
-                resource: resource,
-                deviceID: InputDeviceID(rawValue: inputOrdinal),
-                console: console
-            )
         }
+        guard qemuVirtIOInputQueue != nil else { return .failed }
+        guard qemuVirtIOInputOrdinal < UInt32.max else {
+            console.write("SWIFTOS:VIRTIO_INPUT_ID_EXHAUSTED\n")
+            return .failed
+        }
+        qemuVirtIOInputOrdinal += 1
+        return activateCandidate(
+            resource: resource,
+            deviceID: InputDeviceID(rawValue: qemuVirtIOInputOrdinal),
+            console: console
+        )
+    }
 
+    /// Publishes the outcome once every input transport has been offered.
+    /// Returns true when at least one device needs polling.
+    static func finishActivation(console: EarlyConsole) -> Bool {
+        guard qemuVirtIOInputQueue != nil else { return false }
         guard qemuVirtIOInputActiveDeviceCount > 0 else {
             if let queueAllocation = qemuVirtIOInputQueueAllocation {
                 if KernelMemoryRuntime.releaseClassifiedPages(queueAllocation)
@@ -102,23 +98,11 @@ enum QEMUVirtIOInputRuntime {
                 }
             }
             console.write("SWIFTOS:VIRTIO_INPUT_NONE_USABLE\n")
-            return
+            return false
         }
         console.write("SWIFTOS:VIRTIO_INPUT_SINGLE_CPU_POLLING\n")
         console.write("SWIFTOS:VIRTIO_INPUT_READY\n")
-    }
-
-    static func cooperativeServiceHook(
-        for platform: Platform
-    ) -> KernelMonitorServiceHook? {
-        guard case .qemuVirt = platform.kind,
-              platform.processorCount == 1,
-              qemuVirtIOInputActiveDeviceCount > 0,
-              qemuVirtIOInputQueue != nil
-        else {
-            return nil
-        }
-        return swiftOSServiceQEMUVirtIOInput
+        return true
     }
 
     static func serviceOnce() {
@@ -160,28 +144,6 @@ enum QEMUVirtIOInputRuntime {
         )
     }
 
-    private static func hasModernCoherentInputCandidate(
-        platform: Platform
-    ) -> Bool {
-        var index = 0
-        while index < maximumTransportCandidateCount,
-              let resource = platform.virtioTransport(at: index) {
-            defer { index += 1 }
-            guard platform.virtioTransportIsDMACoherent(at: index),
-                  let transport = VirtIOMMIOTransport(resource: resource),
-                  transport.hasVirtIOMagic,
-                  transport.identity.version
-                    == VirtIOMMIOTransport.modernVersion,
-                  transport.identity.deviceID
-                    == VirtIOInputMMIODevice.inputDeviceID
-            else {
-                continue
-            }
-            return true
-        }
-        return false
-    }
-
     private static func allocateCanonicalQueue() -> Bool {
         let result = KernelMemoryRuntime.allocateClassifiedPages(
             ClassifiedPageAllocationConstraints(
@@ -220,7 +182,7 @@ enum QEMUVirtIOInputRuntime {
         resource: DeviceResource,
         deviceID: InputDeviceID,
         console: EarlyConsole
-    ) {
+    ) -> AttachResult {
         let requiredCapabilities = PhysicalMemoryCapabilities.cpuAccessible
             .union(.deviceAccessible)
             .union(.cacheCoherent)
@@ -236,7 +198,7 @@ enum QEMUVirtIOInputRuntime {
         )
         guard case .allocated(let allocation) = allocationResult else {
             console.write("SWIFTOS:VIRTIO_INPUT_MEMORY_UNAVAILABLE\n")
-            return
+            return .failed
         }
         guard let workspace = VirtIOInputBootstrapMemory(
                   allocation: allocation,
@@ -251,7 +213,7 @@ enum QEMUVirtIOInputRuntime {
         else {
             _ = KernelMemoryRuntime.releaseClassifiedPages(allocation)
             console.write("SWIFTOS:VIRTIO_INPUT_MEMORY_INVALID\n")
-            return
+            return .failed
         }
 
         let initialization = device.initialize()
@@ -268,7 +230,7 @@ enum QEMUVirtIOInputRuntime {
                 // if the CPU-side retained-record layout is unexpectedly too
                 // large for its protected tail.
                 console.write("SWIFTOS:VIRTIO_INPUT_RETAIN_FAILED\n")
-                return
+                return .quarantined
             }
             qemuVirtIOInputActiveDeviceCount += 1
             if capabilities.keyboard {
@@ -282,8 +244,10 @@ enum QEMUVirtIOInputRuntime {
                 console.writeHex(UInt64(deviceID.rawValue))
                 console.write("\n")
             }
+            return .attached
         default:
-            if device.hasPublishedQueue {
+            let published = device.hasPublishedQueue
+            if published {
                 _ = retain(
                     device: device,
                     allocation: allocation,
@@ -294,6 +258,7 @@ enum QEMUVirtIOInputRuntime {
                 _ = KernelMemoryRuntime.releaseClassifiedPages(allocation)
             }
             console.write("SWIFTOS:VIRTIO_INPUT_INIT_FAILED\n")
+            return published ? .quarantined : .failed
         }
     }
 

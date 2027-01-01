@@ -51,7 +51,8 @@ enum NetworkBootCoordinator {
         transmitScratchAddress: UInt64,
         scratchByteCount: UInt64,
         counterFrequency: UInt64,
-        startTicks: UInt64
+        startTicks: UInt64,
+        transactionEntropy: UInt32? = nil
     ) -> PollingNetworkService<Link>? {
         guard counterFrequency > 0,
               counterFrequency <= UInt64.max / 300
@@ -59,7 +60,7 @@ enum NetworkBootCoordinator {
             return nil
         }
         let packedMAC = packedMACAddress(link.macAddress)
-        let transactionIdentifier = UInt32(
+        let transactionIdentifier = transactionEntropy ?? UInt32(
             truncatingIfNeeded: startTicks ^ packedMAC ^ (packedMAC >> 32)
         )
         let retryTicks = max(counterFrequency / 10, 1)
