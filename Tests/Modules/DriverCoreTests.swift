@@ -199,10 +199,12 @@ struct DriverCoreTests {
         check(s.pointee.state(waiting) == .deferred && s.pointee.state(fw) == .discovered)
         check(s.pointee.state(one) == .bound && s.pointee.state(two) == .discovered)
         check(!s.pointee.completeDeferredProbe(waiting))
+        check(s.pointee.unregister(later) == .busy)
         check(s.pointee.completeDeferredProbe(later) && s.pointee.state(later) == .bound)
         check(s.pointee.reportFault(later, quarantine: false) && s.pointee.state(later) == .failed)
         n.bindAll()
         check(timeline.filter { $0 == "probe later" }.count == 1)
+        check(s.pointee.unregister(waiting) == .success)
 
         var o = makeManager()
         o.registry.pointee.register(device("net", .ethernet))

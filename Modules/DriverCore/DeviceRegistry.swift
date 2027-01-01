@@ -114,11 +114,13 @@ public struct DeviceRegistry {
         return DeviceHandle(slot: free, generation: generation)
     }
 
-    /// Removes an unowned leaf device. Bound and quarantined devices stay.
+    /// Removes an unowned leaf device. Bound and quarantined devices stay,
+    /// as do devices whose driver is still finishing an asynchronous probe.
     public mutating func unregister(_ handle: DeviceHandle) -> DriverStatus {
         guard let existing = record(handle) else { return .invalidArgument }
         switch existing.state {
-        case .discovered, .deferred, .declined, .failed: break
+        case .discovered, .declined, .failed: break
+        case .deferred: if existing.driverIndex >= 0 { return .busy }
         case .probing, .bound, .suspended: return .busy
         case .quarantined: return .denied
         }

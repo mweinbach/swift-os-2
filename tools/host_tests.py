@@ -90,7 +90,7 @@ def discover(make: list[str], target: str, build_dir: str) -> list[Job]:
                 jobs.append(pending)
                 pending = None
                 continue
-            jobs.append(Job(pending.name, run=shlex.join(pending.compile or [])))
+            jobs.append(Job(pending.name, run=shlex.join(pending.compile or []), sources=pending.sources))
             pending = None
         try:
             argv = shlex.split(line)
@@ -111,9 +111,9 @@ def discover(make: list[str], target: str, build_dir: str) -> list[Job]:
                 continue
         script = next((a for a in argv if a.endswith(".py")), None)
         name = Path(script).stem if script else line[:60]
-        jobs.append(Job(name, run=line, sources=[script] if script else []))
+        jobs.append(Job(name, run=line, sources=[a for a in argv if a.endswith((".py", ".swift"))]))
     if pending is not None:
-        jobs.append(Job(pending.name, run=shlex.join(pending.compile or [])))
+        jobs.append(Job(pending.name, run=shlex.join(pending.compile or []), sources=pending.sources))
     for job in jobs:
         job.group = classify(job.sources) if job.sources else "tools"
     return jobs
@@ -227,8 +227,13 @@ def main() -> int:
     if args.changed:
         changed = changed_files(args.changed)
         modules_changed = any(c.startswith("Modules/") for c in changed)
+        # Scripts may import or read anything in the tree, so they run for
+        # any change outside documentation.
+        code_changed = any(not c.endswith(".md") for c in changed)
         jobs = [j for j in jobs if changed.intersection(j.sources)
-                or (modules_changed and j.group == "modules")]
+                or (modules_changed and j.group == "modules")
+                or (code_changed and j.compile is None
+                    and not any(s.endswith(".swift") for s in j.sources))]
 
     if args.list:
         for job in sorted(jobs, key=lambda j: (j.group, j.name)):
