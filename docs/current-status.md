@@ -140,8 +140,9 @@ unless a guest implementation and a repeatable test sit behind it.
   [Driver core](driver-core.md).
 - Entropy from FEAT_RNG and VirtIO RNG seeding a ChaCha20 generator.
 - A UEFI hardware probe that boots under EDK2 at EL1 and EL2 and saves a
-  hardware capture with ACPI tables, plus host tools that prepare the USB
-  drive and decode pins and bus wiring. See
+  hardware capture with ACPI tables and can hand off to a minimal Linux
+  system for live state, plus host tools that prepare the USB drive and
+  decode pins and bus wiring. See
   [Snapdragon X2 bring-up](snapdragon-x2.md).
 
 The QEMU SMP path keeps two proofs distinct. First, every managed secondary

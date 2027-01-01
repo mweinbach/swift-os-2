@@ -56,9 +56,11 @@ uefi-smoke: $(UEFI_DIR)/probe.efi
 
 # Prepares a USB capture drive: make capture-drive DRIVE=/Volumes/USB
 .PHONY: capture-drive capture-collect capture-tool-test
+# CAPTURE_ARGS=--live adds the live Linux system.
 DRIVE ?=
+CAPTURE_ARGS ?=
 capture-drive: $(UEFI_DIR)/probe.efi
-	$(PYTHON) tools/swiftos_capture.py prepare --probe $(UEFI_DIR)/probe.efi \
+	$(PYTHON) tools/swiftos_capture.py prepare --probe $(UEFI_DIR)/probe.efi $(CAPTURE_ARGS) \
 		$(if $(UEFI_DTB),--dtb "$(UEFI_DTB)") $(if $(DRIVE),"$(DRIVE)")
 
 capture-collect: inventory
@@ -66,3 +68,29 @@ capture-collect: inventory
 
 capture-tool-test:
 	$(PYTHON) Tests/Host/capture_tool_test.py
+
+# Static Linux helper used inside the live capture system.
+LIVE_DIR := $(BUILD_DIR)/live
+.PHONY: live-helper
+live-helper: $(LIVE_DIR)/hwprobe
+
+$(LIVE_DIR)/helper.o: Boot/Live/Helper.swift $(MODULE_OBJECTS)
+	@mkdir -p $(LIVE_DIR)
+	$(SWIFTC) $(MODULE_FLAGS) -module-name SwiftOSLiveHelper -emit-object \
+		Boot/Live/Helper.swift Kernel/Runtime/Memory.swift -o $@
+
+$(LIVE_DIR)/start.o: Boot/Live/Start.S
+	@mkdir -p $(LIVE_DIR)
+	$(CLANG) --target=$(TARGET) -ffreestanding -c $< -o $@
+
+$(LIVE_DIR)/hwprobe: $(LIVE_DIR)/helper.o $(LIVE_DIR)/start.o
+	$(LD_LLD) -flavor gnu -m aarch64elf -nostdlib -static --gc-sections \
+		--build-id=none -z max-page-size=65536 -e _start -o $@ $^ \
+		$(MODULE_DIR)/SwiftOSDriverCore.o
+
+# Needs network access on first use, so it stays out of `make test`.
+.PHONY: live-capture-smoke
+live-capture-smoke: $(UEFI_DIR)/probe.efi live-helper inventory
+	@test -n "$(UEFI_FIRMWARE)" || \
+		(echo "UEFI_FIRMWARE must name an AArch64 EDK2 firmware image" >&2; exit 2)
+	QEMU=$(QEMU) $(PYTHON) Tests/Smoke/live_capture_smoke.py --firmware "$(UEFI_FIRMWARE)"

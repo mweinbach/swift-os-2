@@ -85,6 +85,7 @@ struct Probe {
     var saving: Bool { sink != nil }
     var rawMap = UnsafeRawBufferPointer(start: nil, count: 0)
     var mapStride = 0
+    var identity: SMBIOSIdentity?
     let console: UnsafeMutableBufferPointer<UInt16>
     var out: TextWriter
     var memory: ProbeMemory
@@ -146,6 +147,7 @@ struct Probe {
                 family = s.family
             }
         }
+        let detected = family
         let tree = loadDeviceTree()
         var mismatch = false
         if let tree {
@@ -204,6 +206,7 @@ struct Probe {
             flush()
             say("report not saved: no writable \\SWIFTOS directory on the boot volume\n")
         }
+        if saving { bootLive(family: detected, identity: identity) }
         finish()
     }
 
@@ -212,6 +215,7 @@ struct Probe {
     }
 
     func finish() {
+        if wasChainloaded() { return }
         if volume?.exists("\\SWIFTOS\\AUTOEXIT") == true {
             say("SWIFTOS:UEFI_PROBE_DONE\n")
             system.reset(shutdown: true)
@@ -313,6 +317,7 @@ struct Probe {
         // on the checksummed entry point.
         let identity = SMBIOSIdentity(table: EFI.view(entry.tableAddress, entry.tableLength))
         InventoryReport.write(identity: identity, to: &out)
+        self.identity = identity
         board = identity.board
         family = identity.socFamily
     }

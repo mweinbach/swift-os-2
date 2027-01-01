@@ -62,14 +62,22 @@ def expect(text: str, *patterns: str) -> None:
             raise AssertionError(f"missing /{pattern}/ in:\n{text}")
 
 
-def stage(app: Path, scratch: Path, dtb: Path | None) -> Path:
+def stage(app: Path, scratch: Path, dtb: Path | None, live: str | None = None) -> Path:
     tree = scratch / "esp"
     shutil.rmtree(tree, ignore_errors=True)
     (tree / "EFI/BOOT").mkdir(parents=True)
     (tree / "SWIFTOS").mkdir()
     shutil.copy(app, tree / "EFI/BOOT/BOOTAA64.EFI")
     (tree / "SWIFTOS/AUTOEXIT").write_bytes(b"")
-    if dtb:
+    if live:
+        # The probe stands in for the kernel, so the handoff can be checked
+        # without downloading Linux.
+        (tree / "SWIFTOS/LIVE").mkdir()
+        (tree / "SWIFTOS/BASIC").write_bytes(b"")
+        (tree / "SWIFTOS/LIVE/BOOT.CFG").write_text(live)
+        shutil.copy(app, tree / "SWIFTOS/LIVE/VMLINUZ.EFI")
+        shutil.copy(dtb, tree / "SWIFTOS/LIVE/D00.DTB")
+    elif dtb:
         shutil.copy(dtb, tree / "SWIFTOS/BOARD.DTB")
     image = scratch / "esp.img"
     builder(tree, image)
@@ -144,13 +152,18 @@ def main() -> int:
                 (args.keep / name).write_bytes(content)
             (args.keep / "console.log").write_text(console)
 
-        image = stage(args.app, scratch, None)
+        image = stage(args.app, scratch, dtb, live=(
+            "cmdline quiet\nnowait\n"
+            "match D01.DTB|snapdragon-x2-glymur||virt\n"
+            "match D02.DTB|qemu-virt|lenovo|virt\n"
+            "match D00.DTB|qemu-virt|qemu|VIRT\n"))
         console = boot(qemu, args.firmware, image, scratch, args.timeout,
                        "virt,gic-version=3,virtualization=on", [])
         expect(console, r"^cpu.el: 2$", r"^acpi.psci: smc$", r"^soc: qemu-virt$",
-               r"^capture finished$", r"SWIFTOS:UEFI_PROBE_DONE")
+               r"^Starting live Linux capture with D00.DTB\.$", r"^dt.source: firmware$",
+               r"^failed: kernel returned 0x0$", r"SWIFTOS:UEFI_PROBE_DONE")
 
-    print(f"uefi probe smoke: EL1 and EL2 boots passed, {len(tables)} ACPI tables saved")
+    print(f"uefi probe smoke: EL1 and EL2 boots and live handoff passed, {len(tables)} ACPI tables saved")
     return 0
 
 

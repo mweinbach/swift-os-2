@@ -2,12 +2,16 @@
 """Tests for the hardware capture tool and its decoders."""
 from __future__ import annotations
 
+import base64
 import contextlib
+import gzip
+import hashlib
 import io
 import json
 from pathlib import Path
 import struct
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest import mock
@@ -18,6 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 import swiftos_capture as tool  # noqa: E402
 import aml  # noqa: E402
 import decode  # noqa: E402
+import live  # noqa: E402
 
 
 def pkg(body):
@@ -265,6 +270,120 @@ class ToolTests(unittest.TestCase):
         names = zipfile.ZipFile(out / "capture-share.zip").namelist()
         self.assertIn("RUN001/decoded/pins.csv", names)
         self.assertFalse([n for n in names if n.lower().endswith((".mbn", "fw0.bin"))])
+
+
+def module(**info):
+    """A minimal ELF64 file holding only a .modinfo section."""
+    body = b"".join(f"{k}={v}\0".encode() for k, vs in info.items() for v in ([vs] if isinstance(vs, str) else vs))
+    names = b"\0.modinfo\0.shstrtab\0"
+    head = bytearray(64)
+    head[:4] = b"\x7fELF"
+    shoff = 64 + len(body) + len(names)
+    struct.pack_into("<Q", head, 0x28, shoff)
+    struct.pack_into("<HHH", head, 0x3A, 64, 3, 2)
+
+    def sh(name, off, size):
+        return struct.pack("<IIQQQQIIQQ", name, 1, 0, 0, off, size, 0, 0, 1, 0)
+    return bytes(head) + body + names + sh(0, 0, 0) + sh(1, 64, len(body)) + sh(10, 64 + len(body), len(names))
+
+
+def tarball(files):
+    buf_ = io.BytesIO()
+    with tarfile.open(fileobj=buf_, mode="w") as t:
+        for name, data in files.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            t.addfile(info, io.BytesIO(data))
+    return buf_.getvalue()
+
+
+def deb(files):
+    out = b"!<arch>\n"
+    for name, data in (("debian-binary", b"2.0\n"), ("data.tar.gz", gzip.compress(tarball(files)))):
+        out += f"{name:<16}{0:<12}{0:<6}{0:<6}{100644:<8}{len(data):<10}`\n".encode() + data + b"\n" * (len(data) & 1)
+    return out
+
+
+def uncpio(data):
+    files, o = {}, 0
+    while True:
+        size, nlen = int(data[o + 54:o + 62], 16), int(data[o + 94:o + 102], 16)
+        name = data[o + 110:o + 110 + nlen - 1].decode()
+        o = (o + 110 + nlen + 3) & ~3
+        if name == "TRAILER!!!":
+            return files
+        files[name] = data[o:o + size]
+        o = (o + size + 3) & ~3
+
+
+class LiveTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name).resolve()
+        k = "./usr/lib/modules/7.4/kernel/"
+        self.pkg = self.dir / "k.deb"
+        self.pkg.write_bytes(deb({
+            "./boot/vmlinuz-7.4": b"MZ kernel",
+            "./usr/lib/firmware/7.4/device-tree/qcom/glymur-lenovo-yoga-slim7x.dtb": fdt(),
+            k + "drivers/hid/i2c-hid/i2c-hid-of.ko.gz": gzip.compress(module(alias="of:N*T*Chid-over-i2cC*", depends="hid")),
+            k + "drivers/hid/hid.ko": module(depends=""),
+            k + "drivers/clk/other.ko": module(alias="of:N*T*Cother,clk"),
+            k + "drivers/watchdog/wdt.ko": module(alias="of:N*T*Chid-over-i2c"),
+            k + "drivers/remoteproc/pas.ko": module(alias="of:N*T*Chid-over-i2c", depends="helper"),
+            k + "lib/helper.ko": module(),
+            k + "drivers/soc/client.ko": module(alias="of:N*T*Chid-over-i2c", depends="pas"),
+            k + "drivers/gpu/drm/msm/msm.ko": module(alias="of:N*T*Chid-over-i2c"),
+        }))
+        (self.dir / "busybox.static").write_bytes(b"busybox")
+
+    def build(self, **kw):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return live.build(self.dir, None, "tok", packages=[self.pkg], **kw)
+
+    def test_build(self):
+        files = self.build()
+        cfg = files["BOOT.CFG"].decode()
+        self.assertIn("swiftos.id=tok", cfg)
+        self.assertIn("match D00.DTB|snapdragon-x2-glymur|lenovo|83QR", cfg)
+        self.assertEqual(files["VMLINUZ.EFI"], b"MZ kernel")
+        initrd = uncpio(gzip.decompress(files["INITRD.IMG"]))
+        self.assertIn("init", initrd)
+        self.assertEqual(initrd["etc/modules.early"].split(), [b"helper", b"hid", b"i2c_hid_of"])
+        self.assertEqual(initrd["etc/modules.late"].split(), [b"pas", b"client"])
+
+    def test_board_choice(self):
+        files = self.build(board="yoga", display=True, options=["i2cscan"])
+        self.assertIn(b"force D00.DTB", files["BOOT.CFG"])
+        self.assertIn(b"swiftos.i2cscan=1", files["BOOT.CFG"])
+        self.assertIn("lib/modules/msm.ko", uncpio(gzip.decompress(files["INITRD.IMG"])))
+        self.assertIn(b"\nacpi\n", self.build(board="acpi")["BOOT.CFG"])
+        with self.assertRaises(live.LiveError):
+            self.build(board="nothing")
+
+    def test_apk_verification(self):
+        payload = gzip.compress(tarball({"bin/busybox.static": b"bb"}))
+        control = gzip.compress(tarball({".PKGINFO": f"datahash = {hashlib.sha256(payload).hexdigest()}\n".encode()}))
+        check = "Q1" + base64.b64encode(hashlib.sha1(control).digest()).decode()
+        apk = gzip.compress(b"sig") + control + payload
+        self.assertEqual(live.unpack_apk(apk, check, self.dir / "out"), b"bb")
+        with self.assertRaises(live.LiveError):
+            live.unpack_apk(apk, "Q1bad", self.dir / "out")
+        with self.assertRaises(live.LiveError):
+            live.unpack_apk(apk[:-1] + b"x", check, self.dir / "out")
+
+    def test_prepare_live(self):
+        drive = self.dir / "usb"
+        drive.mkdir()
+        probe = self.dir / "p.efi"
+        probe.write_bytes(b"MZ")
+        with mock.patch.object(tool, "drives", lambda: []), mock.patch.object(tool, "CACHE", self.dir):
+            base = ("prepare", drive, "--force", "-y", "--no-build", "--probe", probe)
+            code, log = call(*base, "--live", "--kernel-deb", self.pkg)
+            self.assertEqual(code, 0, log)
+            self.assertTrue((drive / "SWIFTOS/LIVE/INITRD.IMG").exists())
+            self.assertEqual(call(*base)[0], 0)
+            self.assertFalse((drive / "SWIFTOS/LIVE").exists())
 
 
 if __name__ == "__main__":

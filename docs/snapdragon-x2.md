@@ -78,11 +78,54 @@ visible. It reads no device registers directly and saves the contents of only
 a few boot-state variables. Press R to restart, S to shut down, or another key
 to return to firmware.
 
+### Live data in the same boot
+
+```sh
+python3 tools/swiftos_capture.py prepare --live
+python3 tools/swiftos_capture.py prepare --live --board glymur-lenovo-yoga-slim7x
+```
+
+With `--live`, the probe hands off to a minimal Linux system after saving its
+own capture. That system records live state into `SWIFTOS/LINUXnnn` and powers
+the machine off. It needs no input. During the five-second countdown, S skips
+it and A boots without a device tree.
+
+The live system is a pinned mainline Linux 7.4 build from Ubuntu's kernel
+archive plus BusyBox. The first `prepare --live` downloads about 340 MB into
+`.build/live/cache` and needs zstd (`brew install zstd`). The initramfs holds
+only the drivers that match the bundled device trees and is a few megabytes.
+`--kernel-deb` substitutes other Debian kernel packages.
+
+Linux on Snapdragon laptops needs a board device tree. The probe picks one
+from the SMBIOS model and SoC, installs it, and starts the kernel. If none
+matches a Qualcomm machine, live capture is skipped. `--board NAME` or
+`--dtb FILE` forces a choice, and `--board acpi` boots without one.
+
+The live system collects:
+
+- GPIO lines with their consumers, direction, and bias, and the pin
+  controller's mux and configuration state.
+- Clocks, regulators, power domains, interconnects, and thermal readings.
+- Every bus device with its bound driver, and devices still waiting to probe.
+- HID report descriptors and HID-over-I2C descriptors.
+- PCI, USB, storage, and CPU details and the kernel log.
+- Firmware from the Windows driver store or a Linux firmware directory.
+
+Internal disks are set read-only and mounted read-only. BitLocker volumes
+cannot be read, so on an encrypted laptop use `COLLECT-WINDOWS.cmd` for
+firmware. Coprocessor drivers load last, after a first snapshot is saved,
+using any firmware just copied. The native display driver stays off so the
+firmware framebuffer survives; `--display` loads it to read EDID.
+`--i2c-scan` probes every I2C address.
+
+This path has been exercised only in QEMU. If the laptop hangs in Linux, hold
+the power button. The UEFI capture and any finished stage remain on the drive.
+
 ### Data the boot probe cannot reach
 
 UEFI cannot read the NTFS or BitLocker volume where Windows keeps the signed
-DSP, GPU, and Wi-Fi firmware, and the probe does not read GPIO registers. The
-drive carries two collectors for that:
+DSP, GPU, and Wi-Fi firmware, and the probe does not read GPIO registers.
+Besides the live system, the drive carries two collectors:
 
 - `COLLECT-WINDOWS.cmd` copies SoC firmware from the driver store, plus the
   device list, assigned memory and interrupts, EDID, and ACPI tables, into
@@ -115,6 +158,7 @@ board's device tree adds its pin assignments and lists required firmware.
 make uefi-probe                         # .build/uefi/esp/
 make uefi-image UEFI_DTB=board.dtb      # .build/uefi/swiftos-probe.img
 make uefi-smoke                         # boot it under EDK2 in QEMU
+make live-capture-smoke                 # boot the live system in QEMU
 make inventory
 .build/swiftos-inventory /path/to/RUN001
 .build/swiftos-inventory board.dtb

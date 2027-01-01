@@ -191,6 +191,7 @@ make smp-el0-smoke
 make cpu-config-smoke
 make uefi-smoke
 make capture-drive                      # USB drive that captures hardware data
+make capture-drive CAPTURE_ARGS=--live  # adds live Linux capture in the same boot
 make capture-collect                    # fetch and decode the results
 make test
 ```

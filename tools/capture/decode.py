@@ -399,6 +399,43 @@ def acpi_tables(folder):
     return tables
 
 
+def live_summary(folder, out, data, section):
+    """Highlights from a Linux capture."""
+    def text(name):
+        return read(folder, name).decode("utf-8", "replace")
+
+    if text("LIVE.TXT"):
+        section("Live capture handoff", [text("LIVE.TXT").strip()])
+    lines = []
+    gpio = folder / "pins" / "gpio-lines.csv"
+    if gpio.exists():
+        rows = list(csv.DictReader(gpio.open()))
+        used = [r for r in rows if r["state"] == "used"]
+        data["gpio"] = rows
+        lines.append(f"- {len(rows)} GPIO lines on {len({r['chip'] for r in rows})} controller(s), {len(used)} in use")
+        lines += [f"  - {r['label']} line {r['line']}: {r['consumer'] or r['name']} ({r['direction']}, {r['polarity']})"
+                  for r in used[:80]]
+    for p in sorted((folder / "pins").glob("*/pins.txt")) if (folder / "pins").is_dir() else []:
+        lines.append(f"- pin controller {p.parent.name}: {p.read_text(errors='replace').splitlines()[0]}")
+    unbound = []
+    for p in sorted(folder.glob("bus-*.txt")):
+        rows = p.read_text(errors="replace").splitlines()
+        free = [r for r in rows if " driver=- " in r and "modalias= " not in r]
+        unbound += [f"{p.stem[4:]} {r}" for r in free]
+        lines.append(f"- {p.stem[4:]} bus: {len(rows)} devices, {len(free)} without a driver")
+    if unbound:
+        (out / "unbound-devices.txt").write_text("\n".join(unbound) + "\n")
+        lines.append("- devices without a driver are listed in `unbound-devices.txt`")
+    for name, title in (("i2c-hid.txt", "I2C HID"), ("i2c-scan.txt", "I2C scan"), ("deferred-devices.txt", "deferred"),
+                        ("firmware-notes.txt", "firmware")):
+        lines += [f"- {title}: {l}" for l in text(name).splitlines() if l.strip()]
+    missing = sorted(set(re.findall(r"Direct firmware load for (\S+) failed", text("dmesg.txt"))))
+    if missing:
+        data["missing_firmware"] = missing
+        lines += [f"- kernel could not find firmware {m}" for m in missing]
+    section("Live state", lines)
+
+
 def decode(folder: Path, inventory: Path | None = None, dtb: Path | None = None):
     out = folder / "decoded"
     if out.exists():
@@ -480,8 +517,9 @@ def decode(folder: Path, inventory: Path | None = None, dtb: Path | None = None)
                 if b[:4] in (b"DSDT", b"SSDT"):
                     subprocess.run(["iasl", "-p", str(out / p.stem), "-d", str(p)], capture_output=True)
 
-    trees = [p for p in folder.rglob("*") if p.is_file() and p.suffix.lower() == ".dtb" and out not in p.parents]
-    for tree in trees + ([dtb] if dtb else []):
+    trees = [p for p in folder.glob("*") if p.is_file() and p.suffix.lower() == ".dtb"]
+    trees = [p for p in trees if any(path != "/" and path != "/chosen" for path, _ in fdt_nodes(p.read_bytes()))]
+    for tree in trees or ([dtb] if dtb else []):
         tp, tb, tf = dt_wiring(tree.read_bytes())
         pins += [(*r, "dt") for r in tp]
         buses += [(*r, "dt") for r in tb]
@@ -585,6 +623,8 @@ def decode(folder: Path, inventory: Path | None = None, dtb: Path | None = None)
         usb.append(item)
     lines = [f"- {u['id']} {u['product']} if{u['interface']} class {u['class']} {u.get('hid', '')}" for u in usb]
     for p in sorted(folder.rglob("*.hid")):
+        if out in p.parents:
+            continue
         lines.append(f"- {p.stem}: {hid_usage(p.read_bytes())}")
     if usb:
         data["usb"] = usb
@@ -648,6 +688,8 @@ def decode(folder: Path, inventory: Path | None = None, dtb: Path | None = None)
     if copied or firmware:
         data["firmware"] = {"copied": copied, "needed": firmware}
     section("Firmware files", lines)
+
+    live_summary(folder, out, data, section)
 
     (out / "capture.json").write_text(json.dumps(data, indent=1))
     (out / "SUMMARY.md").write_text("\n".join(summary) + "\n")

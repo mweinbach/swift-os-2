@@ -3,6 +3,7 @@
 it, then bring the results back and decode them.
 
     swiftos_capture.py prepare [DRIVE]   copy the boot probe and collectors
+    swiftos_capture.py prepare --live    also boot a small Linux for live data
     swiftos_capture.py collect [DRIVE]   copy captures off the drive and decode
     swiftos_capture.py decode DIR        decode one capture directory
     swiftos_capture.py list              show candidate drives
@@ -20,6 +21,7 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -30,9 +32,12 @@ ROOT = Path(__file__).resolve().parents[1]
 HERE = ROOT / "tools" / "capture"
 sys.path.insert(0, str(HERE))
 import decode  # noqa: E402
+import live  # noqa: E402
 
 PROBE = ROOT / ".build" / "uefi" / "probe.efi"
 INVENTORY = ROOT / ".build" / "swiftos-inventory"
+HELPER = ROOT / ".build" / "live" / "hwprobe"
+CACHE = ROOT / ".build" / "live" / "cache"
 MARKER = "CAPTURE.ID"
 RUN = re.compile(r"^(RUN|WIN|LINUX)\d{3}$", re.I)
 FAT = {"vfat", "msdos"}
@@ -51,6 +56,10 @@ README = """SwiftOS hardware capture drive
    one-time boot menu (often F12 or Fn+F12 on Lenovo).
 3. The probe saves what it finds to SWIFTOS\\RUNnnn and waits for a key.
    Press S to shut down. Each boot gets a new folder.
+
+If this drive was prepared with --live, a small Linux system starts next,
+records live pin, clock, and power state into SWIFTOS\\LINUXnnn, copies
+firmware from unencrypted internal disks, and powers off.
 
 Firmware for Wi-Fi, audio, and the battery lives inside Windows, which the
 boot probe cannot read. To copy it, start Windows and double-click
@@ -214,6 +223,8 @@ def flag(base: Path, name: str, on: bool):
 
 
 def prepare(args):
+    if not args.live and (args.board or args.display or args.i2c_scan or args.kernel_args or args.kernel_deb):
+        args.live = True
     drive = choose(args.drive)
     info = filesystem(drive)
     if info:
@@ -253,6 +264,20 @@ def prepare(args):
         if input(f"Copy the capture tools to {drive}? Existing files stay. [y/N] ").strip().lower() != "y":
             raise Fail("cancelled")
 
+    payload = None
+    if args.live:
+        helper = build("live-helper", HELPER, args.no_build)
+        try:
+            payload = live.build(CACHE, helper, secrets.token_hex(8), board=args.board,
+                                 dtb=Path(args.dtb) if args.dtb else None, display=args.display,
+                                 extra=args.kernel_args, options=["i2cscan"] if args.i2c_scan else (),
+                                 packages=args.kernel_deb)
+        except live.LiveError as e:
+            raise Fail(str(e)) from e
+        need = sum(map(len, payload.values())) + (32 << 20)
+        if shutil.disk_usage(drive).free < need:
+            raise Fail(f"{drive} needs {need >> 20} MiB free for the live system")
+
     if loader.exists() and not ours:
         os.replace(loader, loader.with_name("BOOTAA64.BAK"))
     put(image, loader)
@@ -263,11 +288,21 @@ def prepare(args):
     put(README.replace("\n", "\r\n").encode(), child(drive, "SWIFTOS-README.txt"))
     if dtb:
         put(dtb, child(base, "BOARD.DTB"))
+    target = child(base, "LIVE")
+    if target.exists():
+        shutil.rmtree(target)
+    if payload:
+        for name, blob in payload.items():
+            put(blob, target / name)
     flag(base, "NOFW", args.no_firmware)
     flag(base, "POWEROFF", args.poweroff)
     flag(base, "BASIC", args.basic)
 
     print(f"\n{drive} is ready. Eject it and boot the target machine from it.")
+    if payload:
+        print("After the firmware capture, Linux starts, records live data, and powers the machine off.")
+    else:
+        print("Add --live to also record live pin and power state in the same boot.")
     print("Save the BitLocker recovery key first and turn off Secure Boot.")
     print("Afterwards, plug the drive back in and run: python3 tools/swiftos_capture.py collect")
     if shutil.disk_usage(drive).free < 1 << 30 and not args.no_firmware:
@@ -356,6 +391,14 @@ def main(argv=None):
     p = sub.add_parser("prepare", help="copy the boot probe and collectors to a drive")
     p.add_argument("drive", nargs="?")
     p.add_argument("--dtb", help="board device tree to carry along and compare against")
+    g = p.add_argument_group("live capture")
+    g.add_argument("--live", action="store_true",
+                   help="boot a minimal Linux after the probe to record live state (downloads about 340 MB once)")
+    g.add_argument("--board", help="device tree name to use, or 'acpi' for none; default detects the board")
+    g.add_argument("--display", action="store_true", help="also load the native display driver to read EDID")
+    g.add_argument("--i2c-scan", action="store_true", help="probe every I2C address for devices")
+    g.add_argument("--kernel-args", default="", metavar="ARGS", help="extra kernel arguments")
+    g.add_argument("--kernel-deb", nargs="+", metavar="DEB", help="use these kernel packages instead of downloading")
     p.add_argument("--no-firmware", action="store_true", help="do not copy firmware binaries")
     p.add_argument("--poweroff", action="store_true", help="power off automatically when done")
     p.add_argument("--basic", action="store_true", help="save only the summary and ACPI tables")

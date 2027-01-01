@@ -324,7 +324,11 @@ struct EFIVolume {
 
     /// Reads a whole file; fails if it does not fit in `buffer`.
     func read(_ path: StaticString, into buffer: UnsafeMutableRawBufferPointer) -> Int? {
-        guard let file = open(Bytes.view(path), mode: Self.read) else { return nil }
+        read(Bytes.view(path), into: buffer)
+    }
+
+    func read(_ path: UnsafeRawBufferPointer, into buffer: UnsafeMutableRawBufferPointer) -> Int? {
+        guard let file = open(path, mode: Self.read) else { return nil }
         defer { Self.close(file) }
         let readFn = EFI.function(file, 32, Fn2.self)
         var size = UInt64(buffer.count)
