@@ -135,6 +135,12 @@ unless a guest implementation and a repeatable test sit behind it.
   navigation/type-ahead, and deterministic animation invalidation. A
   synchronous canonical-event dispatcher keeps transport decoding separate
   from this UI policy.
+- A shared device registry and driver manager that binds VirtIO storage,
+  network, input, and entropy devices, with a `DEVICES` monitor command. See
+  [Driver core](driver-core.md).
+- Entropy from FEAT_RNG and VirtIO RNG seeding a ChaCha20 generator.
+- A UEFI hardware probe that boots under EDK2 at EL1 and EL2 and saves an
+  inventory with ACPI tables. See [Snapdragon X2 bring-up](snapdragon-x2.md).
 
 The QEMU SMP path keeps two proofs distinct. First, every managed secondary
 performs affinity-pinned, timer-gated Swift kernel computation; this remains a
@@ -268,7 +274,8 @@ claimed, and the installed local QEMU cannot exercise the GL-backed branch.
 
 `make test` requires all of the following:
 
-1. a freestanding source-boundary audit for `Kernel/` and `Userland/`;
+1. a freestanding source-boundary audit for `Kernel/`, `Userland/`, `Modules/`,
+   and `Boot/`;
 2. host tests for FDT parsing, monitor parsing, run-queue behavior, exception
    layout, unclassified and classified memory allocation, final-table
    integration, boot-driver resource planning, simple-framebuffer safety,
@@ -324,6 +331,9 @@ capability makes the underlying probe exit 77, which `make` reports as a failed
 target. The installed macOS QEMU lacks the device, so this gate is deliberately
 outside `make test` and currently reports unavailable rather than manufacturing
 accelerated evidence.
+
+`make test` also runs the driver core and firmware module tests,
+`driver-core-smoke`, and `uefi-smoke`.
 
 The visual artifacts include `.build/swiftos-frame.ppm`, the low/peak
 `.build/swiftos-animation*.ppm` pair, and `.build/swiftos-virtio-gpu.ppm`. They
@@ -496,7 +506,8 @@ reported `PI_SIMPLE_FB_MISSING`, so no HDMI/display claim follows.
   process-credential permissions, dynamic mounts, a general system library,
   or broader user-data recovery tooling;
 - SMP/IRQ-driven VirtIO input service, RP1 PCIe/xHCI and USB-host HID input,
-  entropy, and additional network drivers;
+  physical entropy sources, and additional network drivers;
+- a UEFI kernel handoff and backends for most driver core contracts;
 - IPv6, IPv4 fragment reassembly, multicast subscription, general
   socket/syscall interfaces, encrypted transports, and general userspace
   network services;
@@ -565,7 +576,7 @@ layout/shaping, dynamic atlas management, and batched glyph runs. The Pi backend
 independently needs native V3D VII command submission and address translation
 plus HVS, vblank, HDMI, HPD/DDC/EDID, clock, PHY, and GPU font paths behind the
 same contracts; simplefb remains only a bring-up diagnostic. Pi USB-host input,
-richer filesystem policy, entropy, and broader networking remain parallel work.
+richer filesystem policy, Pi entropy, and broader networking remain parallel work.
 The bounded secondary-work proof must grow into dynamically admitted and
 preemptible kernel work. The fixed shared-address-space EL0 pool still needs
 independent processes, process migration, dynamic admission, and load balancing.

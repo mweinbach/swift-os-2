@@ -1,0 +1,108 @@
+# Snapdragon X2 bring-up
+
+This is the starting point for running SwiftOS on Snapdragon X2 laptops such
+as the Lenovo Yoga Slim 7x Gen 11. Nothing here has run on that hardware. The
+UEFI probe has been booted only under EDK2 in QEMU, and the parsers have been
+run over published firmware tables.
+
+## Target hardware
+
+Lenovo's PSREF for the Yoga Slim 7 14Q8Y11 (machine type 83QR) lists the
+X2E-88-100, X2E-80-100, and X2P-42-100. It does not list an X2 Elite Extreme.
+The Extreme parts (X2E-96-100, X2E-94-100) use the same Glymur die as the
+X2E-88-100 and ship in other laptops, such as the ASUS Zenbook A16.
+
+| Part | Cores | SoC | Device tree compatible |
+| --- | --- | --- | --- |
+| X2E-96/94/90/88-100 | 18 | Glymur | `qcom,glymur` |
+| X2E-80-100 | 12 | Mahua | `qcom,mahua` |
+| X2P-42-100 | 6 | Kalambo | `qcom,kalambo` |
+
+All 83QR units report the same SMBIOS model, so the SoC must be identified
+separately. Booting the Glymur tree on another variant fails.
+
+Facts for the Glymur Yoga, taken from the upstream device tree
+`glymur-lenovo-yoga-slim7x.dts`, its bindings, and a published ACPI dump:
+
+- UEFI boot with ACPI. Firmware provides no device tree.
+- GICv4 with distributor at `0x17000000`, PSCI over SMC, timer PPI 30.
+- 22 `no-map` reserved regions owned by firmware.
+- SMMU-500 instances and an SMMUv3 for PCIe.
+- NVMe on PCIe 5, WCN7850 Wi-Fi 7 (`17cb:1107`) on PCIe 4, Bluetooth on UART.
+  No Ethernet.
+- Keyboard, touchpad, and touchscreen are HID over I2C.
+- Compal embedded controller at I2C `0x70`. It enforces no thermal limit on
+  manual fan control.
+- Battery and USB-C depend on the ADSP, which needs Lenovo-signed firmware.
+- Three USB-C ports and no exposed serial port. The debug UART in the tables
+  is a GENI UART at `0x894000`.
+
+## Step 1: run the UEFI probe
+
+The probe is an EFI application written in Embedded Swift. It reports the
+exception level, CPU identity and security features, SMBIOS identity, memory
+map, framebuffer, Secure Boot state, entropy sources, ACPI summary, and PCI
+functions.
+
+```sh
+make uefi-probe                         # .build/uefi/esp/
+make uefi-image UEFI_DTB=board.dtb      # .build/uefi/swiftos-probe.img
+make uefi-smoke                         # boot it under EDK2 in QEMU
+```
+
+Copy the contents of `.build/uefi/esp/` to a FAT32 USB stick, or write the
+image to one. `UEFI_DTB` is optional and adds an inventory of that tree.
+
+Before booting it on a laptop:
+
+1. Save the BitLocker recovery key. Changing Secure Boot can trigger recovery.
+2. Disable Secure Boot in firmware setup. The probe is unsigned.
+3. Boot from the USB stick through the one-time boot menu.
+
+The probe does not call `ExitBootServices`, change UEFI variables, or touch
+device registers. It reads PCI configuration through firmware. It writes only
+inside `\SWIFTOS` on the volume it was loaded from, and only if that directory
+exists: `REPORT.TXT` plus each ACPI table. It skips MSDM and SLIC, which hold
+product keys, and omits SMBIOS serial numbers. Press R to restart, S to shut
+down, or another key to return to firmware.
+
+Inspect saved tables or a device tree offline:
+
+```sh
+make inventory
+.build/swiftos-inventory /path/to/SWIFTOS
+.build/swiftos-inventory board.dtb
+```
+
+## What the first report should settle
+
+- `cpu.el`: whether firmware enters at EL1 or EL2. Glymur can run a kernel at
+  EL2.
+- `memory.kernel_slot` and the `memmap` lines: where a kernel can be placed.
+- `display`: whether GOP leaves a linear framebuffer.
+- `soc` and `cpu.version`: whether the SMBIOS processor string identifies the
+  part.
+- `security.entropy_sources` and `acpi.tpm_start_method`.
+
+## Remaining work to boot the kernel
+
+1. **Loader.** Extend the probe into a loader that places the kernel, builds a
+   handoff record, and calls `ExitBootServices`. `Boot.S` and `Kernel/linker.ld`
+   assume a fixed load address, so the kernel needs relocation or a fixed
+   virtual mapping.
+2. **Early console.** `Platform.discover` requires a PL011. Add a framebuffer
+   console, since laptops expose no usable UART.
+3. **Memory.** Feed the UEFI memory map to the allocator and keep `no-map` and
+   reserved ranges out of every mapping, including the bootstrap map. The
+   256-entry range map and 16-entry MMIO set need review against a real map.
+4. **Platform discovery.** Accept ACPI or a supplied device tree, `arm,psci-1.0`
+   without the `arm,psci-0.2` alias, and GICv3 extended SPIs. Raise the
+   four-CPU limit.
+5. **SoC resources.** Implement RPMh clocks, regulators, and power domains,
+   GCC, TLMM, and the SMMU behind the driver core contracts.
+6. **Peripherals.** GENI I2C and HID over I2C for input, PCIe and NVMe for
+   storage, xHCI for USB.
+7. **Firmware-backed devices.** SCM-authenticated DSP boot for battery and
+   USB-C, then Wi-Fi and Adreno. Each needs vendor firmware.
+
+Until step 6, keep the internal NVMe drive untouched.

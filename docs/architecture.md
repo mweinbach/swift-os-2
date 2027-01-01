@@ -68,6 +68,13 @@ retains and consumes exactly that result. If physical bring-up returns no proof,
 the later launch path does not reconstruct a count from the raw Device Tree and
 cannot publish nonexistent processors into the EL0 scheduler.
 
+## Driver core
+
+`KernelDriverRuntime` enumerates devices after interrupt setup and binds
+drivers through the `SwiftOSDriverCore` module. Drivers register polling work
+in one service table, and `BoardPolicy` holds per-board boot decisions. See
+[Driver core](driver-core.md).
+
 ## Memory ownership and translation
 
 The bootstrap identity map exists only to reach Swift and early board resources.

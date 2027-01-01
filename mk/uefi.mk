@@ -1,0 +1,55 @@
+# UEFI hardware probe for AArch64 machines.
+
+UEFI_DIR := $(BUILD_DIR)/uefi
+UEFI_ESP := $(UEFI_DIR)/esp
+UEFI_APP := $(UEFI_ESP)/EFI/BOOT/BOOTAA64.EFI
+UEFI_IMAGE := $(UEFI_DIR)/swiftos-probe.img
+UEFI_SOURCES := $(sort $(wildcard Boot/UEFI/*.swift)) \
+	Kernel/Arch/AArch64/Identification.swift Kernel/Runtime/Memory.swift
+# Optional device tree for the probe to inventory.
+UEFI_DTB ?=
+UEFI_FIRMWARE ?= $(firstword $(wildcard \
+	/opt/homebrew/share/qemu/edk2-aarch64-code.fd \
+	/usr/local/share/qemu/edk2-aarch64-code.fd \
+	/usr/share/qemu/edk2-aarch64-code.fd \
+	/usr/share/AAVMF/AAVMF_CODE.no-secboot.fd \
+	/usr/share/AAVMF/AAVMF_CODE.fd \
+	/usr/share/qemu-efi-aarch64/QEMU_EFI.fd))
+
+.PHONY: uefi-probe uefi-image uefi-smoke uefi-stage
+
+uefi-probe: uefi-stage
+
+$(UEFI_DIR)/probe.o: $(UEFI_SOURCES) $(MODULE_OBJECTS) mk/uefi.mk
+	@mkdir -p $(UEFI_DIR)
+	$(SWIFTC) $(MODULE_FLAGS) -module-name SwiftOSUEFIProbe \
+		-emit-object $(UEFI_SOURCES) -o $@
+
+$(UEFI_DIR)/entry.o: Boot/UEFI/Entry.S | $(BUILD_DIR)
+	@mkdir -p $(UEFI_DIR)
+	$(CLANG) --target=$(TARGET) -ffreestanding -c $< -o $@
+
+$(UEFI_DIR)/probe.elf: $(UEFI_DIR)/probe.o $(UEFI_DIR)/entry.o $(ID_OBJECT) \
+		$(MODULE_OBJECTS) Boot/UEFI/linker.ld
+	$(LD_LLD) -flavor gnu -m aarch64elf -nostdlib -static --gc-sections \
+		--build-id=none --emit-relocs -z max-page-size=4096 \
+		-T Boot/UEFI/linker.ld -o $@ \
+		$(UEFI_DIR)/entry.o $(UEFI_DIR)/probe.o $(ID_OBJECT) $(MODULE_OBJECTS)
+
+$(UEFI_DIR)/probe.efi: $(UEFI_DIR)/probe.elf tools/elf_to_efi.py
+	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) tools/elf_to_efi.py $< $@
+
+uefi-stage: $(UEFI_DIR)/probe.efi
+	rm -rf $(UEFI_ESP)
+	mkdir -p $(UEFI_ESP)/EFI/BOOT $(UEFI_ESP)/SWIFTOS
+	cp $(UEFI_DIR)/probe.efi $(UEFI_APP)
+	$(if $(UEFI_DTB),cp "$(UEFI_DTB)" $(UEFI_ESP)/SWIFTOS/BOARD.DTB)
+
+uefi-image: uefi-stage
+	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) tools/build_efi_image.py $(UEFI_ESP) $(UEFI_IMAGE)
+
+uefi-smoke: $(UEFI_DIR)/probe.efi
+	@test -n "$(UEFI_FIRMWARE)" || \
+		(echo "UEFI_FIRMWARE must name an AArch64 EDK2 firmware image" >&2; exit 2)
+	QEMU=$(QEMU) PYTHONDONTWRITEBYTECODE=1 $(PYTHON) Tests/Smoke/uefi_probe_smoke.py \
+		$(UEFI_DIR)/probe.efi --firmware "$(UEFI_FIRMWARE)"

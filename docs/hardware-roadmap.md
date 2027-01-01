@@ -36,8 +36,9 @@ single-CPU monitor; the UI routing model is host-tested, while live GL-backed
 GPU/input pixel proof, SMP service-thread/IRQ delivery, and Pi USB-host input
 remain open.
 QEMU now has a native VirtIO block path, crash-consistent SwiftFS mount, bounded
-EL0 file operations, and a multi-boot remount/durable-write smoke. Entropy and
-broader networking remain parallel device work. The Pi target has a host-tested,
+EL0 file operations, and a multi-boot remount/durable-write smoke. VirtIO and
+FEAT_RNG entropy seed a kernel generator; broader networking remains parallel
+device work. The Pi target has a host-tested,
 DT-discovered SDHCI binding with stable allocator-owned records, disjoint
 persistent-log/SwiftFS regions, and the same provider seam, but it still needs
 physical transfer, power-loss, mount, and returned-card evidence before counting
@@ -69,6 +70,12 @@ The Pi storage port follows the same rule: its board-specific SDHCI transport
 feeds board-neutral partition, log, SwiftFS, and mounted-provider contracts.
 Static/host tests establish range separation and stable ownership only; no
 physical Pi SD read, write, mount, or recovery is claimed.
+
+## Stage 2b: UEFI Arm laptops
+
+Snapdragon X2 laptops are the next physical target. A UEFI probe and ACPI,
+SMBIOS, and PCI discovery exist and run in QEMU. See
+[Snapdragon X2 bring-up](snapdragon-x2.md) for the remaining steps.
 
 ## Stage 3: Apple Silicon research port
 

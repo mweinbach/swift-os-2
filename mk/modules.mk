@@ -68,3 +68,10 @@ kernel-driver-adapter-host-test: $(HOST_MODULE_LIBS)
 		Tests/Modules/KernelDriverAdapterTests.swift,kernel-driver-adapter-host-tests)
 
 module-host-test: driver-core-host-test firmware-host-test kernel-driver-adapter-host-test
+
+$(BUILD_DIR)/swiftos-inventory: tools/Inventory/main.swift $(HOST_MODULE_LIBS)
+	$(SWIFTC) -warnings-as-errors -module-cache-path $(BUILD_DIR)/host-module-cache \
+		-I $(HOST_MODULE_DIR) tools/Inventory/main.swift $(HOST_MODULE_LIBS) -o $@
+
+.PHONY: inventory
+inventory: $(BUILD_DIR)/swiftos-inventory
