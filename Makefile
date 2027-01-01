@@ -2,8 +2,16 @@ SHELL := /bin/sh
 
 BUILD_DIR := .build
 MODULE_CACHE := $(BUILD_DIR)/module-cache
+# PROFILE=dev builds the kernel as incremental modules for faster iteration.
+# The default profile is one whole-program build and is what releases use.
+PROFILE ?= release
+ifeq ($(PROFILE),dev)
+KERNEL_ELF := $(BUILD_DIR)/swiftos-dev.elf
+KERNEL_BIN := $(BUILD_DIR)/swiftos-dev.bin
+else
 KERNEL_ELF := $(BUILD_DIR)/swiftos.elf
 KERNEL_BIN := $(BUILD_DIR)/swiftos.bin
+endif
 SWIFT_OBJECT := $(BUILD_DIR)/kernel.o
 BOOT_OBJECT := $(BUILD_DIR)/boot.o
 ID_OBJECT := $(BUILD_DIR)/identification.o
@@ -67,7 +75,7 @@ QEMU_FLAGS := \
 
 .PHONY: all build run inspect smoke monitor-smoke driver-core-smoke frame-smoke animation-smoke virtio-gpu-smoke virtio-gpu-3d-acceptance virtio-net-smoke virtio-input-smoke virtio-block-swiftfs-smoke smp-el0-smoke cpu-config-smoke test host-test per-cpu-interrupt-host-test interrupt-subsystem-host-test boot-liveness-policy-host-test vfs-host-test filesystem-host-test file-manager-host-test input-host-test storage-host-test boot-update-host-test boot-update-orchestrator-host-test boot-update-runtime-executor-host-test pi-ab-selector-host-test rpi5-ab-update-port-host-test persistent-log-host-test deferred-persistent-log-host-test rpi5-cooperative-policy-host-test rpi5-swiftfs-storage-policy-host-test rpi5-log-tool-host-test rpi5-card-logs rpi5-live-logs sdhci-block-device-host-test bcm2712-sd-card-host-test watchdog-host-test kernel-monitor-service-host-test debug-observability-host-test sdbg-protocol-host-test network-wire-host-test network-stack-host-test network-boot-coordinator-host-test virtio-net-host-test virtio-input-host-test virtio-block-host-test cadence-gem-device-host-test cadence-gem-mac-address-selector-host-test rp1-gem-bootstrap-memory-host-test rp1-gem-board-preparation-host-test platform-deferred-activation-host-test platform-network-discovery-host-test platform-network-pinned-fdt-test platform-storage-pinned-fdt-test firmware-mailbox-host-test usb-gadget-host-test usb-dwc2-host-test usb-debug-display-host-test usb-kernel-update-guest-host-test kernel-update-activation-host-test usb-display-viewer-host-test usb-display-viewer usb-update-host-test usb-update swiftos-control-host-test swiftosctl userland-test qemu-fdt-test rpi5-fdt-test rpi5-package-test rpi5-boot-verifier-test rpi5-build rpi5-inspect rpi5-package clean toolchain-check source-check
 
-.PHONY: driver-core-smoke secondary-work-scheduler-host-test rpi5-firmware-console-discovery-host-test runtime-memory-intrinsics-host-test rp1-gem-network-bootstrap-policy-host-test tcp-host-test dns-host-test dns-service-host-test dhcp-host-test swiftfs-power-failure-host-test
+.PHONY: dev-build host-test-serial host-test-changed driver-core-smoke secondary-work-scheduler-host-test rpi5-firmware-console-discovery-host-test runtime-memory-intrinsics-host-test rp1-gem-network-bootstrap-policy-host-test tcp-host-test dns-host-test dns-service-host-test dhcp-host-test swiftfs-power-failure-host-test
 
 all: build
 
@@ -95,6 +103,22 @@ include mk/modules.mk
 $(SWIFT_OBJECT): $(SWIFT_SOURCES) $(MODULE_OBJECTS) | $(BUILD_DIR)
 	$(SWIFTC) $(SWIFT_FLAGS) -I $(MODULE_DIR) -emit-object $(SWIFT_SOURCES) -o $@
 
+$(BUILD_DIR)/dev/objects.txt: $(SWIFT_SOURCES) $(MODULE_OBJECTS) tools/build_kernel_dev.py
+	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) tools/build_kernel_dev.py \
+		--swiftc "$(SWIFTC)" --dir $(BUILD_DIR)/dev -o $@ \
+		--flags="$(filter-out -module-name SwiftOSKernel,$(SWIFT_FLAGS))" \
+		--include $(MODULE_DIR) --external $(MODULE_OBJECTS)
+
+$(BUILD_DIR)/swiftos-dev.elf: $(BOOT_OBJECT) $(ID_OBJECT) $(BUILD_DIR)/dev/objects.txt \
+		$(MODULE_OBJECTS) $(USERLAND_OBJECT) Kernel/linker.ld
+	$(LD_LLD) -flavor gnu -m aarch64elf -nostdlib -static \
+		--gc-sections --build-id=none -T Kernel/linker.ld \
+		-o $@ $(BOOT_OBJECT) $(ID_OBJECT) @$(BUILD_DIR)/dev/objects.txt \
+		$(MODULE_OBJECTS) $(USERLAND_OBJECT)
+
+dev-build:
+	$(MAKE) PROFILE=dev build
+
 $(ID_OBJECT): Kernel/Arch/AArch64/Identification.S | $(BUILD_DIR)
 	$(CLANG) --target=$(TARGET) -ffreestanding -fno-stack-protector -c $< -o $@
 
@@ -117,14 +141,14 @@ $(USERLAND_TEST_ELF): $(USERLAND_OBJECT) Tests/Toolchain/Userland.ld
 		--gc-sections --build-id=none -T Tests/Toolchain/Userland.ld \
 		-o $@ $(USERLAND_OBJECT)
 
-$(KERNEL_ELF): $(BOOT_OBJECT) $(ID_OBJECT) $(SWIFT_OBJECT) $(MODULE_OBJECTS) \
+$(BUILD_DIR)/swiftos.elf: $(BOOT_OBJECT) $(ID_OBJECT) $(SWIFT_OBJECT) $(MODULE_OBJECTS) \
 		$(USERLAND_OBJECT) Kernel/linker.ld
 	$(LD_LLD) -flavor gnu -m aarch64elf -nostdlib -static \
 		--gc-sections --build-id=none -T Kernel/linker.ld \
 		-o $@ $(BOOT_OBJECT) $(ID_OBJECT) $(SWIFT_OBJECT) $(MODULE_OBJECTS) \
 		$(USERLAND_OBJECT)
 
-$(KERNEL_BIN): $(KERNEL_ELF)
+$(BUILD_DIR)/swiftos%.bin: $(BUILD_DIR)/swiftos%.elf
 	$(LLVM_OBJCOPY) -O binary $< $@
 
 $(RPI5_BUILD_DIR):
@@ -1286,10 +1310,24 @@ rpi5-swiftfs-storage-policy-host-test: | $(BUILD_DIR)
 		-o $(BUILD_DIR)/rpi5-swiftfs-storage-policy-host-tests
 	$(BUILD_DIR)/rpi5-swiftfs-storage-policy-host-tests
 
-host-test: secondary-work-scheduler-host-test rpi5-firmware-console-discovery-host-test runtime-memory-intrinsics-host-test rp1-gem-network-bootstrap-policy-host-test
-host-test: module-host-test
-host-test: tcp-host-test dns-host-test dns-service-host-test dhcp-host-test
-host-test: per-cpu-interrupt-host-test interrupt-subsystem-host-test boot-liveness-policy-host-test vfs-host-test filesystem-host-test file-manager-host-test input-host-test storage-host-test boot-update-host-test boot-update-orchestrator-host-test boot-update-runtime-executor-host-test pi-ab-selector-host-test rpi5-ab-update-port-host-test persistent-log-host-test deferred-persistent-log-host-test rpi5-cooperative-policy-host-test rpi5-swiftfs-storage-policy-host-test rpi5-log-tool-host-test sdhci-block-device-host-test bcm2712-sd-card-host-test watchdog-host-test kernel-monitor-service-host-test debug-observability-host-test sdbg-protocol-host-test network-wire-host-test network-stack-host-test network-boot-coordinator-host-test virtio-net-host-test virtio-input-host-test virtio-block-host-test cadence-gem-device-host-test cadence-gem-mac-address-selector-host-test rp1-gem-board-preparation-host-test rp1-gem-bootstrap-memory-host-test platform-deferred-activation-host-test platform-network-discovery-host-test firmware-mailbox-host-test usb-gadget-host-test usb-dwc2-host-test usb-debug-display-host-test usb-kernel-update-guest-host-test kernel-update-activation-host-test usb-display-viewer-host-test usb-display-viewer usb-update-host-test swiftos-control-host-test
+host-test-serial: secondary-work-scheduler-host-test rpi5-firmware-console-discovery-host-test runtime-memory-intrinsics-host-test rp1-gem-network-bootstrap-policy-host-test
+# `host-test` runs every test below in parallel and reuses cached results.
+# HOST_TEST_ARGS selects groups or names, e.g. HOST_TEST_ARGS="network --changed".
+HOST_TEST_ARGS ?=
+HOST_TEST_RUNNER = PYTHONDONTWRITEBYTECODE=1 $(PYTHON) tools/host_tests.py \
+	--make "$(MAKE)" --build-dir $(BUILD_DIR) \
+	--make-arg=SWIFTC="$(SWIFTC)" --make-arg=MACOS_SWIFTC="$(MACOS_SWIFTC)" \
+	--make-arg=PYTHON="$(PYTHON)"
+
+host-test: | $(BUILD_DIR)
+	$(HOST_TEST_RUNNER) $(HOST_TEST_ARGS)
+
+host-test-changed: | $(BUILD_DIR)
+	$(HOST_TEST_RUNNER) --changed $(HOST_TEST_ARGS)
+
+host-test-serial: module-host-test
+host-test-serial: tcp-host-test dns-host-test dns-service-host-test dhcp-host-test
+host-test-serial: per-cpu-interrupt-host-test interrupt-subsystem-host-test boot-liveness-policy-host-test vfs-host-test filesystem-host-test file-manager-host-test input-host-test storage-host-test boot-update-host-test boot-update-orchestrator-host-test boot-update-runtime-executor-host-test pi-ab-selector-host-test rpi5-ab-update-port-host-test persistent-log-host-test deferred-persistent-log-host-test rpi5-cooperative-policy-host-test rpi5-swiftfs-storage-policy-host-test rpi5-log-tool-host-test sdhci-block-device-host-test bcm2712-sd-card-host-test watchdog-host-test kernel-monitor-service-host-test debug-observability-host-test sdbg-protocol-host-test network-wire-host-test network-stack-host-test network-boot-coordinator-host-test virtio-net-host-test virtio-input-host-test virtio-block-host-test cadence-gem-device-host-test cadence-gem-mac-address-selector-host-test rp1-gem-board-preparation-host-test rp1-gem-bootstrap-memory-host-test platform-deferred-activation-host-test platform-network-discovery-host-test firmware-mailbox-host-test usb-gadget-host-test usb-dwc2-host-test usb-debug-display-host-test usb-kernel-update-guest-host-test kernel-update-activation-host-test usb-display-viewer-host-test usb-display-viewer usb-update-host-test swiftos-control-host-test
 	$(SWIFTC) --version
 	mkdir -p $(BUILD_DIR)/host-module-cache
 	$(SWIFTC) -parse-as-library \

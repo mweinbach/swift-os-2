@@ -29,18 +29,6 @@ protocol NetworkBootClock {
     mutating func spinWaitHint()
 }
 
-struct AArch64NetworkBootClock: NetworkBootClock {
-    @inline(__always)
-    mutating func counterValue() -> UInt64 {
-        AArch64.counterValue
-    }
-
-    @inline(__always)
-    mutating func spinWaitHint() {
-        AArch64.spinHint()
-    }
-}
-
 /// Allocation-free IPv4/DHCP boot policy shared by every `NetworkLink`.
 /// Register discovery, DMA translation, and device initialization remain below
 /// this boundary in their respective virtual or physical drivers.

@@ -12,10 +12,11 @@ MODULE_OBJECTS := $(MODULE_DIR)/SwiftOSDriverCore.o $(MODULE_DIR)/SwiftOSFirmwar
 HOST_MODULE_LIBS := $(HOST_MODULE_DIR)/libSwiftOSFirmware.a \
 	$(HOST_MODULE_DIR)/libSwiftOSDriverCore.a
 
-.PHONY: modules driver-core-host-test firmware-host-test \
+.PHONY: modules host-modules driver-core-host-test firmware-host-test \
 	kernel-driver-adapter-host-test module-host-test
 
 modules: $(MODULE_OBJECTS)
+host-modules: $(HOST_MODULE_LIBS)
 
 define guest_module
 	@mkdir -p $(MODULE_DIR)
