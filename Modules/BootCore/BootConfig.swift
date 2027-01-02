@@ -106,6 +106,8 @@ public enum BootTarget: UInt8, Equatable {
     case reboot
     case shutdown
     case exit
+    /// The installed system on the partition named in `NEXT.CFG`.
+    case disk
 
     public init(_ name: BootBytes) {
         if Bytes.equal(name, "capture") { self = .capture }
@@ -118,6 +120,7 @@ public enum BootTarget: UInt8, Equatable {
         else if Bytes.equal(name, "reboot") { self = .reboot }
         else if Bytes.equal(name, "shutdown") { self = .shutdown }
         else if Bytes.equal(name, "exit") { self = .exit }
+        else if Bytes.equal(name, "disk") { self = .disk }
         else { self = .none }
     }
 
@@ -134,6 +137,7 @@ public enum BootTarget: UInt8, Equatable {
         case .reboot: return "reboot"
         case .shutdown: return "shutdown"
         case .exit: return "exit"
+        case .disk: return "disk"
         }
     }
 
@@ -144,18 +148,28 @@ public enum BootTarget: UInt8, Equatable {
 
 /// `\SWIFTOS\BOOT\MENU.CFG`:
 ///
-///     default capture|link|probe|payload|a|b
+///     default capture|link|probe|payload|a|b|disk
 ///     timeout <seconds>
 ///     serial                  serve the link protocol on UEFI serial ports
+///     installed               this loader lives on the machine's own disk
+///     root <guid>             unique GUID of the data partition
+///     control <guid>          unique GUID of the control partition
 public struct BootMenuConfig {
     public var preferred = BootTarget.capture
     public var timeoutSeconds: UInt64 = 8
     public var serial = false
+    public var installed = false
+    public var root = StorageGUID()
+    public var control = StorageGUID()
 
     public init(_ text: BootBytes) {
         var preferred = self.preferred, timeout = timeoutSeconds, serial = false
+        var installed = false, root = StorageGUID(), control = StorageGUID()
         BootText.forEachLine(text) { k, v in
-            if Bytes.equal(k, "default") {
+            if Bytes.equal(k, "installed") { installed = true }
+            else if Bytes.equal(k, "root") { root = StorageGUID(text: v) ?? StorageGUID() }
+            else if Bytes.equal(k, "control") { control = StorageGUID(text: v) ?? StorageGUID() }
+            else if Bytes.equal(k, "default") {
                 let t = BootTarget(v)
                 if t != .none { preferred = t }
             } else if Bytes.equal(k, "timeout"), let n = BootText.number(v) {
@@ -167,6 +181,7 @@ public struct BootMenuConfig {
         self.preferred = preferred
         timeoutSeconds = timeout
         self.serial = serial
+        self.installed = installed; self.root = root; self.control = control
     }
 }
 
@@ -211,7 +226,8 @@ public struct BootState: Equatable {
     /// Consumes any one-shot request and picks what to start. The caller
     /// must persist the updated state before starting the target, so a
     /// payload that hangs is not started again.
-    public mutating func choose(preferred: BootTarget, hasLive: Bool, hasA: Bool, hasB: Bool) -> Choice {
+    public mutating func choose(preferred: BootTarget, hasLive: Bool, hasA: Bool, hasB: Bool,
+                                fallback: BootTarget = .capture) -> Choice {
         func present(_ t: BootTarget) -> Bool {
             switch t {
             case .slotA: return hasA
@@ -237,7 +253,7 @@ public struct BootState: Equatable {
             return Choice(target: wanted, immediate: true)
         }
         var target = preferred == .payload ? active : preferred
-        if !present(target) { target = hasLive ? .capture : .probe }
+        if !present(target) { target = hasLive ? fallback : .probe }
         return Choice(target: target, immediate: false)
     }
 

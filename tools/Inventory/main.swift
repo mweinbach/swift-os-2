@@ -38,9 +38,10 @@ func put(_ value: UInt64, _ width: Int, _ bytes: inout [UInt8], _ offset: Int) {
 }
 
 var out = TextWriter(storage: .allocate(byteCount: 4 << 20, alignment: 8))
-let args = Array(CommandLine.arguments.dropFirst())
-guard !args.isEmpty else {
-    FileHandle.standardError.write(Data("usage: swiftos-inventory FILE.dtb | DIR_WITH_AML_TABLES\n".utf8))
+var args = Array(CommandLine.arguments.dropFirst())
+let mode = args.first.map { $0.hasPrefix("--") } == true ? args.removeFirst() : ""
+guard !args.isEmpty, ["", "--machine", "--order", "--resources"].contains(mode) else {
+    FileHandle.standardError.write(Data("usage: swiftos-inventory [--machine|--order|--resources] FILE.dtb | DIR_WITH_AML_TABLES\n".utf8))
     exit(2)
 }
 
@@ -58,6 +59,14 @@ for arg in args {
         guard let tree = DeviceTreeInventory(blob) else {
             FileHandle.standardError.write(Data("\(arg) is not a valid device tree\n".utf8))
             exit(1)
+        }
+        if !mode.isEmpty {
+            var arena = StorageArena(.allocate(byteCount: DeviceTreeMachine.suggestedBytes, alignment: 16))
+            guard let (machine, _) = DeviceTreeMachine.discover(tree, arena: &arena) else { exit(1) }
+            machine.write(to: &out)
+            machine.graph.writeSummary(to: &out)
+            if mode != "--machine" { machine.graph.writeOrder(to: &out, resources: mode == "--resources") }
+            continue
         }
         InventoryReport.write(board: tree.board, family: tree.socFamily, to: &out)
         if !InventoryReport.write(tree: tree, to: &out) { exit(1) }

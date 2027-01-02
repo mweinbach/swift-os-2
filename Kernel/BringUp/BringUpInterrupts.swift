@@ -219,6 +219,8 @@ extension BringUpCore {
             AArch64.synchronizeData()
             s.pointee.inHandler = false
             host.barked(pc: f.pc, lr: f.w[30])
+        } else if primary, id >= 32, let d = s.pointee.devices, d.pointee.irq.state(id) != nil {
+            d.pointee.irq.dispatch(id)
         } else {
             c.pointee[.stray] = c.pointee[.stray] + 1
             if id < 32 { c.pointee.redistributor.disable(id) }
@@ -484,6 +486,7 @@ extension BringUpCore {
                 o.line(ok ? " gic=restored" : " gic=timeout")
             }
         }
+        if !driversQuiesced { host.say("SWIFTOS:RESET_NEEDED drivers changed hardware state") }
         return stuck == 0
     }
 

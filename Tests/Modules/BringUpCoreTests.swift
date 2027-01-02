@@ -68,7 +68,15 @@ enum CoreTests {
         check(a.runs(.memory) && a.runs(.interrupts) && !a.runs(.smp))
         check(p("watchdog=off").watchdog == 0 && p("watchdog=500").watchdog == 30 && p("hang=bite").hang == .bite)
         check(p("stage=early").stage == .early && p("stage=smp").stage == .smp && p("stage=memory").stage == .memory)
-        for bad in ["stage=x", "watchdog=0", "hang", "timer=x", "cpus=0"] { check(p(bad).ignored, bad) }
+        check(d.probe == .query && !d.listDevices)
+        let e = p("stage=devices devices probe=read")
+        check(e.stage == .devices && e.listDevices && e.probe == .read && !e.runs(.user) && !e.ignored)
+        check(p("probe=none").probe == .none && p("probe=bridge").probe == .bridge)
+        let s = p("start=input,usb stay=20")
+        check(s.starts("input") && s.starts("usb") && !s.starts("us") && !s.starts("pcie") && s.stay == 20 && !s.ignored)
+        check(p("start=all").starts("pcie") && !p("start=all").names("pcie") && !d.starts("input"))
+        check(p("epoch=1798850000").epoch == 1_798_850_000 && d.epoch == 0)
+        for bad in ["start", "stay=x", "epoch=x", "epoch", "probe=x", "stage=x", "watchdog=0", "hang", "timer=x", "cpus=0"] { check(p(bad).ignored, bad) }
     }
 
     static func topology() {
@@ -146,6 +154,12 @@ enum CoreTests {
         check(!m.release(r(12, 1)) && !m.release(MMIORange(base: 1, length: 4096)))
         check(m.release(r(11, 1)) && m.release(r(16, 2)) && m.release(r(32, 1)))
         check(m.count == 2 && m.free == 27 * 4096 && m.largest == r(16, 23))
+
+        check(m.takeDetached(4096) == nil)
+        m.detach(4 * 4096); m.detach(4096)
+        check(m.detached == r(11, 4) && m.count == 1 && m.largest == r(16, 23))
+        check(m.takeDetached(100) == r(11, 1) && m.takeDetached(4 * 4096) == nil && m.takeDetached(0) == nil)
+        check(m.takeDetached(3 * 4096) == r(12, 3) && m.takeDetached(4096) == nil)
 
         var small = BringUpMemory(storage: storage(1))
         small.add(r(1, 10))
@@ -244,6 +258,22 @@ enum CoreTests {
             check(k.bits & 0x80 != 0 || k.bits & (1 << 54) != 0)
         }
         check(BringUpMap.Kind.memory.bits & 0xc0 == 0)
+
+        let q = tables(8)
+        var n = BringUpMap(root: q, level2: q + 512, level2Count: 2, level3: q + 1536, level3Count: 5)
+        let image = MMIORange(base: 0x89e0_0000, length: 0x48_0000), next = MMIORange(base: 0x8a28_0000, length: 0x1000)
+        check(n.map(image, .uncached) && n.map(next, .uncached))
+        check(!n.unmap(MMIORange(base: 0x89e0_0000, length: 0x20_1000)) && n.entry(for: 0x89e0_0000) != nil)
+        check(n.unmap(image) && n.entry(for: 0x89e0_0000) == nil && n.entry(for: 0x8a27_f000) == nil)
+        check(n.entry(for: 0x8a28_0000) != nil && n.unmap(image))
+        check(n.map(image, .uncached) && n.entry(for: 0x8a27_f000) != nil)
+
+        check(n.mapMissing(MMIORange(base: 0xffe0_1000, length: 0x2000), .uncached) == true)
+        check(n.mapMissing(MMIORange(base: 0xffe0_1800, length: 0x100), .uncached) == false)
+        check(n.mapMissing(MMIORange(base: 0xffe0_2000, length: 0x2000), .device) == true)
+        check(n.entry(for: 0xffe0_2000).map { $0 & 0x1c } == 8 && n.entry(for: 0xffe0_3000).map { $0 & 0x1c } == 0)
+        check(n.entry(for: 0xffe0_0000) == nil && n.entry(for: 0xffe0_4000) == nil)
+        check(n.mapMissing(MMIORange(), .uncached) == nil)
     }
 
     static func watchdog() {

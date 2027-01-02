@@ -128,6 +128,10 @@ def main() -> int:
     base = hashlib.sha256(json.dumps([version, flags, args.jobs]).encode())
     for ext in args.external:
         base.update(Path(ext).read_bytes())
+        # Generic code is only in the module interface beside the object.
+        interface = Path(ext).with_suffix(".swiftmodule")
+        if interface.is_file():
+            base.update(interface.read_bytes())
     keys: dict[str, str] = {}
     for name in [*MODULES, ROOT_MODULE]:
         h = base.copy()

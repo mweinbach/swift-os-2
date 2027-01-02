@@ -101,7 +101,7 @@ struct Capture {
         checkpoint("pci\n")
         capturePCI()
         checkpoint("storage\n")
-        connectStorage()
+        system.connectStorage()
         captureStorage()
         checkpoint("variables\n")
         captureVariables()
@@ -571,24 +571,6 @@ struct Capture {
 
     /// Walks FAT volumes on fixed disks read-only and copies firmware images.
     /// Removable volumes other than the boot volume are left alone.
-    /// Firmware that boots quickly may leave internal disks unconnected.
-    /// Asks firmware to attach its own drivers to storage controllers.
-    func connectStorage() {
-        let connect = system.service(30, Fn3.self)
-        system.forEachHandle(.pciIO) { handle in
-            guard let io = system.handleProtocol(handle, .pciIO) else { return }
-            var config = EFIPCIConfig(io: io)
-            if config.read32(PCIAddress(segment: 0, bus: 0, device: 0, function: 0), 0x08) >> 24 == 0x01 {
-                _ = connect(handle, 0, 0, 1)
-            }
-        }
-        system.forEachHandle(.blockIO) { handle in
-            guard let io = system.handleProtocol(handle, .blockIO) else { return }
-            let media = EFI.u64(io + 8)
-            if media != 0 && EFI.u8(media + 4) == 0 && EFI.u8(media + 6) == 0 { _ = connect(handle, 0, 0, 1) }
-        }
-    }
-
     mutating func captureVolumes(copy: Bool) {
         var index: UInt64 = 0
         system.forEachHandle(.fileSystem) { handle in

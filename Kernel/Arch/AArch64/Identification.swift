@@ -5,6 +5,17 @@ enum AArch64Identification {
     static var midr: UInt64 { archIDMIDR() }
     static var mpidr: UInt64 { archIDMPIDR() }
 
+    static var features: CPUFeatures {
+        CPUFeatures(isar0: archIDISAR0(), isar1: archIDISAR1(), isar2: archIDISAR2(), pfr0: archIDPFR0(),
+                    pfr1: archIDPFR1(), mmfr0: archIDMMFR0(), mmfr1: archIDMMFR1())
+    }
+
+    static func monitorCall(_ f: inout SecureCallFrame) {
+        var w = (f.x0, f.x1, f.x2, f.x3, f.x4, f.x5, f.x6, f.x7)
+        withUnsafeMutableBytes(of: &w) { archSMCFrame($0.baseAddress!) }
+        f = SecureCallFrame(w.0, w.1, w.2, w.3, w.4, w.5, w.6, w.7)
+    }
+
     static var securityFeatures: ProcessorSecurityFeatures {
         ProcessorSecurityFeatures(
             isar0: archIDISAR0(), isar1: archIDISAR1(), isar2: archIDISAR2(),
@@ -67,6 +78,8 @@ struct AArch64RandomSource: EntropySource {
 @_silgen_name("arch_id_isar2") private func archIDISAR2() -> UInt64
 @_silgen_name("arch_id_pfr0") private func archIDPFR0() -> UInt64
 @_silgen_name("arch_id_pfr1") private func archIDPFR1() -> UInt64
+@_silgen_name("arch_id_mmfr0") private func archIDMMFR0() -> UInt64
+@_silgen_name("arch_smc_frame") private func archSMCFrame(_ frame: UnsafeMutableRawPointer)
 @_silgen_name("arch_id_mmfr1") private func archIDMMFR1() -> UInt64
 @_silgen_name("arch_read_rndr") private func archReadRNDR(_ out: UnsafeMutablePointer<UInt64>) -> UInt64
 @_silgen_name("arch_smccc_hvc")

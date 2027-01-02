@@ -88,6 +88,8 @@ struct BringUpCoreState {
     var userRunning = false
     var userDeadline: UInt64 = 0
     var random = SecureRandomGenerator()
+    var devices: UnsafeMutablePointer<BringUpDevices>?
+    var drivers: UnsafeMutablePointer<BringUpDriverState>?
 }
 
 /// Memory, interrupts, other CPUs, and an EL0 thread for the bring-up path.
@@ -191,11 +193,11 @@ struct BringUpCore {
         seedEntropy()
         startMemory(tree: tree, memory: memory)
         service()
-        if plan.runs(.interrupts) { startStages() }
+        if plan.runs(.interrupts) { startStages(tree: tree) }
         if plan.hang != .none { hang(plan.hang) }
     }
 
-    func startStages() {
+    func startStages(tree: DeviceTreeInventory?) {
         let plan = host.plan, p = s.pointee.platform
         guard p.distributor.isValid, p.redistributors.isValid,
               p.physicalTimer.domain == .system || p.virtualTimer.domain == .system
@@ -207,6 +209,11 @@ struct BringUpCore {
         service()
         guard plan.runs(.smp) else { return }
         startCPUs()
+        service()
+        guard plan.runs(.devices) else { return }
+        // Runs before the EL0 address space takes the spare page tables.
+        if let tree { startDevices(tree) }
+        if let d = s.pointee.devices { startDrivers(d) }
         service()
         guard plan.runs(.user) else { return }
         startUser()
@@ -289,6 +296,8 @@ struct BringUpCore {
     func startMemory(tree: DeviceTreeInventory?, memory: EFIMemoryMap?) {
         guard let memory else { host.say("SWIFTOS:RAM=none"); return }
         s.pointee.memory.adopt(memory, record: host.record, tree: tree)
+        // Metadata for the coprocessors that drivers may start.
+        if host.plan.drivers.count > 0 || host.plan.installed { s.pointee.memory.detach(256 << 10) }
         var unmapped: UInt64 = 0
         var i = 0
         while i < s.pointee.memory.count {

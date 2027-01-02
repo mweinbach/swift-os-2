@@ -140,6 +140,7 @@ struct BootLoader {
     var hasA = false, hasB = false
     var link = SerialLink()
     var testFailed = false
+    var installed = InstalledSystem()
 
     init?(probe: Probe, volume: EFIVolume, family: SoCFamily) {
         let system = probe.system
@@ -189,7 +190,10 @@ struct BootLoader {
         switch t {
         case .slotA: return hasA
         case .slotB: return hasB
-        case .capture, .link: return hasLive
+        case .capture: return hasLive && !menu.installed
+        case .probe: return !menu.installed
+        case .link: return hasLive
+        case .disk: return !menu.installed && volume.exists(Self.nextPath)
         case .payload: return state.active.isSlot && has(state.active)
         case .none: return false
         default: return true
@@ -215,8 +219,13 @@ struct BootLoader {
     // MARK: Menu
 
     mutating func run(_ owner: inout Probe) {
+        let toLink = judgeLastBoot()
         let before = state
-        let choice = state.choose(preferred: menu.preferred, hasLive: hasLive, hasA: hasA, hasB: hasB)
+        var choice = state.choose(preferred: menu.preferred, hasLive: hasLive, hasA: hasA, hasB: hasB, fallback: fallback)
+        if menu.installed {
+            if toLink && !choice.immediate { choice.target = .link; choice.immediate = true }
+            if !has(choice.target) && choice.target != .none { choice.target = hasLive ? .link : .none }
+        }
         var immediate = choice.immediate
         if state != before && !persist() {
             probe.say("Could not save boot state; ignoring the one-time request.\n")
@@ -228,7 +237,8 @@ struct BootLoader {
             note { $0.text("Slot "); $0.text(failed.name); $0.line(" was not confirmed after its trial boot.") }
         }
         var target = choice.target
-        if !immediate && choice.immediate { target = hasLive ? .capture : .probe }
+        if target == .disk && !has(.disk) { target = hasLive ? .link : .probe }
+        if !immediate && choice.immediate { target = hasLive ? fallback : menu.installed ? .none : .probe }
         if menu.serial { link.open(system, volume) }
 
         var first = true
@@ -238,12 +248,13 @@ struct BootLoader {
             }
             first = false
             if start(target, &owner) { link.close(system); return }
-            if testFailed && hasLive && !volume.exists("\\SWIFTOS\\AUTOEXIT") {
+            if (testFailed || (menu.installed && target.isSlot)) && hasLive && !volume.exists("\\SWIFTOS\\AUTOEXIT") {
                 // Someone is waiting on the link for this test run.
                 testFailed = false
                 _ = start(.link, &owner)
             }
-            if !has(target) || target.isSlot { target = hasLive ? .capture : .probe }
+            if target == .disk { target = hasLive ? .link : .probe }
+            if !has(target) || target.isSlot { target = hasLive ? fallback : menu.installed ? .none : .probe }
             if volume.exists("\\SWIFTOS\\AUTOEXIT") {
                 probe.say("SWIFTOS:UEFI_PROBE_DONE\n")
                 system.reset(shutdown: true)
@@ -263,6 +274,7 @@ struct BootLoader {
         case .reboot: return 114
         case .shutdown: return 115
         case .exit: return 120
+        case .disk: return 100
         default: return 0
         }
     }
@@ -278,6 +290,7 @@ struct BootLoader {
         case 114: return .reboot
         case 115: return .shutdown
         case 120: return .exit
+        case 100: return .disk
         default: return .none
         }
     }
@@ -297,6 +310,7 @@ struct BootLoader {
         case .reboot: w.text("Restart")
         case .shutdown: w.text("Shut down")
         case .exit: w.text("Exit to firmware")
+        case .disk: w.text("Installed system")
         default: w.text(t.name)
         }
     }
@@ -309,12 +323,13 @@ struct BootLoader {
     }
 
     mutating func choose(default preferred: BootTarget, seconds: UInt64?) -> BootTarget {
-        if seconds == 0 && !link.isOpen { return preferred }
+        if seconds == 0 && !link.isOpen && preferred != .none { return preferred }
+        let seconds = preferred == .none ? nil : seconds
         let canSetup = (system.variable("OsIndicationsSupported", bytes: 8) ?? 0) & 1 != 0
         note { w in
             w.line("\nSWIFTOS:BOOT_MENU")
             entry(.capture, preferred, &w); entry(.link, preferred, &w); entry(.probe, preferred, &w)
-            entry(.slotA, preferred, &w); entry(.slotB, preferred, &w)
+            entry(.slotA, preferred, &w); entry(.slotB, preferred, &w); entry(.disk, preferred, &w)
             if canSetup { entry(.setup, preferred, &w) }
             entry(.reboot, preferred, &w); entry(.shutdown, preferred, &w); entry(.exit, preferred, &w)
             if let seconds { w.text("Starting the marked entry in "); w.decimal(seconds); w.line(" s. Press a letter, or Enter.") }
@@ -362,6 +377,7 @@ struct BootLoader {
         case .reboot: system.reset(shutdown: false)
         case .shutdown: system.reset(shutdown: true)
         case .exit: return true
+        case .disk: if has(.disk) { startNext() }
         default: probe.say("Nothing to start.\n")
         }
         return false
@@ -403,7 +419,13 @@ struct BootLoader {
             guard let d = verified(slot, config.dtb) else { markFailed(slot); return }
             p.tree = d
         }
+        // A slot on trial in an installed system always comes back to the
+        // link, where someone decides whether to keep it.
+        let trial = menu.installed && hasLive && state.trial == slot
+        if trial { testFailed = true }
+        guard armGuard(slot, test: config.returnToLink || trial) else { markFailed(slot); return }
         if !launch(p) { markFailed(slot) }
+        disarmGuard()
     }
 
     mutating func markFailed(_ slot: BootTarget) {
@@ -574,6 +596,7 @@ struct BootLoader {
         }
         var h = BootHandoff()
         var next: ReturnKernel?
+        let args = image.kind == .swiftos ? kernelArguments(p) : p.config.args
         var treeRoom: UInt64 = 0
         var initrd = EFI.address(p.initrd.baseAddress)
         var nextInitrd: UInt64 = 0, nextInitrdSize = 0
@@ -587,7 +610,7 @@ struct BootLoader {
             // Everything the kernel reads sits in whole 2 MiB blocks right
             // behind it, so its first mapping covers nothing else.
             func room(_ n: Int) -> UInt64 { (UInt64(n) + 4095) & ~4095 }
-            let treeBytes = room(BootTreeFixups().capacity(for: tree) + p.config.args.count)
+            let treeBytes = room(BootTreeFixups().capacity(for: tree) + args.count)
             let tail = BootReturnArchive.start(after: next?.initrd.count ?? 0)
             nextInitrdSize = next == nil ? 0 : tail + BootReturnArchive.size
             let total = image.span + 8192 + room(mapBuffer.count) + treeBytes + room(p.initrd.count) + room(nextInitrdSize)
@@ -662,12 +685,12 @@ struct BootLoader {
             flushCaches(h.initrd, h.initrdSize)
         }
         system.zero(record, 8192)
-        h.cmdline = record + 4096; h.cmdlineSize = UInt64(p.config.args.count)
-        system.copy(h.cmdline, EFI.address(p.config.args.baseAddress), h.cmdlineSize)
+        h.cmdline = record + 4096; h.cmdlineSize = UInt64(args.count)
+        system.copy(h.cmdline, EFI.address(args.baseAddress), h.cmdlineSize)
 
         if tree.count > 0 {
             var fix = BootTreeFixups()
-            fix.bootargs = p.config.args
+            fix.bootargs = args
             fix.initrd = h.initrd; fix.initrdSize = h.initrdSize
             if image.kind == .linux { withRAM(&fix, mapBuffer, ranges) }
             guard let t = fixedTree(tree, fix, at: treeRoom) else { probe.say("Could not prepare the device tree.\n"); return false }

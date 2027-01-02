@@ -61,6 +61,14 @@ struct BringUpScreen {
     static func glyph(_ ch: UInt8) -> UInt64 {
         switch ch {
         case 33: return pack(4, 4, 4, 4, 4, 0, 4)
+        case 34: return pack(10, 10, 10, 0, 0, 0, 0)
+        case 36: return pack(4, 15, 20, 14, 5, 30, 4)
+        case 38: return pack(12, 18, 20, 8, 21, 18, 13)
+        case 39: return pack(4, 4, 8, 0, 0, 0, 0)
+        case 94: return pack(4, 10, 17, 0, 0, 0, 0)
+        case 96: return pack(8, 4, 2, 0, 0, 0, 0)
+        case 123: return pack(2, 4, 4, 8, 4, 4, 2)
+        case 125: return pack(8, 4, 4, 2, 4, 4, 8)
         case 35: return pack(10, 10, 31, 10, 31, 10, 10)
         case 37: return pack(24, 25, 2, 4, 8, 19, 3)
         case 40: return pack(2, 4, 8, 8, 8, 4, 2)
@@ -131,6 +139,24 @@ struct BringUpScreen {
             column += 1
         }
     }
+
+    /// Removes the last `n` characters, across wrapped rows.
+    mutating func erase(_ n: Int) {
+        var k = n
+        while k > 0 {
+            if column == 0 { column = columns; row = (row + rows - 1) % rows }
+            column -= 1
+            fill(margin + column * cellWidth, top + row * cellHeight, cellWidth, cellHeight, background)
+            k -= 1
+        }
+    }
+
+    mutating func cursor(_ on: Bool) {
+        if column >= columns { if !on { return }; newline() }
+        fill(margin + column * cellWidth, top + row * cellHeight + 7 * scale, 5 * scale, scale, on ? accent : background)
+    }
+
+    mutating func write(_ text: StaticString, _ c: UInt32? = nil) { write(Bytes.view(text), c) }
 
     /// Copies the screen into `out` as a grayscale PGM, sampling every
     /// `step`th pixel. Returns the number of bytes written.

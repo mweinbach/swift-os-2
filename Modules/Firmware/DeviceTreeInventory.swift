@@ -153,6 +153,9 @@ struct DeviceTreeLevel {
     }
     var packedCells: UInt32 = 0x0102_0102
     var interruptParent: UInt32 = 0
+    /// Controller that children without `interrupt-parent` use implicitly,
+    /// packed like `Controller.packed` with bit 9 set. Zero when none.
+    var implicitController: UInt32 = 0
     var ranges = UnsafeRawBufferPointer(start: nil, count: 0)
     var hasRanges = false
     var enabled = true
@@ -323,6 +326,7 @@ public struct DeviceTreeInventory {
         var open = false
         var phandle: UInt32 = 0
         var interruptCells = 0
+        var isController = false
     }
 
     struct Controller {
@@ -332,6 +336,11 @@ public struct DeviceTreeInventory {
         init(phandle: UInt32, cells: Int, isGIC: Bool) {
             self.phandle = phandle
             packed = UInt32(truncatingIfNeeded: cells) | (isGIC ? 0x100 : 0)
+        }
+
+        init(phandle: UInt32, implicit: UInt32) {
+            self.phandle = phandle
+            packed = implicit
         }
 
         var cells: Int { Int(packed & 0xff) }
@@ -368,24 +377,35 @@ public struct DeviceTreeInventory {
         func flush() {
             guard pending.open else { return }
             pending.open = false
-            guard depth > 0, rootOnly == nil else { return }
+            guard rootOnly == nil else { return }
+            func gic() -> Bool {
+                var found = false
+                pending.node.forEachCompatible { c in
+                    found = Bytes.equal(c, "arm,gic-v3") || Bytes.equal(c, "arm,gic-400")
+                        || Bytes.equal(c, "arm,cortex-a15-gic") || Bytes.equal(c, "arm,gic-v2")
+                    return !found
+                }
+                return found
+            }
             if collect {
-                if pending.phandle != 0, pending.interruptCells > 0, controllers.count < controllers.items.count {
-                    var gic = false
-                    pending.node.forEachCompatible { c in
-                        gic = Bytes.equal(c, "arm,gic-v3") || Bytes.equal(c, "arm,gic-400")
-                            || Bytes.equal(c, "arm,cortex-a15-gic") || Bytes.equal(c, "arm,gic-v2")
-                        return !gic
-                    }
+                if depth > 0, pending.phandle != 0, pending.interruptCells > 0, controllers.count < controllers.items.count {
                     controllers.items[controllers.count] = Controller(
-                        phandle: pending.phandle, cells: pending.interruptCells, isGIC: gic
+                        phandle: pending.phandle, cells: pending.interruptCells, isGIC: gic()
                     )
                     controllers.count += 1
                 }
                 return
             }
-            var node = pending.node
+            // This node's own interrupts still go upstream.
             let level = levels[depth]
+            if pending.isController {
+                levels[depth].interruptParent = pending.phandle
+                levels[depth].implicitController = Controller(
+                    phandle: pending.phandle, cells: pending.interruptCells, isGIC: gic()
+                ).packed | 0x200
+            }
+            guard depth > 0 else { return }
+            var node = pending.node
             let parent = levels[depth - 1]
             node.depth = depth
             node.enabled = level.enabled
@@ -395,7 +415,10 @@ public struct DeviceTreeInventory {
                 node.registers = translate(pending.reg, 0, depth, levels)
                 node.auxiliaryRegisters = translate(pending.reg, 1, depth, levels)
             }
-            node.interrupt = route(pending, parent: level.interruptParent, controllers)
+            let upstream = level.implicitController != 0
+                ? Controller(phandle: level.interruptParent, implicit: level.implicitController)
+                : controllers.find(level.interruptParent)
+            node.interrupt = route(pending, parent: upstream, controllers)
             node.phandle = pending.phandle
             node.strings = strings
             node.rawRegisters = pending.reg
@@ -406,7 +429,7 @@ public struct DeviceTreeInventory {
             if node.interrupt.domain == .system {
                 if pending.interrupts.count > 0 {
                     node.interruptSpec = pending.interrupts
-                    node.interruptStride = (controllers.find(level.interruptParent)?.cells ?? 0) * 4
+                    node.interruptStride = (upstream?.cells ?? 0) * 4
                 } else if let owner = Bytes.be32(pending.interruptsExtended, 0),
                           let c = controllers.find(owner) {
                     node.interruptSpec = pending.interruptsExtended
@@ -436,6 +459,7 @@ public struct DeviceTreeInventory {
                     let parent = levels[depth - 1]
                     level.packedCells = level.packedCells & 0xffff_0000 | parent.packedCells >> 16
                     level.interruptParent = parent.interruptParent
+                    level.implicitController = parent.implicitController
                     level.enabled = parent.enabled
                     level.coherent = parent.coherent
                 }
@@ -496,7 +520,8 @@ public struct DeviceTreeInventory {
         else if `is`("reg") { pending.reg = value }
         else if `is`("#address-cells") { level.childAddressCells = Int(min(cell ?? 2, 8)) }
         else if `is`("#size-cells") { level.childSizeCells = Int(min(cell ?? 1, 8)) }
-        else if `is`("interrupt-parent") { level.interruptParent = cell ?? 0 }
+        else if `is`("interrupt-parent") { level.interruptParent = cell ?? 0; level.implicitController = 0 }
+        else if `is`("interrupt-controller") { pending.isController = true }
         else if `is`("#interrupt-cells") { pending.interruptCells = Int(min(cell ?? 0, 8)) }
         else if `is`("phandle") || `is`("linux,phandle") { pending.phandle = cell ?? 0 }
         else if `is`("ranges") { level.ranges = value; level.hasRanges = true }
@@ -521,22 +546,22 @@ public struct DeviceTreeInventory {
         else if `is`("firmware-name") { pending.node.requirements = pending.node.requirements.union(.firmware) }
     }
 
-    private func route(_ pending: Pending, parent: UInt32, _ controllers: Controllers) -> InterruptRoute {
+    private func route(_ pending: Pending, parent: Controller?, _ controllers: Controllers) -> InterruptRoute {
         var spec = pending.interrupts
         var owner = parent
         if spec.count == 0, let phandle = Bytes.be32(pending.interruptsExtended, 0) {
-            owner = phandle
+            owner = controllers.find(phandle)
             spec = UnsafeRawBufferPointer(rebasing: pending.interruptsExtended[4...])
         }
-        guard let controller = controllers.find(owner),
+        guard let controller = owner, controller.cells > 0,
               spec.count >= controller.cells * 4,
               let first = Bytes.be32(spec, 0)
         else { return InterruptRoute() }
         if controller.isGIC && controller.cells >= 3 { return Self.gicRoute(spec, 0) }
         return InterruptRoute(
             domain: .secondary, number: first,
-            trigger: controller.cells == 2 ? Self.trigger((Bytes.be32(spec, 4) ?? 0) & 0xf) : .unspecified,
-            controller: owner
+            trigger: controller.cells >= 2 ? Self.trigger((Bytes.be32(spec, (controller.cells - 1) * 4) ?? 0) & 0xf) : .unspecified,
+            controller: controller.phandle
         )
     }
 

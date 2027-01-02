@@ -479,4 +479,17 @@ public protocol SerialPortDriver {
     mutating func configure(baud: UInt32) -> DriverStatus
     mutating func write(_ byte: UInt8) -> Bool
     mutating func read() -> UInt8?
+    /// Queues a prefix of `bytes` without waiting and returns its length.
+    mutating func write(_ bytes: UnsafeRawBufferPointer) -> Int
+    /// Holds off the far end through the flow control line, where there is one.
+    mutating func holdReceive(_ hold: Bool)
+}
+
+public extension SerialPortDriver {
+    mutating func write(_ bytes: UnsafeRawBufferPointer) -> Int {
+        var n = 0
+        while n < bytes.count && write(bytes[n]) { n += 1 }
+        return n
+    }
+    mutating func holdReceive(_ hold: Bool) {}
 }

@@ -150,9 +150,39 @@ unless a guest implementation and a repeatable test sit behind it.
   draws on the firmware framebuffer, and passes its log back to the USB link.
   It also manages RAM from the UEFI map, drives a GICv3 with extended SPIs,
   takes timer interrupts on every CPU, seeds entropy, runs one EL0 thread,
-  and uses a Qualcomm watchdog to recover from hangs. All of that has run on
-  one Lenovo Yoga Slim 7x with 18 CPUs. The scheduler and the rest of the
-  kernel do not run on that path yet.
+  and uses a Qualcomm watchdog to recover from hangs. Its device stage builds
+  a description of the machine, reads temperatures, switches, and shared
+  firmware tables, queries CPU frequency levels, and sends read-only commands
+  to the firmware TPM. With `start=` it also runs polled drivers. All of that
+  has run on one Lenovo Yoga Slim 7x with 18 CPUs. The scheduler and the rest
+  of the kernel do not run on that path yet.
+- Drivers for clocks, power, SPMI, SMMUv2 and SMMUv3, PCIe, NVMe, USB host
+  and device, display, input, battery, coprocessors, GPU, NPU, camera, audio,
+  Wi-Fi, and Bluetooth. On that same laptop they served a USB console, listed
+  files on a USB drive, read the battery, trained the Wi-Fi and NVMe PCIe
+  links, read and wrote the NVMe drive, set a
+  display mode, booted both DSPs, ran a GPU self-test and a small neural
+  graph, captured camera frames, played and heard a tone, scanned for Wi-Fi
+  and Bluetooth, joined a WPA3 network, and reached the internet over it
+  with DHCP, DNS, and ICMP. WPA2 joins, Bluetooth pairing, and keypresses
+  are host-tested only. See
+  [Driver core](driver-core.md#evidence).
+- A Vulkan-style GPU driver for the Adreno X2-85 with its own SPIR-V
+  compiler, transfers, render passes, compute, and a swapchain. On the same
+  laptop its checks passed and a demo with scrolling text ran at 60 frames
+  per second. It covers a subset of Vulkan and serves only the bring-up
+  kernel. See [Vulkan](vulkan.md).
+- A file system layer on the bring-up path. On the same laptop it browsed the
+  USB drive read-only and kept files across boots in a FAT32 container on
+  that drive. It is separate from the main kernel's VFS. See
+  [Files](bootloader-and-link.md#files).
+- An installer that replaces the contents of an internal NVMe disk with
+  SwiftOS, two kernel slots, and a persistent `/data` partition. New kernels
+  arrive over USB, start once on trial, and are kept only if they come up
+  healthy. A failed start leads back to the USB link. This was installed and
+  updated on the same laptop, which then restarted into both the kernel and
+  the link with the USB drive removed.
+  See [Installed system](bootloader-and-link.md#installed-system).
 
 The QEMU SMP path keeps two proofs distinct. First, every managed secondary
 performs affinity-pinned, timer-gated Swift kernel computation; this remains a
@@ -523,7 +553,8 @@ reported `PI_SIMPLE_FB_MISSING`, so no HDMI/display claim follows.
   or broader user-data recovery tooling;
 - SMP/IRQ-driven VirtIO input service, RP1 PCIe/xHCI and USB-host HID input,
   physical entropy sources, and additional network drivers;
-- a UEFI kernel handoff and backends for most driver core contracts;
+- a UEFI handoff into the main kernel, connections between that kernel and
+  the bring-up drivers, a GPU-drawn terminal, and CPU frequency scaling;
 - IPv6, IPv4 fragment reassembly, multicast subscription, general
   socket/syscall interfaces, encrypted transports, and general userspace
   network services;

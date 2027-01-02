@@ -86,6 +86,8 @@ public enum TPMInterface: UInt8, Equatable {
     case acpiStart
     /// Command response buffer with Pluton.
     case pluton
+    /// A trusted application reached through object calls.
+    case trustedApplication
 }
 
 /// Moves one complete TPM 2.0 command and returns the response length.
@@ -120,21 +122,21 @@ public struct TPM2Client<Transport: TPMTransport> {
         self.scratch = scratch
     }
 
-    private var commandBuffer: UnsafeMutableRawBufferPointer {
+    var commandBuffer: UnsafeMutableRawBufferPointer {
         UnsafeMutableRawBufferPointer(rebasing: scratch[0..<128])
     }
 
-    private var responseBuffer: UnsafeMutableRawBufferPointer {
+    var responseBuffer: UnsafeMutableRawBufferPointer {
         UnsafeMutableRawBufferPointer(rebasing: scratch[128..<scratch.count])
     }
 
-    private func header(tag: UInt64, size: Int, code: UInt64) {
+    func header(tag: UInt64, size: Int, code: UInt64) {
         Bytes.putBE(tag, width: 2, into: commandBuffer, at: 0)
         Bytes.putBE(UInt64(size), width: 4, into: commandBuffer, at: 2)
         Bytes.putBE(code, width: 4, into: commandBuffer, at: 6)
     }
 
-    private mutating func execute(size: Int, tag: UInt16) -> TPMResult {
+    mutating func execute(size: Int, tag: UInt16) -> TPMResult {
         let command = UnsafeRawBufferPointer(start: scratch.baseAddress, count: size)
         guard let length = transport.transact(command: command, response: responseBuffer) else {
             return .transportFailure
@@ -150,7 +152,7 @@ public struct TPM2Client<Transport: TPMTransport> {
         return .success(byteCount: length)
     }
 
-    private func response(_ length: Int) -> UnsafeRawBufferPointer {
+    func response(_ length: Int) -> UnsafeRawBufferPointer {
         UnsafeRawBufferPointer(start: responseBuffer.baseAddress, count: length)
     }
 

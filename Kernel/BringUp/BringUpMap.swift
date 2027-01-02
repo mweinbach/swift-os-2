@@ -170,6 +170,53 @@ struct BringUpMap {
         return true
     }
 
+    /// Maps the pages of `range` that have no mapping and leaves the others
+    /// alone. Returns whether it added any, or nil when mapping failed.
+    mutating func mapMissing(_ range: MMIORange, _ kind: Kind) -> Bool? {
+        guard range.isValid, range.base + range.length <= Self.limit else { return nil }
+        var a = range.base & ~(Self.page - 1)
+        let end = (range.base + range.length + Self.page - 1) & ~(Self.page - 1)
+        var changed = false
+        while a < end {
+            if entry(for: a) != nil { a += Self.page; continue }
+            var e = a + Self.page
+            while e < end && entry(for: e) == nil { e += Self.page }
+            guard map(MMIORange(base: a, length: e - a), kind) else { return nil }
+            changed = true
+            a = e
+        }
+        return changed
+    }
+
+    /// Removes every mapping inside `range`. Fails without changes when a
+    /// block descriptor reaches outside it. The caller flushes the TLBs.
+    func unmap(_ range: MMIORange) -> Bool {
+        guard range.isValid, range.base + range.length <= Self.limit else { return false }
+        let start = range.base & ~(Self.page - 1)
+        let end = (range.base + range.length + Self.page - 1) & ~(Self.page - 1)
+        var pass = 0
+        while pass < 2 {
+            var b = start & ~(Self.block - 1)
+            while b < end {
+                if root[Int(b >> 30)] & 3 == 1 { return false }
+                if let t = second(b) {
+                    let i = Int((b >> 21) & 511), e = t[i]
+                    if e & 3 == 1 {
+                        guard b >= start && b + Self.block <= end else { return false }
+                        if pass == 1 { t[i] = 0 }
+                    } else if e & 3 == 3 && pass == 1 {
+                        let pages = Self.table(e)
+                        var a = max(b, start)
+                        while a < min(b + Self.block, end) { pages[Int((a >> 12) & 511)] = 0; a += Self.page }
+                    }
+                }
+                b += Self.block
+            }
+            pass += 1
+        }
+        return true
+    }
+
     static var giga: UInt64 { 1 << 30 }
 
     static func gigabyte(_ b: UInt64, _ start: UInt64, _ end: UInt64, _ kind: Kind) -> Bool {

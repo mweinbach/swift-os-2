@@ -154,6 +154,27 @@ struct BringUpMemory {
         return nil
     }
 
+    /// RAM set aside before the rest was mapped. Its pages stay unmapped
+    /// until a driver fills them, so they can leave the address space again
+    /// without splitting a block that is in use.
+    private(set) var detached = MMIORange()
+    private(set) var detachedUsed: UInt64 = 0
+
+    /// Sets aside `bytes` from the lowest run that has them. Call before
+    /// mapping the free runs.
+    mutating func detach(_ bytes: UInt64) {
+        guard !detached.isValid, let r = allocate(bytes) else { return }
+        detached = r
+    }
+
+    /// Takes pages of the detached RAM for the rest of the boot.
+    mutating func takeDetached(_ bytes: UInt64) -> MMIORange? {
+        guard bytes > 0, bytes <= detached.length - detachedUsed else { return nil }
+        let r = MMIORange(base: detached.base + detachedUsed, length: (bytes + Self.page - 1) & ~(Self.page - 1))
+        detachedUsed += r.length
+        return r
+    }
+
     /// Returns pages from `allocate`. Refuses pages that are free already.
     @discardableResult
     mutating func release(_ r: MMIORange) -> Bool {

@@ -84,12 +84,14 @@ public enum HardwareCatalog {
         qcom,bam-v1.7.0 dma c
         qcom,tsens-v2 thermal
         qcom,pcie-x1e80100 pci-host cpr
+        qcom,glymur-pcie pci-host cpr
         qcom,snps-dwc3 usb-host cp
         qcom,sdhci-msm-v5 storage cpr
         qcom,ufshc storage cpr
         qcom,adreno gpu fcpr
         qcom,*-mdss display cp
         qcom,*-adsp-pas remoteproc fs
+        qcom,*-gpdsp-pas dsp fs
         qcom,*-cdsp-pas npu fs
         qcom,*-soccp-pas remoteproc fs
         qcom,pmic-glink power-supply d
@@ -146,6 +148,72 @@ public enum HardwareCatalog {
         apple,pinctrl pinctrl
         apple,pcie pci-host
         lenovo,yoga-slim7x-gen11-ec ec
+        qcom.tz.tpm tpm
+        qcom,cmd-db firmware
+        qcom,smem shared-memory
+        qcom,smp2p mailbox
+        qcom,tcsr-mutex hwlock
+        qcom,*-tcsr clock
+        qcom,*-camcc clock c
+        qcom,*-videocc clock c
+        qcom,*-evacc clock c
+        qcom,*-gxclkctl clock c
+        qcom,*-lpasscc clock c
+        qcom,*-lpassaudiocc clock c
+        qcom,*-clk-virt interconnect
+        qcom,*-mc-virt interconnect
+        qcom,*-cnoc-main interconnect
+        qcom,*-cnoc-cfg interconnect
+        qcom,*noc interconnect
+        qcom,bcm-voter interconnect
+        qcom,*-rpmh-regulators regulator
+        qcom,wcn7850-pmu regulator
+        qcom,*-phy phy c
+        qcom,*-eusb2-repeater phy r
+        qcom,geni-se-qup bridge c
+        qcom,adreno-gmu perf fcp
+        qcom,*-bwmon pmu
+        arm,armv8-pmuv3 pmu
+        qcom,*-llcc cache
+        qcom,*-fastrpc rpc d
+        qcom,fastrpc rpc d
+        qcom,gpr rpc d
+        qcom,q6apm audio d
+        qcom,q6apm-dais audio d
+        qcom,q6prm clock d
+        qcom,q6prm-lpass-clocks clock d
+        qcom,soundwire-v* audio c
+        sdw* audio
+        qcom,*-lpass-wsa-macro audio c
+        qcom,*-lpass-va-macro audio c
+        qcom,*-lpass-rx-macro audio c
+        qcom,*-lpass-tx-macro audio c
+        qcom,*-lpi-pinctrl pinctrl
+        qcom,*-dpu display c
+        qcom,*-dp display c
+        qcom,*-edp display c
+        qcom,*-dsi-ctrl display c
+        samsung,atna* display r
+        edp-panel display r
+        qcom,spmi-pmic pmic
+        qcom,spmi-temp-alarm thermal
+        qcom,spmi-gpio gpio
+        qcom,pmk8350-pwrkey input
+        qcom,pmk8350-rtc rtc
+        qcom,pm8941-rtc rtc
+        qcom,pm8010-i2c pmic
+        qcom,pm8008 pmic
+        ovti,ov08x40 camera cr
+        ovti,ov02c10 camera cr
+        qcom,*-camss isp cp
+        qcom,*-cci i2c c
+        qcom,*-venus video fscp
+        qcom,*-iris video fscp
+        qcom,wcn6855-bt bluetooth fr
+        qcom,wcn6750-bt bluetooth fr
+        pciclass,0604 pci-bridge
+        usb-c-connector usb-c
+        gpio-leds led
         """
     }
 
@@ -183,8 +251,30 @@ public enum HardwareCatalog {
         QCOM0F10 i2c
         QCOM0F16 serial
         QCOM0F1B remoteproc fs
-        QCOM0F25 camera
+        QCOM0F25 isp
         QCOM0F32 camera
+        ACPI0015 usb4
+        USBC000 usb-c
+        QCOM0FC1 isp
+        QCOM0FD7 isp
+        QCOM0F33 isp
+        QCOM0F06 camera
+        QCOM0F99 camera
+        QCOM0F26 camera
+        OVTI08F4 camera
+        OVTI02C1 camera
+        QCOM0F36 gpu f
+        QCOM1001 secure-world
+        QCOM0F84 mailbox
+        QCOM0F88 dma
+        QCOM0F83 cache
+        QCOM0F2B pmic
+        QCOM103D crypto
+        QCOM0F58 thermal
+        QCOM0F59 thermal
+        QCOM0FE7 thermal
+        QCOM0F91 thermal
+        QCOM0FB5 thermal
         QCOM0F6B bluetooth f
         QCOM0F85 entropy
         QCOM0F8B usb-host
@@ -253,7 +343,7 @@ public enum HardwareCatalog {
             return HardwareClassification(classifyVirtIO(identity.deviceID), .virtio)
         case .usb:
             return classifyUSB(vendor: identity.vendorID, classCode: identity.classCode)
-        case .deviceTree, .acpi, .i2c, .spi, .architectural, .firmwareCall, .bootFirmware:
+        case .deviceTree, .acpi, .i2c, .spi, .architectural, .firmwareCall, .bootFirmware, .remoteChannel, .trustedService:
             var storage = NameScratch()
             return withUnsafeMutableBytes(of: &storage) { bytes in
                 let length = Int(identity.name.count)

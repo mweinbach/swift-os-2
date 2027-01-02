@@ -22,6 +22,9 @@ struct BringUpState {
     var state: UInt64 = 0
     var flushed = 0
     var core = false
+    var rolls = false
+    var hushed = false
+    var dropped = 0
 }
 
 extension BringUp {
@@ -64,10 +67,29 @@ struct BringUp {
     /// `quiet` keeps detail off the screen.
     func emit(quiet: Bool = false, _ body: (inout TextWriter) -> Void) {
         var w = log
+        if shared.pointee.rolls && w.capacity - w.count < 64 << 10 {
+            let n = w.compact(head: 64 << 10, tail: w.capacity / 2, marker: "SWIFTOS:LOG older lines dropped\n")
+            flushed -= min(n, flushed)
+            shared.pointee.dropped += n
+        }
         body(&w)
         log = w
         flush(quiet: quiet)
     }
+
+    /// Moves the log of a long run into a larger buffer that drops old lines.
+    func rollLog(into b: UnsafeMutableRawBufferPointer) {
+        guard b.count >= 256 << 10 else { return }
+        var w = TextWriter(storage: UnsafeMutableRawBufferPointer(rebasing: b[0..<(b.count - 1024)]))
+        w.raw(log.written)
+        logStorage = b; log = w
+        shared.pointee.rolls = true
+    }
+
+    /// Keeps ordinary log lines off the screen while the shell owns it.
+    var hushed: Bool { get { shared.pointee.hushed } nonmutating set { shared.pointee.hushed = newValue } }
+    /// Bytes ever logged, including those dropped since.
+    var logged: Int { shared.pointee.dropped + log.count }
 
     func flush(quiet: Bool = false) {
         guard log.count > flushed else { return }
@@ -82,8 +104,9 @@ struct BringUp {
                 i += 1
             }
         }
-        if !quiet, let s = screen {
-            let bad = Bytes.hasPrefix(fresh, "SWIFTOS:FAULT") || Bytes.hasPrefix(fresh, "SWIFTOS:PANIC")
+        let bad = Bytes.hasPrefix(fresh, "SWIFTOS:FAULT") || Bytes.hasPrefix(fresh, "SWIFTOS:PANIC")
+        if bad { hushed = false }
+        if !quiet, !hushed, let s = screen {
             var s = s
             s.write(fresh, bad ? s.color(0xff6060) : nil)
             screen = s
@@ -265,9 +288,11 @@ struct BringUp {
         var p = plan
         if let c = core {
             c.service()
-            if !c.tearDown() && p.exit == .link { p.exit = .reset }
+            c.rescueDrivers()
+            if (!c.tearDown() || c.driversAbandoned) && p.exit == .link { p.exit = .reset }
             c.stopWatchdog()
         }
+        hushed = false
         let chosen = p
         emit { w in
             w.text("SWIFTOS:EXIT=")

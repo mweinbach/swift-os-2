@@ -255,13 +255,14 @@ def write_menu(boot: Path, default=None, timeout=None, serial=None):
     path = child(boot, "MENU.CFG")
     old = load(path)
     default = default or old.get("default") or "capture"
-    if default not in DEFAULTS:
+    if default not in DEFAULTS and default != "disk":
         raise ConfigError(f"default must be one of {', '.join(DEFAULTS)}")
     timeout = int(timeout if timeout is not None else old.get("timeout", 8))
     if not 0 <= timeout <= 600:
         raise ConfigError("the menu timeout is 0 to 600 seconds")
     serial = ("serial" in old) if serial is None else serial
-    put(f"default {default}\ntimeout {timeout}\n{'serial' + chr(10) if serial else ''}".encode(), path)
+    kept = "".join(f"{k} {old[k]}".rstrip() + "\n" for k in ("installed", "root", "control") if k in old)
+    put(f"default {default}\ntimeout {timeout}\n{'serial' + chr(10) if serial else ''}{kept}".encode(), path)
     if not child(boot, "STATE.CFG").exists():
         write_state(boot, {})
 
@@ -295,6 +296,8 @@ def describe(boot: Path) -> str:
         return "no boot menu on this drive"
     menu, state = load(child(boot, "MENU.CFG")), read_state(boot)
     lines = [f"default {menu.get('default', 'capture')} after {menu.get('timeout', 8)} s"]
+    if "installed" in menu:
+        lines.append(f"installed root {menu.get('root', '?')}")
     lines += [f"{k} {v}" for k, v in state.items() if v != "none"]
     for s in "ab":
         c = slot_info(boot, s)

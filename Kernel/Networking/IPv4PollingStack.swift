@@ -250,6 +250,11 @@ enum IPv4PollingStackEvent {
     case arpNeighborLearned(IPv4Address)
     case arpReplySent(IPv4Address)
     case icmpEchoReplySent(destination: IPv4Address)
+    case icmpEchoReplyReceived(
+        source: IPv4Address,
+        identifier: UInt16,
+        sequenceNumber: UInt16
+    )
     case dhcpDiscoverSent
     case dhcpRequestSent
     case dhcpRenewalSent
@@ -787,11 +792,22 @@ struct IPv4PollingStack {
         case .rejected:
             return .malformedProtocolPacket
         }
-        guard echo.type == .request, frame.source.isUnicast else {
-            return .packetIgnored
+        guard frame.source.isUnicast else { return .packetIgnored }
+        guard echo.type == .request else {
+            return .icmpEchoReplyReceived(
+                source: packet.header.source,
+                identifier: echo.identifier,
+                sequenceNumber: echo.sequenceNumber
+            )
         }
-        let outcome = transmitICMPEchoReply(
-            request: echo,
+        let outcome = transmitICMPEcho(
+            message: ICMPEchoMessage(
+                type: .reply,
+                identifier: echo.identifier,
+                sequenceNumber: echo.sequenceNumber,
+                payload: echo.payload,
+                wireByteCount: echo.wireByteCount
+            ),
             sourceAddress: configuration.address,
             destinationAddress: packet.header.source,
             destinationHardwareAddress: frame.source,
@@ -1334,8 +1350,119 @@ struct IPv4PollingStack {
         )
     }
 
-    private mutating func transmitICMPEchoReply<Link: NetworkLink>(
-        request: ICMPEchoMessage,
+    /// Sends one unicast echo request, resolving the next hop first.
+    /// Replies arrive as `icmpEchoReplyReceived` events.
+    mutating func sendEcho<Link: NetworkLink>(
+        link: inout Link,
+        destinationAddress: IPv4Address,
+        identifier: UInt16,
+        sequenceNumber: UInt16,
+        payload: UnsafeRawBufferPointer,
+        nowTicks: UInt64,
+        transmitScratch: UnsafeMutableRawBufferPointer
+    ) -> IPv4UDPSendResult {
+        guard link.macAddress == hardwareAddress else {
+            return .linkIdentityMismatch(
+                expected: hardwareAddress,
+                actual: link.macAddress
+            )
+        }
+        _ = refreshDHCPState(nowTicks: nowTicks)
+        guard let configuration = networkConfiguration else {
+            return .noNetworkConfiguration
+        }
+        guard Self.isUsableUnicast(destinationAddress),
+              destinationAddress != configuration.address
+        else {
+            return .noRoute(destination: destinationAddress)
+        }
+        let maximumPayload = max(
+            min(Int(link.mtu), EthernetIIProtocol.maximumPayloadByteCount)
+                - IPv4Protocol.headerByteCount
+                - ICMPEchoProtocol.headerByteCount,
+            0
+        )
+        guard payload.count <= maximumPayload else {
+            return .payloadTooLarge(
+                requested: payload.count,
+                maximum: maximumPayload
+            )
+        }
+        let nextHop: IPv4Address
+        if configuration.isOnLocalSubnet(destinationAddress) {
+            nextHop = destinationAddress
+        } else if let router = configuration.defaultRouter {
+            nextHop = router
+        } else {
+            return .noRoute(destination: destinationAddress)
+        }
+        guard Self.isUsableUnicast(nextHop),
+              configuration.isUsableNeighbor(nextHop)
+        else {
+            return .noRoute(destination: destinationAddress)
+        }
+
+        let outcome: IPv4StackTransmitOutcome
+        if let resolved = neighbors.hardwareAddress(
+            for: nextHop,
+            nowTicks: nowTicks,
+            lifetimeTicks: timing.arpEntryLifetimeTicks
+        ) {
+            outcome = transmitICMPEcho(
+                message: ICMPEchoMessage(
+                    type: .request,
+                    identifier: identifier,
+                    sequenceNumber: sequenceNumber,
+                    payload: payload,
+                    wireByteCount: ICMPEchoProtocol.headerByteCount
+                        + payload.count
+                ),
+                sourceAddress: configuration.address,
+                destinationAddress: destinationAddress,
+                destinationHardwareAddress: resolved,
+                link: &link,
+                transmitScratch: transmitScratch
+            )
+        } else if pendingARPAddress == nextHop,
+                  !NetworkMonotonicTick.hasReached(
+                      nextARPProbeDeadlineTicks,
+                      nowTicks: nowTicks
+                  )
+        {
+            return .awaitingARP(
+                target: nextHop,
+                retryAtTicks: nextARPProbeDeadlineTicks
+            )
+        } else {
+            outcome = transmitARPRequest(
+                target: nextHop,
+                sourceAddress: configuration.address,
+                link: &link,
+                transmitScratch: transmitScratch
+            )
+            if case .sent = outcome {
+                pendingARPAddress = nextHop
+                nextARPProbeDeadlineTicks = NetworkMonotonicTick.deadline(
+                    after: timing.arpProbeIntervalTicks,
+                    startingAt: nowTicks
+                )
+                return .arpRequestSent(target: nextHop)
+            }
+        }
+        switch outcome {
+        case .sent(let frameByteCount):
+            return .sent(frameByteCount: frameByteCount)
+        case .scratchTooSmall(let required):
+            return .transmitScratchTooSmall(required: required)
+        case .invalidPacket:
+            return .transmitFailed(.invalidFrame)
+        case .linkFailure(let failure):
+            return .transmitFailed(failure)
+        }
+    }
+
+    private mutating func transmitICMPEcho<Link: NetworkLink>(
+        message request: ICMPEchoMessage,
         sourceAddress: IPv4Address,
         destinationAddress: IPv4Address,
         destinationHardwareAddress: MACAddress,
@@ -1369,7 +1496,7 @@ struct IPv4PollingStack {
             return .scratchTooSmall(required: frameByteCount)
         }
         guard case .encoded = ICMPEchoEncoder.encode(
-                  type: .reply,
+                  type: request.type,
                   identifier: request.identifier,
                   sequenceNumber: request.sequenceNumber,
                   payload: request.payload,

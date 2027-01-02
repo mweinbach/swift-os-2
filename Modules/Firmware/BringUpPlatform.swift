@@ -147,7 +147,18 @@ public extension TextWriter {
 public enum BringUpExit: UInt8 { case link, reset, off }
 
 /// How far a bring-up run goes. Each stage includes the ones before it.
-public enum BringUpStage: UInt8 { case early, memory, interrupts, smp, user }
+public enum BringUpStage: UInt8 { case early, memory, interrupts, smp, devices, user }
+
+/// Which hardware the device stage touches.
+public enum BringUpProbe: UInt8 {
+    case none
+    /// Read-only looks at shared tables, sensors, and pins.
+    case read
+    /// Also asks firmware services questions.
+    case query
+    /// Also opens a shared-memory bridge to the secure world.
+    case bridge
+}
 
 public enum BringUpHang: UInt8 { case none, bark, bite }
 
@@ -157,11 +168,18 @@ public enum BringUpHang: UInt8 { case none, bark, bite }
 ///     exit=auto|link|reset|off where control goes afterwards
 ///     fault                    raise an exception on purpose
 ///     id=TOKEN                 echoed in the log
-///     stage=early|memory|irq|smp|user   last stage to run (default user)
+///     stage=early|memory|irq|smp|devices|user   last stage (default user)
+///     devices                  log every device in startup order
+///     probe=none|read|query|bridge   hardware the device stage touches
 ///     watchdog=SECONDS|off     watchdog timeout (default 10)
 ///     hang=bark|bite           stop responding, to test the watchdog
 ///     timer=virt               use the virtual timer
 ///     cpus=N                   start at most N CPUs
+///     epoch=SECONDS            time since 1970 when the run was prepared
+///     stay=SECONDS|forever     how long started drivers keep running
+///     root=GUID control=GUID   partitions of an installed system
+///     boot=N                   number the bootloader gave this start
+///     trial                    a trial boot that ends in the USB link
 public struct BringUpPlan {
     public static var defaultHold: UInt64 { 10 }
     /// Nil holds forever.
@@ -174,7 +192,24 @@ public struct BringUpPlan {
     public var hang = BringUpHang.none
     public var virtualTimer = false
     public var cpuLimit = 0
+    public var listDevices = false
+    public var probe = BringUpProbe.query
     public var token = UnsafeRawBufferPointer(start: nil, count: 0)
+    /// Comma-separated drivers to start, from `start=`.
+    public var drivers = UnsafeRawBufferPointer(start: nil, count: 0)
+    /// Seconds to keep started drivers running, from `stay=`.
+    public var stay: UInt64 = 0
+    /// Wall-clock seconds from `epoch=`, 0 when unknown.
+    public var epoch: UInt64 = 0
+    /// `stay=forever`: keep running, with a shell, until told to stop.
+    public var resident = false
+    /// Unique GUIDs of the installed data and control partitions.
+    public var root = StorageGUID()
+    public var control = StorageGUID()
+    public var boot: UInt64 = 0
+    /// Set by the bootloader for a slot that is not confirmed yet.
+    public var trial = false
+    public var installed: Bool { !root.isZero }
     /// True when an option was not understood or could not be honored.
     public var ignored = false
 
@@ -197,6 +232,7 @@ public struct BringUpPlan {
             else if o.is("stage", "memory") { stage = .memory }
             else if o.is("stage", "irq") { stage = .interrupts }
             else if o.is("stage", "smp") { stage = .smp }
+            else if o.is("stage", "devices") { stage = .devices }
             else if !o.is("stage", "user") { ignored = true }
         }
         if o.has("watchdog") {
@@ -217,7 +253,57 @@ public struct BringUpPlan {
             if let n = o.number("cpus"), n > 0 { cpuLimit = Int(min(n, 4096)) }
             else { ignored = true }
         }
+        listDevices = o.has("devices")
+        if o.has("probe") {
+            if o.is("probe", "none") { probe = .none }
+            else if o.is("probe", "read") { probe = .read }
+            else if o.is("probe", "bridge") { probe = .bridge }
+            else if !o.is("probe", "query") { ignored = true }
+        }
         if let t = o.value("id") { token = t }
+        if let d = o.value("start") {
+            drivers = d
+            if d.count == 0 { ignored = true }
+        }
+        if o.has("stay") {
+            if o.is("stay", "forever") { resident = true }
+            else if let n = o.number("stay") { stay = min(n, 86400) } else { ignored = true }
+        }
+        if o.has("root") || o.has("control") {
+            if let r = o.value("root"), let c = o.value("control"), let a = StorageGUID(text: r), let b = StorageGUID(text: c), a != b {
+                root = a; control = b
+            } else { ignored = true }
+        }
+        trial = o.has("trial")
+        if o.has("boot") {
+            if let n = o.number("boot") { boot = n } else { ignored = true }
+        }
+        if o.has("epoch") {
+            let v = o.value("epoch") ?? UnsafeRawBufferPointer(start: nil, count: 0)
+            var n: UInt64 = 0, i = 0, good = v.count > 0 && v.count <= 12
+            while good && i < v.count {
+                if v[i] >= 48 && v[i] <= 57 { n = n * 10 + UInt64(v[i] - 48) } else { good = false }
+                i += 1
+            }
+            if good { epoch = n } else { ignored = true }
+        }
+    }
+
+    /// Whether `start=` names this driver or says `all`.
+    public func starts(_ name: StaticString) -> Bool { Self.lists(drivers, name, wildcard: true) }
+    /// Whether `start=` names this driver explicitly.
+    public func names(_ name: StaticString) -> Bool { Self.lists(drivers, name, wildcard: false) }
+
+    static func lists(_ list: UnsafeRawBufferPointer, _ name: StaticString, wildcard: Bool) -> Bool {
+        var i = 0
+        while i < list.count {
+            var e = i
+            while e < list.count && list[e] != 44 { e += 1 }
+            let item = Bytes.part(list, i, e - i)
+            if Bytes.equal(item, name) || (wildcard && Bytes.equal(item, "all")) { return true }
+            i = e + 1
+        }
+        return false
     }
 
     public func runs(_ s: BringUpStage) -> Bool { stage.rawValue >= s.rawValue }

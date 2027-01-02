@@ -29,11 +29,12 @@ struct IPv4PollingStackTests {
         routesPointToPointAndHostPrefixesWithoutBroadcast()
         rejectsBroadcastICMPEchoAmplification()
         answersICMPEchoRequests()
+        sendsICMPEchoRequestsThroughTheRouter()
         deliversInboundUDPAndRejectsInvalidBounds()
         deliversInboundTCPAndRejectsInvalidEnvelopes()
         resolvesTCPARPAndCommitsOnlyAcceptedFrames()
         drivesBoundedOnLinkTCPEchoAndGracefulClose()
-        print("IPv4 polling stack: 20 groups passed")
+        print("IPv4 polling stack: 21 groups passed")
     }
 
     private static func drivesDHCPDiscoverOfferRequestAndAck() {
@@ -2037,6 +2038,90 @@ struct IPv4PollingStackTests {
             sequenceNumber: 9,
             payload: echoPayload
         )
+    }
+
+    private static func sendsICMPEchoRequestsThroughTheRouter() {
+        let localAddress = IPv4Address(172, 16, 0, 10)
+        let router = IPv4Address(172, 16, 0, 1)
+        let remote = IPv4Address(198, 51, 100, 7)
+        var stack = staticallyConfiguredStack(
+            address: localAddress,
+            router: router
+        )
+        var link = FakeNetworkLink(macAddress: localMAC)
+        let echoPayload: [UInt8] = [5, 4, 3, 2, 1]
+        var receive = [UInt8](repeating: 0, count: 1_514)
+        var transmit = [UInt8](repeating: 0, count: 1_514)
+        func send(_ to: IPv4Address, _ payload: [UInt8]) -> IPv4UDPSendResult {
+            transmit.withUnsafeMutableBytes { transmitBytes in
+                payload.withUnsafeBytes { payloadBytes in
+                    stack.sendEcho(
+                        link: &link,
+                        destinationAddress: to,
+                        identifier: 0x1234,
+                        sequenceNumber: 3,
+                        payload: payloadBytes,
+                        nowTicks: 10,
+                        transmitScratch: transmitBytes
+                    )
+                }
+            }
+        }
+        expect(send(.limitedBroadcast, echoPayload)
+                == .noRoute(destination: .limitedBroadcast),
+               "broadcast echo request was accepted")
+        expect(send(remote, [UInt8](repeating: 0, count: 1_473))
+                == .payloadTooLarge(requested: 1_473, maximum: 1_472),
+               "oversized echo request was accepted")
+        expect(send(remote, echoPayload) == .arpRequestSent(target: router),
+               "echo request did not resolve the router")
+        guard case .awaitingARP = send(remote, echoPayload) else {
+            fail("echo request repeated its ARP probe")
+        }
+        link.inboundFrame = makeARPFrame(
+            operation: .reply,
+            senderHardwareAddress: peerMAC,
+            senderProtocolAddress: router,
+            targetHardwareAddress: localMAC,
+            targetProtocolAddress: localAddress,
+            ethernetDestination: localMAC
+        )
+        guard case .arpNeighborLearned = poll(
+            &stack, link: &link, nowTicks: 10,
+            receive: &receive, transmit: &transmit
+        ) else {
+            fail("router ARP reply was not learned")
+        }
+        guard case .sent = send(remote, echoPayload) else {
+            fail("echo request was not sent")
+        }
+        expectICMPEchoFrame(
+            link.transmittedFrame,
+            sourceHardwareAddress: localMAC,
+            destinationHardwareAddress: peerMAC,
+            sourceAddress: localAddress,
+            destinationAddress: remote,
+            type: .request,
+            identifier: 0x1234,
+            sequenceNumber: 3,
+            payload: echoPayload
+        )
+        link.inboundFrame = makeICMPEchoFrame(
+            sourceHardwareAddress: peerMAC,
+            destinationHardwareAddress: localMAC,
+            sourceAddress: remote,
+            destinationAddress: localAddress,
+            type: .reply,
+            identifier: 0x1234,
+            sequenceNumber: 3,
+            payload: echoPayload
+        )
+        guard case .icmpEchoReplyReceived(let source, 0x1234, 3) = poll(
+            &stack, link: &link, nowTicks: 11,
+            receive: &receive, transmit: &transmit
+        ), source == remote else {
+            fail("echo reply was not delivered")
+        }
     }
 
     private static func deliversInboundUDPAndRejectsInvalidBounds() {

@@ -8,6 +8,11 @@ on a capture drive plugged into this computer.
     swiftos_link.py capture                  take a fresh capture and copy it
     swiftos_link.py run IMAGE [options]      start an image once
     swiftos_link.py test [IMAGE] [options]   build, start, and collect a kernel run
+    swiftos_link.py console [COMMAND]        talk to a running kernel's own USB console
+    swiftos_link.py install [--erase SERIAL] install SwiftOS on the internal disk
+    swiftos_link.py update [IMAGE] [options] try a new kernel there and keep it
+    swiftos_link.py system [start|link|...]  inspect or switch the installed system
+    swiftos_link.py data ls|get|put|...      files in the installed /data
     swiftos_link.py flash IMAGE [options]    install an image in a slot
     swiftos_link.py boot a                   start that slot once
     swiftos_link.py confirm a                keep it as the confirmed slot
@@ -31,6 +36,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import select
+import shlex
 import shutil
 import socket
 import struct
@@ -46,6 +52,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT / "tools" / "capture"))
 import bootcfg  # noqa: E402
+import installer  # noqa: E402
 import kloop  # noqa: E402
 import swiftos_capture as capture  # noqa: E402
 
@@ -63,7 +70,9 @@ class LinkLost(LinkError):
 # Commands with the same outcome when sent twice, so they may be repeated
 # after a broken connection. Register reads are left out on purpose.
 REPEATABLE = {"ping", "help", "info", "status", "ports", "ls", "get", "tar", "dmesg", "log", "memmap",
-              "put", "upload", "config", "result", "files", "replace"}
+              "put", "upload", "config", "result", "files", "replace", "clock",
+              "disk list", "disk read", "disk sum", "disk stage", "disk info", "disk control", "disk control-write",
+              "data ls", "data get", "data sum", "data df", "data tar", "data put", "data unpack", "data mkdir"}
 RECONNECT_WAIT = 30.0
 
 
@@ -135,6 +144,46 @@ def serial_ports():
     return sorted(glob.glob("/dev/cu.usbmodemSWLINK*") + glob.glob("/dev/serial/by-id/*SWLINK*"))
 
 
+def console_ports():
+    return sorted(glob.glob("/dev/cu.usbmodemSWKERN*") + glob.glob("/dev/serial/by-id/*SWKERN*"))
+
+
+def open_console(path=None):
+    for p in [path] if path else console_ports():
+        try:
+            return kloop.Console(Serial(p))
+        except (OSError, LinkError):
+            if path:
+                raise
+    return None
+
+
+def console_cmd(argv, args):
+    end = time.monotonic() + args.wait
+    while (c := open_console(args.serial)) is None:
+        if time.monotonic() >= end:
+            raise LinkError("no kernel console found; start the kernel with start=link stay=SECONDS")
+        time.sleep(0.5)
+    with contextlib.closing(c):
+        c.ask("hello")
+        if argv:
+            show(c.run(argv[0] if len(argv) == 1 else shlex.join(argv)))
+            return
+        show(c.ask("log").encode())
+        print(kloop.CONSOLE_HELP + "Type exit to leave.", file=sys.stderr)
+        while True:
+            line = input("kernel> ").strip()
+            if line in ("exit", "quit"):
+                return
+            if line:
+                try:
+                    show(c.run(line))
+                except kloop.FileRefused as e:
+                    print(f"error: {e}", file=sys.stderr)
+                if line in ("done", "reset", "off", "link"):
+                    return
+
+
 # --------------------------------------------------------------- transport
 
 class Stream:
@@ -166,6 +215,8 @@ class TCP(Stream):
     # the machine is still there. It may stay unreachable for `patience`.
     quiet, patience = 8.0, 24.0
     address, watch = None, False
+    gone = None  # Returns true once the machine is known to have moved on.
+    glance = 0.5  # Seconds between looks at `gone`.
 
     def __init__(self, host, port=PORT, timeout=3.0):
         super().__init__()
@@ -201,22 +252,30 @@ class TCP(Stream):
             raise LinkLost(f"lost {self.name}: {e}") from None
 
     def recv(self, timeout):
-        heard = time.monotonic()
+        heard = probed = time.monotonic()
         end = heard + timeout
         while True:
             left = max(end - time.monotonic(), 0.01)
+            if self.watch:
+                left = min(left, self.quiet, self.glance if self.gone else self.quiet)
             try:
-                self.sock.settimeout(min(left, self.quiet) if self.watch else left)
+                self.sock.settimeout(left)
                 data = self.sock.recv(1 << 16)
                 break
             except socket.timeout:
                 if time.monotonic() >= end:
                     raise LinkLost(f"{self.name} did not answer") from None
+                if self.gone:
+                    if self.gone():
+                        raise LinkLost(f"{self.name} stopped answering")
+                    if time.monotonic() - probed < self.quiet:
+                        continue
                 if self.alive():
                     heard = time.monotonic()
                 elif time.monotonic() - heard > self.patience:
                     raise LinkLost(f"{self.name} stopped answering; the machine may have restarted "
                                    "or lost its cable") from None
+                probed = time.monotonic()
             except OSError as e:
                 raise LinkLost(f"lost {self.name}: {e}") from None
         if not data:
@@ -307,13 +366,14 @@ class Link:
         if self.broken:
             self.restore()
         name = (command.split() or [""])[0]
+        again = name in REPEATABLE or " ".join(command.split()[:2]) in REPEATABLE
         for attempt in range(3):
             try:
                 return self.exchange(command, payload, timeout)
             except LinkLost as e:
                 self.stream.close()
                 self.broken = True
-                if name not in REPEATABLE:
+                if not again:
                     raise LinkLost(f"{e}. `{name}` may have run; check before repeating it") from None
                 if attempt == 2:
                     raise
@@ -337,6 +397,17 @@ class Link:
         if m.group(1) == b"ERR":
             raise Refused(body.decode("utf-8", "replace").strip() or f"{command.split()[0]} failed")
         return body
+
+    def launch(self, gone, command="run"):
+        """Starts the staged kernel, or another restart. The reply can get
+        lost as the machine restarts, so stop waiting once `gone()` is true."""
+        if isinstance(self.stream, TCP):
+            self.stream.gone = gone
+        try:
+            return self.text(command)
+        finally:
+            if isinstance(self.stream, TCP):
+                self.stream.gone = None
 
     def text(self, command, payload=b""):
         return self.call(command, payload).decode("utf-8", "replace")
@@ -391,6 +462,9 @@ def open_link(args):
         if time.monotonic() >= end:
             if args.serial or host:
                 raise LinkError(f"cannot reach {args.serial or host}: {problem}")
+            if console_ports():
+                raise LinkError("SwiftOS is running on this machine; `system link` restarts it into the USB link, "
+                                "and `console`, `system`, `data`, `update`, and `test` work from here")
             raise LinkError("no machine found. Check the USB-C cable and that the USB link is running, "
                             "or pass --wait 120 to keep looking.")
         time.sleep(1)
@@ -492,11 +566,20 @@ def remote(argv, args, stack):
         print(reply.strip())
         if a.boot:
             show(link.call("boot " + re.search(r"slot ([ab])", reply).group(1)))
-    elif cmd == "test":
+    elif cmd == "test" or cmd in installer.COMMANDS:
+        again = argparse.Namespace(**{**vars(args), "wait": 0})
+        # An explicit address may name another machine than the console does.
+        near = not (args.host or args.serial or os.environ.get("SWIFTOS_LINK"))
+        machine = installer.Machine(lambda: connect(args), lambda: connect(again), (LinkError, OSError), LinkLost,
+                                    console=open_console if near else None,
+                                    appeared=(lambda: bool(console_ports())) if near else None)
+        if cmd != "test":
+            installer.run(argv, machine)
+            return
         kloop.add_args(p)
         a = p.parse_args(argv[1:])
-        again = argparse.Namespace(**{**vars(args), "wait": 0})
-        kloop.run(a, lambda: connect(args), lambda: connect(again), (LinkError, OSError), LinkLost)
+        kloop.run(a, lambda: machine.link(a.limit), lambda: connect(again), (LinkError, OSError), LinkLost,
+                  console=open_console if near else None, appeared=(lambda: bool(console_ports())) if near else None)
     elif cmd == "result":
         p.add_argument("what", nargs="?", default="log", choices=("log", "screen"))
         p.add_argument("-o", "--out")
@@ -664,12 +747,17 @@ def main(argv=None):
         p.print_help()
         return 2
     try:
-        if args.command[0] == "drive":
+        if args.command[0] == "console":
+            try:
+                console_cmd(args.command[1:], args)
+            except EOFError:
+                pass
+        elif args.command[0] == "drive":
             drive_cmd(args.command[1:])
         elif args.command[0] == "find":
             end = time.monotonic() + args.wait
             while True:
-                found = [f"{h} port {port} {name}".rstrip() for h, port, name in discover()] + serial_ports()
+                found = [f"{h} port {port} {name}".rstrip() for h, port, name in discover()] + serial_ports() + console_ports()
                 if found or time.monotonic() >= end:
                     break
                 time.sleep(1)

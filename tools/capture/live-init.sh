@@ -1,7 +1,8 @@
 #!/bin/sh
 # PID 1 of the live capture system. Loads drivers, finds the drive it was
 # booted from, and saves hardware data there. Every other disk is marked
-# read-only and is only ever mounted read-only.
+# read-only and is only ever mounted read-only. On an installed system only
+# its own boot partition stays writable.
 
 /bin/busybox mkdir -p /bin /sbin
 /bin/busybox --install -s /bin
@@ -57,7 +58,13 @@ lock_others() {
     for b in /sys/block/*; do
         n=${b##*/}
         case "$n" in loop*|ram*|zram*) continue ;; esac
-        [ "$n" = "$drive_disk" ] && continue
+        if [ "$n" = "$drive_disk" ]; then
+            # A locked disk locks its partitions too, so lock them one by one.
+            [ -n "$installed" ] && for part in "$b/$n"*; do
+                [ -e "$part/partition" ] && [ "${part##*/}" != "$drive" ] && blockdev --setro "/dev/${part##*/}" 2>/dev/null
+            done
+            continue
+        fi
         blockdev --setro "/dev/$n" 2>/dev/null
         for part in "$b/$n"*; do [ -e "$part/partition" ] && blockdev --setro "/dev/${part##*/}" 2>/dev/null; done
     done
@@ -71,6 +78,8 @@ find_drive() {
         [ "$(dd if="/dev/$n" bs=512 count=1 2>/dev/null | od -An -tx1 -j510 | tr -d ' ')" = 55aa ] || continue
         mount -t vfat -o ro "/dev/$n" /mnt/drive 2>/dev/null || continue
         if [ -n "$id" ] && grep -q "swiftos.id=$id" /mnt/drive/SWIFTOS/LIVE/BOOT.CFG 2>/dev/null; then
+            installed=
+            grep -q '^installed' /mnt/drive/SWIFTOS/BOOT/MENU.CFG 2>/dev/null && installed=1
             umount /mnt/drive
             drive=$n
             drive_disk=$(disk_of "$n")
@@ -146,6 +155,13 @@ link_cfg() { v=$(sed -n "s/^$1[[:space:]][[:space:]]*//p" "$base/BOOT/LINK.CFG" 
 # A folder for the logs of a boot that only serves the link.
 link_folder() {
     n=1
+    if [ -n "$installed" ]; then
+        # The system partition is small, so only recent sessions are kept.
+        ls -d "$base"/LINK[0-9]* 2>/dev/null | sed 's|.*/LINK||' | sort -n > /tmp/links
+        last=$(tail -n 1 /tmp/links)
+        [ -n "$last" ] && n=$(( $(echo "$last" | sed 's/^0*//') + 1 ))
+        awk '{ a[NR] = $0 } END { for (i = 1; i <= NR - 9; i++) print a[i] }' /tmp/links | while read -r old; do rm -rf "$base/LINK$old"; done
+    fi
     while [ -e "$base/LINK$(printf %03d "$n")" ]; do n=$((n + 1)); done
     d="$base/LINK$(printf %03d "$n")"
     mkdir -p "$d" || return 0
@@ -243,6 +259,17 @@ mount -t vfat -o rw,utf8 "/dev/$drive" /mnt/drive || finish "could not mount the
 mounted=1
 
 base=/mnt/drive/SWIFTOS
+if [ -n "$installed" ]; then
+    mode=link
+    g=$base/BOOT/GUARD.CFG
+    # A kernel that jumped here directly has finished its run.
+    if [ -n "$returned" ] && grep -q '^armed 1' "$g" 2>/dev/null; then
+        { sed -n 's/^boot /boot /p' "$g"; echo "armed 0"; sed -n 's/^slot /slot /p' "$g"
+          echo "test 0"; echo "last link"; } > /tmp/guard
+        { cat /tmp/guard; printf "%$((127 - $(wc -c < /tmp/guard)))s\n" ""; } > "$g"
+        sync
+    fi
+fi
 if [ "$mode" = link ]; then
     serve_link forever || finish "the USB link is not set up on this drive" 60
     closed=1

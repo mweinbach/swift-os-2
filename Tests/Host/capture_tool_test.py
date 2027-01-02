@@ -693,9 +693,11 @@ class LinkTests(unittest.TestCase):
         self.dir = Path(self.tmp.name).resolve()
         self.key = b"k" * 32
         (self.dir / "key").write_bytes(self.key)
-        patcher = mock.patch.dict(os.environ, SWIFTOS_LINK_KEY=str(self.dir / "key"))
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        # A real machine may be attached to this computer.
+        for patcher in (mock.patch.dict(os.environ, SWIFTOS_LINK_KEY=str(self.dir / "key")),
+                        mock.patch.object(swiftos_link, "console_ports", return_value=[])):
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def cli(self, *argv):
         out = io.TextIOWrapper(io.BytesIO(), write_through=True)
@@ -758,6 +760,9 @@ class LinkTests(unittest.TestCase):
         self.addCleanup(t.close)
         t.watch, t.quiet, t.patience = True, 0.05, 0.1
         with mock.patch.object(t, "alive", return_value=False), self.assertRaisesRegex(swiftos_link.LinkLost, "stopped answering"):
+            t.recv(30)
+        t.patience, t.gone = 60.0, lambda: True
+        with self.assertRaisesRegex(swiftos_link.LinkLost, "stopped answering"):
             t.recv(30)
 
     def test_pull(self):

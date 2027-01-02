@@ -189,9 +189,18 @@ extension Probe {
         say(log.written)
     }
 
+    /// Load options that mark a hand-over to an installed loader.
+    static var handover: StaticString { "swiftos-disk" }
+
     /// True when another copy of the probe started this one.
     func wasChainloaded() -> Bool {
         guard let image = system.handleProtocol(system.image, .loadedImage) else { return false }
+        let given = Int(EFI.u32(image + 48)), text = EFI.u64(image + 56), pass = Bytes.view(Self.handover)
+        if text != 0 && given == (pass.count + 1) * 2 {
+            var i = 0
+            while i < pass.count && EFI.u16(text + UInt64(i * 2)) == UInt16(pass[i]) { i += 1 }
+            if i == pass.count { return false }
+        }
         // The boot menu may start another copy of this program from a slot.
         let parent = EFI.u64(image + 8)
         if parent != 0, let outer = system.handleProtocol(parent, .loadedImage) {
@@ -235,9 +244,9 @@ extension Probe {
     /// With `source`, firmware runs those bytes and uses `name` only to
     /// tell the image which volume it came from.
     func startImage(_ name: UnsafeRawBufferPointer, options: UnsafeRawBufferPointer,
-                    source: UnsafeRawBufferPointer = LiveConfig.none) -> EFIStatus {
+                    source: UnsafeRawBufferPointer = LiveConfig.none, device: EFIHandle = 0) -> EFIStatus {
         let notFound: EFIStatus = 0x8000_0000_0000_000e
-        guard let base = system.handleProtocol(system.bootDevice, .devicePath) else { return notFound }
+        guard let base = system.handleProtocol(device != 0 ? device : system.bootDevice, .devicePath) else { return notFound }
         var length = 0
         while length < 2048 {
             let node = base + UInt64(length)

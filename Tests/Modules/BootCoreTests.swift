@@ -25,6 +25,7 @@ struct BootCoreTests {
     static func main() {
         digest()
         state()
+        guardian()
         slot()
         images()
         link()
@@ -82,6 +83,57 @@ struct BootCoreTests {
         let m = BootMenuConfig(keep("# menu\r\ndefault link\r\ntimeout 3\nserial\n"))
         check(m.preferred == .link && m.timeoutSeconds == 3 && m.serial)
         check(BootMenuConfig(keep("default bogus\ntimeout x")).preferred == .capture)
+    }
+
+    static func guardian() {
+        let a = "7d81cdb0-168d-46c6-8a6e-f4c6e737cd6a", b = "11111111-2222-3333-4444-555555555555"
+        let m = BootMenuConfig(keep("default payload\ninstalled\nroot \(a)\ncontrol \(b)\n"))
+        check(m.installed && !m.root.isZero && !m.control.isZero && m.root != m.control)
+        check(!BootMenuConfig(keep("default disk")).installed && BootMenuConfig(keep("default disk")).preferred == .disk)
+        var s = BootState()
+        check(s.choose(preferred: .payload, hasLive: true, hasA: false, hasB: false, fallback: .link).target == .link)
+        s.once = .disk
+        let c = s.choose(preferred: .link, hasLive: true, hasA: false, hasB: false)
+        check(c.target == .disk && c.immediate && s.once == .none)
+
+        var g = BootGuard()
+        check(g.judge(nil) == .none)
+        var r = InstallRecord(root: m.root)
+        r.boot = 40; r.state = .up
+        check(g.arm(.slotB, after: r) == 41 && g.armed)
+        let text = render { g.write(to: &$0) }
+        check(text.utf8.count == BootGuard.size && BootGuard(keep(text)) == g)
+        var stale = g
+        check(stale.judge(r) == .failed && !stale.armed && stale.last == .failed && stale.judge(r) == .none)
+        var lost = g
+        check(lost.judge(nil) == .failed)
+        r.boot = 41
+        var good = g
+        check(good.judge(r) == .ok && !BootGuard.Verdict.ok.wantsLink)
+        var t = g
+        _ = t.arm(.slotA, test: true, after: r)
+        check(BootGuard(keep(render { t.write(to: &$0) })) == t)
+        r.boot = 42
+        check(t.judge(r) == .link && !t.test)
+        r.boot = 41; r.state = .link
+        var asked = g
+        check(asked.judge(r) == .link)
+        r.state = .failed
+        check(g.judge(r) == .failed)
+        var broken = BootGuard(keep("garbage"))
+        check(broken.judge(r) == .failed)
+        check(render { BootGuard.arguments(keep("stay=forever"), root: m.root, control: m.control, boot: 5, to: &$0) }
+              == "stay=forever root=\(a) control=\(b) boot=5")
+        check(render { BootGuard.arguments(keep(""), root: m.root, control: m.control, boot: 6, trial: true, to: &$0) }
+              == "root=\(a) control=\(b) boot=6 trial")
+
+        var hd = [UInt8](repeating: 0, count: 42)
+        hd[0] = 4; hd[1] = 1; hd[2] = 42; hd[40] = 2; hd[41] = 2
+        le(&hd, 24, m.root.low, 8); le(&hd, 32, m.root.high, 8)
+        let end: [UInt8] = [0x7f, 0xff, 4, 0], pci: [UInt8] = [1, 1, 6, 0, 0, 0]
+        check(BootPath.hardDrive(keep(pci + hd + end)) == 6 && BootPath.length(keep(pci + hd + end)) == 48)
+        check(BootPath.partition(keep(pci + hd)) == m.root && BootPath.partition(keep(pci + end)) == nil)
+        check(BootPath.length(keep([1, 1, 0, 0])) == nil)
     }
 
     static func slot() {

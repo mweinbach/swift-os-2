@@ -338,6 +338,27 @@ public struct TextWriter {
         self.storage = storage
     }
 
+    public var capacity: Int { storage.count }
+
+    /// Drops whole lines from the middle of a log, keeping about `head`
+    /// bytes at the start and `tail` at the end. Returns the bytes removed.
+    public mutating func compact(head: Int, tail: Int, marker: StaticString) -> Int {
+        let m = Bytes.view(marker)
+        guard head >= 0, tail >= 0, count > head + tail + m.count else { return 0 }
+        var a = head
+        while a < count && (a == 0 || storage[a - 1] != 10) { a += 1 }
+        var b = max(a, count - tail)
+        while b < count && (b == 0 || storage[b - 1] != 10) { b += 1 }
+        guard b - a > m.count, let p = storage.baseAddress else { return 0 }
+        (p + a + m.count).copyMemory(from: p + b, byteCount: count - b)
+        var i = 0
+        while i < m.count { storage[a + i] = m[i]; i += 1 }
+        let removed = b - a - m.count
+        count -= removed
+        truncated = false
+        return removed
+    }
+
     public var written: UnsafeRawBufferPointer {
         UnsafeRawBufferPointer(start: storage.baseAddress, count: count)
     }

@@ -57,6 +57,20 @@ public enum DeviceClass: UInt8, Equatable {
     case powerSupply
     case embeddedController
     case performanceController
+    // Added for complete laptop descriptions.
+    case imageSignalProcessor
+    case digitalSignalProcessor
+    case phy
+    case pmic
+    case sharedMemory
+    case hardwareLock
+    case remoteCall
+    case usbTypeC
+    case systemCache
+    case performanceMonitor
+    case led
+    case sensorHub
+    case busBridge
 
     public var label: StaticString {
         switch self {
@@ -109,6 +123,19 @@ public enum DeviceClass: UInt8, Equatable {
         case .powerSupply: return "power-supply"
         case .embeddedController: return "ec"
         case .performanceController: return "perf"
+        case .imageSignalProcessor: return "isp"
+        case .digitalSignalProcessor: return "dsp"
+        case .phy: return "phy"
+        case .pmic: return "pmic"
+        case .sharedMemory: return "shared-memory"
+        case .hardwareLock: return "hwlock"
+        case .remoteCall: return "rpc"
+        case .usbTypeC: return "usb-c"
+        case .systemCache: return "cache"
+        case .performanceMonitor: return "pmu"
+        case .led: return "led"
+        case .sensorHub: return "sensors"
+        case .busBridge: return "bridge"
         }
     }
 
@@ -265,6 +292,10 @@ public enum DeviceBus: UInt8, Equatable {
     case firmwareCall
     /// A resource handed over by boot firmware, such as a UEFI framebuffer.
     case bootFirmware
+    /// A channel to a coprocessor, such as GLINK or rpmsg.
+    case remoteChannel
+    /// A service inside a trusted execution environment.
+    case trustedService
 
     public var label: StaticString {
         switch self {
@@ -278,6 +309,8 @@ public enum DeviceBus: UInt8, Equatable {
         case .architectural: return "cpu"
         case .firmwareCall: return "fwcall"
         case .bootFirmware: return "boot"
+        case .remoteChannel: return "rpmsg"
+        case .trustedService: return "tee"
         }
     }
 }

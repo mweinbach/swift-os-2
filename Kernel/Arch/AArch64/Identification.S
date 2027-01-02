@@ -21,6 +21,7 @@ READ_REGISTER arch_id_isar1, id_aa64isar1_el1
 READ_REGISTER arch_id_isar2, S3_0_C0_C6_2
 READ_REGISTER arch_id_pfr0, id_aa64pfr0_el1
 READ_REGISTER arch_id_pfr1, id_aa64pfr1_el1
+READ_REGISTER arch_id_mmfr0, id_aa64mmfr0_el1
 READ_REGISTER arch_id_mmfr1, id_aa64mmfr1_el1
 
 /*
@@ -60,3 +61,24 @@ arch_read_rndr:
 
 SMCCC_CALL arch_smccc_hvc, hvc
 SMCCC_CALL arch_smccc_smc, smc
+
+/* x0 points at eight words that go in and come back as x0-x7. */
+.global arch_smc_frame
+.type arch_smc_frame, %function
+arch_smc_frame:
+    stp     x29, x30, [sp, #-32]!
+    mov     x29, sp
+    str     x0, [sp, #16]
+    mov     x9, x0
+    ldp     x0, x1, [x9]
+    ldp     x2, x3, [x9, #16]
+    ldp     x4, x5, [x9, #32]
+    ldp     x6, x7, [x9, #48]
+    smc     #0
+    ldr     x9, [sp, #16]
+    stp     x0, x1, [x9]
+    stp     x2, x3, [x9, #16]
+    stp     x4, x5, [x9, #32]
+    stp     x6, x7, [x9, #48]
+    ldp     x29, x30, [sp], #32
+    ret

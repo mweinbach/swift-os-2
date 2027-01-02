@@ -4,8 +4,9 @@ This is the starting point for running SwiftOS on Snapdragon X2 laptops such
 as the Lenovo Yoga Slim 7x Gen 11. The UEFI probe and the live Linux capture
 have run on one 83QR with an X2E-88-100 and BIOS TCCN35WW, and so has a
 bring-up path of the SwiftOS kernel that takes timer interrupts on all 18
-CPUs and runs one EL0 thread. The
-[kernel plan](snapdragon-x2-kernel-plan.md) lays out what the rest takes.
+CPUs, runs one EL0 thread, and starts drivers for most of the hardware. The
+[kernel plan](snapdragon-x2-kernel-plan.md) says how far each one got and
+what the rest takes.
 
 ## Target hardware
 
@@ -226,6 +227,7 @@ make bootloader-smoke link-smoke        # boot menu, slots, and USB link
 make inventory
 .build/swiftos-inventory /path/to/RUN001
 .build/swiftos-inventory board.dtb
+.build/swiftos-inventory --machine board.dtb   # or --order, --resources
 ```
 
 ## What the first capture showed
@@ -245,13 +247,16 @@ the gaps in the current kernel, and an ordered set of stages:
 1. A repeatable test loop through the [bootloader](bootloader-and-link.md#kernel-test-loop). Done.
 2. Handoff, relocation, and a framebuffer console. Done.
 3. Memory, interrupts, timers, and all 18 CPUs. Done.
-4. A device model that handles dependencies.
-5. Power, clocks, and pins.
-6. Keyboard and touch input.
-7. IOMMU and USB.
-8. Battery and USB-C through the SoCCP, which needs no extra firmware.
-9. CPU frequency and idle states.
-10. PCIe and read-only NVMe.
-11. Devices that need vendor firmware: DSPs, Wi-Fi, GPU, and audio.
+4. A device model that handles dependencies. Discovery is done.
+5. Power, clocks, and pins. Done.
+6. Keyboard and touch input. The devices start, and typing is unconfirmed.
+7. IOMMU and USB. Done.
+8. Battery and USB-C through the SoCCP, which needs no extra firmware. Done.
+9. CPU frequency and idle states. Only queries have run.
+10. PCIe and NVMe. Done.
+11. Devices that need vendor firmware: DSPs, Wi-Fi, GPU, and audio. Each one
+    starts.
 
-Until the NVMe stage, keep the internal drive untouched.
+SwiftOS can now be [installed on the internal drive](bootloader-and-link.md#installed-system),
+which erases it. Until then the kernel only reads that drive, and only when
+asked to.

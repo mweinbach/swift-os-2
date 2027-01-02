@@ -45,6 +45,7 @@ The same EFI application that captures hardware data shows a menu when
 | C | `capture` | Firmware capture, then live Linux capture |
 | L | `link` | Start the USB link without capturing |
 | P | `probe` | Firmware capture only |
+| D | `disk` | Hand over to the [installed system](#installed-system), when the drive forwards to one |
 | A, B | `a`, `b` | Start the payload in that slot |
 | F | `setup` | Open firmware setup, when firmware supports it |
 | R, S, X | `reboot`, `shutdown`, `exit` | Restart, power off, return to firmware |
@@ -55,9 +56,10 @@ The same EFI application that captures hardware data shows a menu when
 
 ## Payloads and slots
 
-Slots A and B are folders under `SWIFTOS/BOOT` on the USB drive. Nothing is
-written to internal disks. Each file is checked against the SHA-256 in
-`SLOT.CFG` before it starts. That catches corruption and does not prove who
+Slots A and B are folders under `SWIFTOS/BOOT` on the boot volume. Internal
+disks are written only by [`install`](#installed-system) and inside an
+installed system. Each file is checked against the SHA-256 in `SLOT.CFG`
+before it starts. That catches corruption and does not prove who
 built the image.
 
 | Image | How it starts |
@@ -122,7 +124,8 @@ python3 tools/swiftos_link.py result screen -o screen.png
 
 `make bringup-test BRINGUP_ARGS="--hold 0"` does the same. The USB drive must
 be first in the firmware boot order, and `default link` in the menu brings
-the link back soonest after a failure.
+the link back soonest after a failure. An [installed system](#installed-system)
+needs neither.
 
 `test` builds the kernel and the loader, starts the kernel once from the
 spare slot, waits for the link, prints the kernel log, and saves `kernel.log`
@@ -136,6 +139,7 @@ with `--hold 0`.
 | `--args TEXT` | More kernel options |
 | `--fault` | Raise an exception and expect a fault report |
 | `--dtb FILE`, `--initrd FILE` | Pass a device tree or initrd to the kernel |
+| `--cmd COMMAND` | Run a command on the kernel console before the kernel finishes. Repeatable, and needs `start=link` |
 | `--load ADDR` | Place the kernel at this 2 MiB aligned address |
 | `--limit SECONDS` | How long to wait for the link (default 420) |
 | `-o DIR` | Where to save the results |
@@ -184,11 +188,12 @@ record, the memory map, the device tree, and the buffers. The kernel starts
 with only that arena mapped.
 
 The bring-up path in `Kernel/BringUp/` then arms the watchdog, seeds entropy,
-maps free RAM, starts the GIC and timer, starts the other CPUs, and runs one
-EL0 thread. Interrupts need a GICv3 and a generic timer in the device tree.
-Before leaving, the kernel powers the other CPUs off and restores the GIC.
-If a CPU will not stop, it resets the machine. The rest of the kernel does
-not run on this path.
+maps free RAM, starts the GIC and timer, starts the other CPUs, discovers
+devices, starts any drivers named in `start=`, and runs one EL0 thread.
+Interrupts need a GICv3 and a generic timer in the device tree. Before
+leaving, the kernel powers the other CPUs off and restores the GIC. If a CPU
+will not stop, it resets the machine. The rest of the kernel does not run on
+this path.
 
 | Kernel option | Meaning |
 | --- | --- |
@@ -196,11 +201,342 @@ not run on this path.
 | `exit=auto\|link\|reset\|off` | Where to go. `auto` picks `link` when available, else `reset` |
 | `fault` | Raise an exception on purpose |
 | `id=TOKEN` | Echoed as `SWIFTOS:ID=` |
-| `stage=early\|memory\|irq\|smp\|user` | Last stage to run (default `user`). `early` skips the watchdog too |
+| `stage=early\|memory\|irq\|smp\|devices\|user` | Last stage to run (default `user`). `early` skips the watchdog too |
+| `devices` | Log every discovered device in startup order |
+| `probe=none\|read\|query\|bridge` | Hardware the device stage touches. `read` only looks at shared tables, sensors, and switches. `query` (default) also asks the CPU control firmware and the secure world, including read-only TPM commands. `bridge` additionally opens shared-memory bridges for the TPM, which the tested laptop does not need |
 | `watchdog=SECONDS\|off` | Seconds before the watchdog interrupt (default 10). The reset follows later, within the 32 second range |
 | `hang=bark\|bite` | Hang on purpose after the last stage |
 | `timer=phys\|virt` | Timer to use (default `phys`, falling back to `virt`) |
 | `cpus=N` | Start at most N CPUs |
+| `start=NAME,...\|all` | Drivers to start after discovery. See below |
+| `stay=SECONDS\|forever` | How long to keep those drivers running (default 0, or 20 with `link`). `forever` opens a prompt on the screen |
+| `epoch=SECONDS` | Time since 1970 for file timestamps. `test` adds it when `fs` starts |
+| `root=`, `control=`, `boot=`, `trial` | Added by the loader of an installed system |
+
+### Drivers
+
+Drivers start in this order, whatever order `start=` lists them in. Each
+brings up the clocks, rails, IOMMU, and coprocessor link it needs.
+
+| Name | What it does |
+| --- | --- |
+| `clocks` | Lists power domains firmware left on. Only when named |
+| `smmu` | Reads the state firmware left in each SMMU |
+| `battery` | Reads the battery and USB-C port state from the SoCCP |
+| `link` | Opens the kernel's own USB console |
+| `pmic` | Reads PMIC identities, the RTC, the power key, and thermal alarms |
+| `display` | Adopts the screen firmware lit |
+| `modeset` | Turns the screen off and sets it up again. Only when named |
+| `input` | Starts the keyboard, touchpad, and touchscreen |
+| `ec` | Reads temperatures and fan speed from the embedded controller |
+| `disk` | Opens the internal disk of an installed system. Starts by itself there, along with `fs` |
+| `pcie` | Enumerates PCIe. On the Yoga it trains only the Wi-Fi link |
+| `usb` | Enumerates USB devices and lists files on a FAT32 drive, read-only |
+| `fs` | Starts `usb` too, mounts file systems, and tests the writable ones. `input` and `ec` then start after it |
+| `wifi` | Boots the radio, scans, and joins the network named in `swiftos/wifi` or `/data/wifi` |
+| `gpu` | Boots the engine, runs a self-test and the [Vulkan checks](vulkan.md), and keeps it available. Also starts `display` |
+| `bt` | Boots the radio and scans |
+| `camera` | Captures frames from the camera block's test pattern generator |
+| `audio` | Boots the ADSP, measures the microphones, and plays a 1 kHz tone while listening for it |
+| `npu` | Boots the CDSP and runs a self-test |
+
+Extra names in the same list change how drivers behave:
+
+| Name | Effect |
+| --- | --- |
+| `trace` | Send the log over `link` while drivers start |
+| `link0`, `link1`, `link2` | Choose the console port |
+| `flip`, `dim` | With `display`, swap framebuffers or halve the backlight briefly |
+| `nvme` | With `pcie`, train the internal drive's link and read it |
+| `usb2`, `usbflip` | Keep USB hosts at USB 2, or reverse the USB 3 orientation |
+| `fsro` | With `fs`, keep `/data` read-only |
+| `pair`, `slowbt` | Pair with the strongest Bluetooth input device found, or use 115200 baud |
+| `sensor`, `sensorbars` | With `camera`, also capture from the image sensor, optionally with its test pattern |
+| `camlite`, `camhold` | Use a lite capture path, or hold one buffer address |
+| `gpushared`, `gpunopriv`, `noacd` | Share one GPU address space, drop privilege checks, or skip adaptive clocking |
+| `demo`, `novulkan` | With `gpu`, play the Vulkan demo at startup, or skip Vulkan |
+| `npucpu`, `builtinshell`, `reffw` | Run the neural test on the CPU only, allow the DSP's built-in shell, or use reference DSP firmware |
+| `dspmaps` | With `trace`, log every DSP memory mapping |
+| `allclocks`, `noclocks`, `noread`, `bypass` | List every running clock, leave clocks and rails as firmware set them, skip RPMh read-back, or bypass the IOMMU |
+
+Drivers that change hardware in ways the next kernel should not inherit make
+the kernel log `SWIFTOS:RESET_NEEDED`. `test` then restarts the machine
+through firmware before it returns.
+
+A fault or watchdog bark while drivers are active leaves them running. The
+kernel offers its log on the console for up to 30 seconds and then resets
+the machine, provided the host collected the log or a driver had already
+asked for a reset. Otherwise it still hands the log to the live system. An
+earlier build always did that, and on the Yoga a fault with the ADSP running
+left the machine unresponsive. A deliberate panic in the same situation now
+brings the link back through firmware.
+
+### Kernel console
+
+`start=link` turns one USB-C port into a CDC serial device named
+`SwiftOS Link`, which appears as `/dev/cu.usbmodemSWKERN*` on macOS. The
+kernel picks a port where a computer is attached and prefers one without
+power delivery, since a charger looks similar. The link runs at USB 2 speed.
+
+`test` reads the log from this console and tells the kernel to finish. With
+`trace`, the log arrives while drivers start, so it survives a reset that
+would otherwise lose it. The copy is saved as `console.log`, and `test`
+fails when a trace ends before every driver has started.
+`python3 tools/swiftos_link.py console [COMMAND]` talks to the console
+directly. Commands are `hello`, `log`, `follow`, `status`, `done`, `reset`,
+and `off`, plus `gpu`, `net`, `ping ADDR`, and `dns NAME` once Wi-Fi has joined,
+and the file commands below. Replies start with a line `SWK1 LENGTH`. A
+command sent as `+LENGTH COMMAND` is followed by that many raw bytes, up to
+1 MiB.
+
+`test --cmd COMMAND` runs commands in order after every driver has started.
+The transcript goes to `commands.log`, and a failed command fails the run.
+Without `stay=`, the kernel then waits up to ten minutes.
+
+Starting the next kernel still goes through the live Linux system.
+
+### Firmware archive
+
+Vendor firmware reaches the kernel as a ustar archive passed with `--initrd`.
+Names follow the layout of `/lib/firmware`.
+
+```sh
+tools/hexagon/build.sh
+python3 tools/pack_firmware.py -o fw.tar --root /path/to/firmware \
+    ath12k/WCN7850/hw2.0 qca qcom/gen80100_gmu.bin qcom/gen80100_sqe.fw \
+    qcom/gen80100_aqe.fw qcom/glymur \
+    --add qcom/glymur/cdsp/libswiftos_neural_skel.so=.build/hexagon/libswiftos_neural_skel.so
+python3 tools/swiftos_link.py test --initrd fw.tar --args 'start=link,wifi,npu stay=5'
+```
+
+The NPU also needs `qcom/glymur/cdsp/fastrpc_shell_unsigned_3`. To join a
+Wi-Fi network, add a file named `swiftos/wifi` with the SSID on the first
+line and the passphrase on the second. The kernel then takes a DHCP lease,
+pings the router, resolves `example.com`, and pings `1.1.1.1`. It answers
+pings while it keeps running. The archive holds that passphrase in plain
+text, and `test` leaves a copy of the archive in the drive's boot slot.
+
+### Files
+
+`start=fs` mounts these volumes:
+
+| Path | Contents | Access |
+| --- | --- | --- |
+| `/boot` | The firmware archive | Read-only |
+| `/tmp` | 32 MiB of memory, emptied at each boot | Read-write |
+| `/usb` | The first FAT volume on a USB drive | Read-only |
+| `/data` | The FAT volume inside `SWIFTOS/DATA.IMG` on that drive, or the data partition of an installed system | Read-write |
+| `/system` | The EFI system partition of an installed system | Read-only |
+
+The kernel never changes the drive's own allocation table or directories.
+Create the container once on the host and copy it to the drive:
+
+```sh
+python3 tools/make_volume.py DATA.IMG --size 256M --from ./seed
+python3 tools/swiftos_link.py upload DATA.IMG
+python3 tools/swiftos_link.py sh 'mv /mnt/drive/SWIFTOS/FILES/DATA.IMG /mnt/drive/SWIFTOS/ && sync'
+python3 tools/swiftos_link.py test --args 'start=link,fs' \
+    --cmd 'store /data/hello.txt hello from the Mac' --cmd 'ls /data'
+```
+
+Before writing, the kernel checks that the container's cluster chain matches
+its size, that both copies of the table agree on it, and that no other file
+on the drive uses those clusters. If that last check cannot cover the whole
+drive, or the inner volume was not cleanly closed, `/data` mounts read-only.
+Repair such a container on the host with `fsck_msdos` or `fsck.fat`. A stale
+dirty mark on the drive itself is logged and otherwise ignored.
+
+Each boot runs a self-test in a scratch directory on `/tmp` and `/data`,
+increments `/data/boots`, and saves its log as `/data/boot.log` on the way
+out. Drivers look for firmware in the archive, then `/data/firmware`, then
+`/usb/SWIFTOS/FIRMWARE`, with the same layout as the archive. `/data/wifi`
+takes the place of `swiftos/wifi`. A file named `swiftos/fs` in the archive
+holds file commands to run at boot, one per line.
+
+On the console, `ls`, `cd`, `pwd`, `stat`, `cat`, `sum` (SHA-256), `df`,
+`mkdir`, `rm`, `mv`, `truncate`, and `sync` work as expected. `upload LOCAL
+REMOTE` and `download REMOTE LOCAL` copy files in chunks and compare hashes,
+and `store REMOTE TEXT` writes one line. Programs can send `fsx COMMAND` to
+get an `ok LENGTH` line ahead of each successful reply. The raw commands are
+listed in `Modules/DriverCore/Classes/VolumeConsole.swift`.
+
+## Installed system
+
+`install` puts SwiftOS on the target's internal NVMe disk, so the USB drive
+is needed only once. **Installing erases everything on that disk.**
+
+```sh
+python3 tools/swiftos_link.py install                    # show the plan only
+python3 tools/swiftos_link.py install --erase SERIAL     # erase and install
+python3 tools/swiftos_link.py update                     # build, try, keep
+python3 tools/swiftos_link.py system                     # what is running
+python3 tools/swiftos_link.py data put notes.txt         # copy into /data
+```
+
+Start from the link on a USB drive prepared with `--live`. Without `--erase`
+the command prints the current and proposed layouts and changes nothing on
+the internal disk.
+
+### Layout
+
+| Partition | Size | Contents |
+| --- | --- | --- |
+| EFI system | Kept, or 512 MiB | Loader, both kernel slots, the live system, and the link key |
+| SwiftOS control | 4 MiB | Two copies of the boot health record |
+| SwiftOS data | 32 GiB (`--data-size`) | FAT32 volume mounted at `/data` |
+| SwiftOS reserve | The rest | Left empty for later use |
+
+An existing EFI system partition keeps its position, size, and identity, and
+its FAT32 volume when that looks sound. Its files are replaced. The loader
+goes to `EFI/BOOT/BOOTAA64.EFI` and to `EFI/Microsoft/Boot/bootmgfw.efi`, so
+a firmware boot entry left by Windows still finds it. No firmware settings
+or boot entries are changed. Secure Boot has to be off.
+
+The installer accepts NVMe disks with 512-byte sectors and a standard GPT,
+or a blank disk. It refuses a damaged or unusual table, a hybrid MBR, more
+than one EFI system partition or one under 200 MiB, unknown partitions
+marked as required by the platform, a battery below 30% without a charger,
+and a disk that already holds SwiftOS unless `--reinstall` is given.
+
+### What installing does
+
+1. Saves the partition table and each unencrypted partition up to 4 GiB in
+   `~/.local/share/swiftos/backups/`, and compares each copy with a hash
+   computed on the target. Encrypted and larger partitions are skipped.
+   `--backup DIR` and `--no-backup` change this.
+2. Sends the whole installation to the live system, which checks the disk's
+   serial number, the partition table it was planned against, and every
+   file before the first write. The writes then finish without the host.
+3. Writes the backup GPT first, then the primary, formats the new
+   partitions, and copies the files. Everything is read back and compared.
+4. Sets the USB drive to hand over to the installed loader, restarts into
+   the installed link, and tries slot A as `update` does.
+
+Files in the drive's `SWIFTOS/DATA.IMG` are carried into `/data` unless
+`--no-carry` is given. `--from DIR` adds files and `--firmware DIR` fills
+`/data/firmware`. `--no-start` stops once the disk is written. If the write
+is interrupted, boot from the USB drive and run `install` again with
+`--reinstall`.
+
+While the USB drive stays plugged in, its menu hands over to the installed
+system after two seconds. Press L there to use the drive's own link, where
+`disk forward off` restores the drive's earlier menu. Keep the drive as a
+way back in.
+
+### Updating
+
+`update` builds the kernel and loader, restarts a running kernel into the
+link, writes the spare slot, and starts it once. The slot is confirmed only
+when the kernel mounted `/data` read-write, passed its self-test, recorded a
+healthy start, finished starting every driver, and answered on its USB
+console. The confirmed kernel is then started. Otherwise the previous slot
+stays confirmed and the machine waits in the link. A driver other than the
+disk that fails to start is reported and does not fail the trial.
+
+| Option | Meaning |
+| --- | --- |
+| `--args TEXT` | Kernel options. `update` reuses the current ones, and `install` uses `start=link,input,ec,wifi stay=forever` |
+| `--cmd COMMAND` | Console command that must succeed during the trial. Repeatable |
+| `--dtb FILE`, `--initrd FILE` | Pass a device tree or initrd. `update` keeps the current tree |
+| `--no-confirm` | Try the kernel and leave it unconfirmed |
+| `--stay-in-link` | Confirm without starting the kernel |
+| `--no-console` | Judge from the saved log when the kernel has no USB console |
+| `--no-build`, `--keep-loader`, `--limit`, `-o` | As for `test` |
+
+Logs and a screenshot go to `.build/runs/`. A new loader replaces its two
+copies one at a time, so one intact copy remains. `test` works as before and
+also leaves a running kernel by itself. On an installed system the test
+kernel mounts `/data` too, and the spare slot is overwritten.
+
+### Everyday use
+
+| Command | Action |
+| --- | --- |
+| `system` | State of the running kernel, or of the slots from the link |
+| `system start`, `system link` | Move between the kernel and the link |
+| `system restart`, `system off`, `system log` | Restart, power off, show the kernel log |
+| `data ls [PATH]`, `data df` | List `/data` or show free space |
+| `data get PATH [LOCAL]`, `data put LOCAL [PATH]` | Copy a file, or send a whole directory |
+| `data mkdir PATH`, `data rm PATH`, `data mv FROM TO` | Change files |
+
+`data` goes through the running kernel when its console is present and
+through the link otherwise. Paths are relative to `/data`. With `--host`,
+`--serial`, or `SWIFTOS_LINK` set, these commands and `test` ignore any
+kernel console attached to this computer, since it may belong to another
+machine.
+
+With `stay=forever` the kernel keeps running and shows a prompt on the
+built-in screen. `help` lists its commands: `info`, `disk`, `battery`,
+`date`, `log`, `gpu`, the network and file commands, `clear`, `reboot`, `poweroff`,
+and `link`. The USB console takes `info`, `disk`, `battery`, `date`, `gpu`, and
+`link` as well, plus `screen [gpu] FILE.png` and `type TEXT`, which enters a line
+at the local prompt. There, `done` and `link` both restart into the link.
+If no computer was attached at boot, the kernel opens the console when one
+is plugged in.
+
+The clock comes from the host at each `update` or `system start` and is
+carried across restarts by the hardware counter. `date` sets it by hand.
+
+### Boot guard
+
+Before each start the loader arms `SWIFTOS/BOOT/GUARD.CFG` and appends
+`root=GUID control=GUID boot=N` to the command line. The kernel answers in
+the control partition with `up`, `link`, or `failed` for that number. On the
+next boot, a missing or failed answer starts the link. A kernel that hangs
+therefore leads to the link after one forced restart, and the boot after
+that tries the kernel again. A fault after a healthy start is recorded as
+failed when the kernel still can.
+
+An unconfirmed slot also gets `trial` and always returns to the link. The
+kernel ends the trial itself after 30 seconds without a USB host, 90 seconds
+without a command, or five minutes of silence after one. A trial that fails
+before `/data` is mounted leaves no log. `test` is the better place to
+debug such a kernel.
+
+### Write protection
+
+The loader only reads raw blocks. The kernel opens the disk read-only and
+checks both copies of the GPT and the types and identities of the
+partitions. Only then does it allow writes, and only inside the data and
+control partitions. `/system` is read-only, so a kernel cannot damage its
+own loader or slots. The live system keeps the other partitions locked and
+opens the data or control partition only for the length of one command.
+`capture` and `fastboot` are off there, and the ten newest link logs are
+kept.
+
+After a power cut, `/data` mounts read-write if its two allocation tables
+agree. Otherwise the kernel gives up and the link starts. FAT has no
+journal, so files written just before may be lost.
+
+### Limits
+
+The kernel's USB console has no authentication. Anyone who can attach a
+computer to the running system can read and change `/data`, including the
+Wi-Fi passphrase stored there in plain text. The link key sits on the
+system partition, where anyone with the machine can read it. `/data` is
+FAT32, with no owners or permissions and a 4 GiB limit per file. The kernel
+finds internal storage only on the Yoga Slim 7x (83QR) and in QEMU.
+
+### What has run on hardware
+
+On the same Yoga, `install` replaced Windows on the 1 TB SanDisk SN5100S
+and confirmed slot A. The installed kernel started with the USB console,
+disk, files, input, embedded controller, and Wi-Fi, taking firmware and
+credentials from `/data`. A 3 MB file survived restarts and read back the
+same through the kernel and through the link, and `fsck_msdos` found `/data`
+clean. A restart took about 25 seconds. `test` left the running kernel and
+returned in about 90 seconds. An `update` with a kernel that faulted on
+purpose was rejected and left slot A confirmed, and a following good
+`update` confirmed slot B.
+
+In those runs the USB drive was still attached and handed over to the
+installed loader. With the drive removed, the firmware started the internal
+disk by itself: `system restart` brought the kernel back healthy in about
+25 seconds, `system link` reached the installed link, which saw no other
+disk, and `system start` returned to the kernel. Those were warm restarts.
+Replacing an installed loader has been seen only in QEMU. Typing on the
+built-in keyboard at the prompt, plugging in the console cable after boot,
+and recovery from a power cut are unconfirmed.
 
 ## USB-C link
 
@@ -362,7 +698,7 @@ the clock controller at `0x1fd5000` reset the machine at once.
 ## Tests
 
 ```sh
-make boot-core-host-test bringup-host-test capture-tool-test
-make bootloader-smoke bringup-smoke
-make link-smoke        # needs the downloaded kernel
+make boot-core-host-test bringup-host-test install-host-test capture-tool-test
+make bootloader-smoke bringup-smoke install-smoke
+make link-smoke installer-smoke   # need the downloaded kernel
 ```

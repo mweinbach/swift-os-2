@@ -161,6 +161,10 @@ struct BringUpGIC<Registers: RegisterAccess> {
         if let l = GICSharedLine(id) { d.write32(l.bit, l.pend); d.barrier() }
     }
 
+    mutating func unmask(_ id: UInt32) {
+        if let l = GICSharedLine(id) { d.write32(l.bit, l.enable); d.barrier() }
+    }
+
     mutating func mask(_ id: UInt32) {
         if let l = GICSharedLine(id) { d.write32(l.bit, l.disable); _ = settle() }
     }

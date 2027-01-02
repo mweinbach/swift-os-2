@@ -275,6 +275,8 @@ func openVolumeRoot(_ system: EFISystem, _ device: EFIHandle) -> UInt64? {
 struct EFIVolume {
     let root: UInt64
 
+    init(root: UInt64) { self.root = root }
+
     init?(system: EFISystem) {
         guard let root = openVolumeRoot(system, system.bootDevice) else { return nil }
         self.root = root
