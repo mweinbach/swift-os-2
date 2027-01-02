@@ -146,7 +146,11 @@ system library and syscall ABI.
 
 See [Architecture](docs/architecture.md), [Renderer foundation](docs/renderer.md),
 [Files and input](docs/files-and-input.md),
-[Filesystems, partitions, and durability](docs/filesystems.md), and
+[Filesystems, partitions, and durability](docs/filesystems.md),
+[Driver core](docs/driver-core.md), [Vulkan on Adreno](docs/vulkan.md),
+[Snapdragon X2 bring-up](docs/snapdragon-x2.md),
+[Snapdragon X2 kernel plan](docs/snapdragon-x2-kernel-plan.md),
+[Bootloader and USB-C link](docs/bootloader-and-link.md), and
 [Hardware roadmap](docs/hardware-roadmap.md) for the contracts behind those
 milestones. [Current status](docs/current-status.md) separates working guest
 code from the next kernel frontiers.
@@ -156,7 +160,8 @@ code from the next kernel frontiers.
 - Swift 6.2 or newer with the bare-metal `aarch64-none-none-elf` Embedded Swift
   standard library; Xcode's selected Swift compiler may not include this target
 - LLVM tools (`clang`, `ld.lld`, and `llvm-objcopy`)
-- `qemu-system-aarch64`
+- `qemu-system-aarch64` with its AArch64 EDK2 firmware (override with
+  `UEFI_FIRMWARE=...`)
 - Python 3 for smoke tests
 
 The build is deliberately dependency-light and does not fetch an SDK or reuse a
@@ -173,6 +178,7 @@ make build
 make inspect
 make smoke
 make monitor-smoke
+make driver-core-smoke
 make frame-smoke
 make animation-smoke
 make virtio-gpu-smoke
@@ -185,8 +191,39 @@ make virtio-input-smoke
 make virtio-block-swiftfs-smoke
 make smp-el0-smoke
 make cpu-config-smoke
+make uefi-smoke
+make bootloader-smoke
+make bringup-smoke
+make install-smoke
+make capture-drive                      # USB drive that captures hardware data
+make capture-drive CAPTURE_ARGS=--live  # adds live Linux capture in the same boot
+make capture-collect                    # fetch and decode the results
+python3 tools/swiftos_link.py info      # reach that machine over USB-C
+python3 tools/swiftos_link.py test      # run the bring-up kernel there
+python3 tools/swiftos_link.py install   # show what installing to its disk would do
+python3 tools/swiftos_link.py update    # replace the installed kernel
 make test
 ```
+
+### Faster iteration
+
+```sh
+make dev-build                          # incremental, modular kernel build
+make PROFILE=dev smoke                  # run any QEMU target on that build
+make host-test                          # all host tests, parallel and cached
+make host-test HOST_TEST_ARGS=network   # one subsystem or a name fragment
+make host-test-changed                  # only tests touching uncommitted edits
+make host-test HOST_TEST_ARGS=--list    # show groups and test names
+```
+
+`make host-test` reuses compiled tests and passing results while their
+compiler, flags, and sources are unchanged. Pass `--rerun` to rerun without
+rebuilding or `--force` to rebuild. `make host-test-serial` runs the original
+sequential recipes.
+
+`make dev-build` splits the kernel into cached modules defined in
+`tools/build_kernel_dev.py` and writes `.build/swiftos-dev.bin`. Use the
+default build for releases; the Raspberry Pi image always uses it.
 
 `make run` boots four CPUs by default and follows the verified SMP/EL0 path after
 publishing the QEMU ramfb display. Before CPU0 publishes the shared EL0 scheduler,

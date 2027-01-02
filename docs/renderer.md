@@ -4,7 +4,8 @@ SwiftOS rendering is guest-owned Swift code. It does not call SwiftUI, Metal,
 CoreGraphics, a host window server, or a Linux graphics stack. The production
 QEMU driver lowers the shared retained scene and backend-neutral GPU command
 contract to VirGL. A future native Raspberry Pi driver must lower that same
-contract to V3D/HVS without changing UI policy.
+contract to V3D/HVS without changing UI policy. The Snapdragon X2 has a
+separate [Vulkan-style driver](vulkan.md) on the bring-up path.
 
 ## Production invariant
 

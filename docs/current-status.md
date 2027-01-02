@@ -135,6 +135,54 @@ unless a guest implementation and a repeatable test sit behind it.
   navigation/type-ahead, and deterministic animation invalidation. A
   synchronous canonical-event dispatcher keeps transport decoding separate
   from this UI policy.
+- A shared device registry and driver manager that binds VirtIO storage,
+  network, input, and entropy devices, with a `DEVICES` monitor command. See
+  [Driver core](driver-core.md).
+- Entropy from FEAT_RNG and VirtIO RNG seeding a ChaCha20 generator.
+- A UEFI hardware probe that boots under EDK2 at EL1 and EL2 and saves a
+  hardware capture with ACPI tables and can hand off to a minimal Linux
+  system for live state, plus host tools that prepare the USB drive and
+  decode pins, bus wiring, and a survey of the whole SoC. See
+  [Snapdragon X2 bring-up](snapdragon-x2.md) and the
+  [kernel plan](snapdragon-x2-kernel-plan.md) drawn from that survey.
+- A relocatable bring-up path for the kernel, started by the SwiftOS
+  bootloader. It drops to EL1, reads the handoff record and device tree,
+  draws on the firmware framebuffer, and passes its log back to the USB link.
+  It also manages RAM from the UEFI map, drives a GICv3 with extended SPIs,
+  takes timer interrupts on every CPU, seeds entropy, runs one EL0 thread,
+  and uses a Qualcomm watchdog to recover from hangs. Its device stage builds
+  a description of the machine, reads temperatures, switches, and shared
+  firmware tables, queries CPU frequency levels, and sends read-only commands
+  to the firmware TPM. With `start=` it also runs polled drivers. All of that
+  has run on one Lenovo Yoga Slim 7x with 18 CPUs. The scheduler and the rest
+  of the kernel do not run on that path yet.
+- Drivers for clocks, power, SPMI, SMMUv2 and SMMUv3, PCIe, NVMe, USB host
+  and device, display, input, battery, coprocessors, GPU, NPU, camera, audio,
+  Wi-Fi, and Bluetooth. On that same laptop they served a USB console, listed
+  files on a USB drive, read the battery, trained the Wi-Fi and NVMe PCIe
+  links, read and wrote the NVMe drive, set a
+  display mode, booted both DSPs, ran a GPU self-test and a small neural
+  graph, captured camera frames, played and heard a tone, scanned for Wi-Fi
+  and Bluetooth, joined a WPA3 network, and reached the internet over it
+  with DHCP, DNS, and ICMP. WPA2 joins, Bluetooth pairing, and keypresses
+  are host-tested only. See
+  [Driver core](driver-core.md#evidence).
+- A Vulkan-style GPU driver for the Adreno X2-85 with its own SPIR-V
+  compiler, transfers, render passes, compute, and a swapchain. On the same
+  laptop its checks passed and a demo with scrolling text ran at 60 frames
+  per second. It covers a subset of Vulkan and serves only the bring-up
+  kernel. See [Vulkan](vulkan.md).
+- A file system layer on the bring-up path. On the same laptop it browsed the
+  USB drive read-only and kept files across boots in a FAT32 container on
+  that drive. It is separate from the main kernel's VFS. See
+  [Files](bootloader-and-link.md#files).
+- An installer that replaces the contents of an internal NVMe disk with
+  SwiftOS, two kernel slots, and a persistent `/data` partition. New kernels
+  arrive over USB, start once on trial, and are kept only if they come up
+  healthy. A failed start leads back to the USB link. This was installed and
+  updated on the same laptop, which then restarted into both the kernel and
+  the link with the USB drive removed.
+  See [Installed system](bootloader-and-link.md#installed-system).
 
 The QEMU SMP path keeps two proofs distinct. First, every managed secondary
 performs affinity-pinned, timer-gated Swift kernel computation; this remains a
@@ -268,7 +316,8 @@ claimed, and the installed local QEMU cannot exercise the GL-backed branch.
 
 `make test` requires all of the following:
 
-1. a freestanding source-boundary audit for `Kernel/` and `Userland/`;
+1. a freestanding source-boundary audit for `Kernel/`, `Userland/`, `Modules/`,
+   and `Boot/`;
 2. host tests for FDT parsing, monitor parsing, run-queue behavior, exception
    layout, unclassified and classified memory allocation, final-table
    integration, boot-driver resource planning, simple-framebuffer safety,
@@ -324,6 +373,13 @@ capability makes the underlying probe exit 77, which `make` reports as a failed
 target. The installed macOS QEMU lacks the device, so this gate is deliberately
 outside `make test` and currently reports unavailable rather than manufacturing
 accelerated evidence.
+
+`make test` also runs the driver core, firmware, and boot core module tests,
+`driver-core-smoke`, `capture-tool-test`, `uefi-smoke`, `bootloader-smoke`,
+and `bringup-smoke`. The [bootloader and USB-C link](bootloader-and-link.md)
+have started a capture, carried link traffic, and run unattended kernel tests
+on one Lenovo Yoga Slim 7x, where the link falls back to USB 2 when a USB 3
+connection keeps resetting.
 
 The visual artifacts include `.build/swiftos-frame.ppm`, the low/peak
 `.build/swiftos-animation*.ppm` pair, and `.build/swiftos-virtio-gpu.ppm`. They
@@ -496,7 +552,9 @@ reported `PI_SIMPLE_FB_MISSING`, so no HDMI/display claim follows.
   process-credential permissions, dynamic mounts, a general system library,
   or broader user-data recovery tooling;
 - SMP/IRQ-driven VirtIO input service, RP1 PCIe/xHCI and USB-host HID input,
-  entropy, and additional network drivers;
+  physical entropy sources, and additional network drivers;
+- a UEFI handoff into the main kernel, connections between that kernel and
+  the bring-up drivers, a GPU-drawn terminal, and CPU frequency scaling;
 - IPv6, IPv4 fragment reassembly, multicast subscription, general
   socket/syscall interfaces, encrypted transports, and general userspace
   network services;
@@ -565,7 +623,7 @@ layout/shaping, dynamic atlas management, and batched glyph runs. The Pi backend
 independently needs native V3D VII command submission and address translation
 plus HVS, vblank, HDMI, HPD/DDC/EDID, clock, PHY, and GPU font paths behind the
 same contracts; simplefb remains only a bring-up diagnostic. Pi USB-host input,
-richer filesystem policy, entropy, and broader networking remain parallel work.
+richer filesystem policy, Pi entropy, and broader networking remain parallel work.
 The bounded secondary-work proof must grow into dynamically admitted and
 preemptible kernel work. The fixed shared-address-space EL0 pool still needs
 independent processes, process migration, dynamic admission, and load balancing.

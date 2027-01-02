@@ -7,6 +7,7 @@ enum MonitorCommand: UInt8, Equatable {
     case about
     case uptime
     case dns
+    case devices
     case unknown
 
     static func parse(_ bytes: UnsafeBufferPointer<UInt8>) -> MonitorCommand {
@@ -17,6 +18,7 @@ enum MonitorCommand: UInt8, Equatable {
         if equals(bytes, "CLEAR") { return .clear }
         if equals(bytes, "ABOUT") { return .about }
         if equals(bytes, "UPTIME") { return .uptime }
+        if equals(bytes, "DEVICES") { return .devices }
         if dnsHostnameRange(bytes) != nil { return .dns }
         return .unknown
     }

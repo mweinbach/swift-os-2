@@ -941,7 +941,7 @@ enum KernelEL0Runtime {
 @_cdecl("swiftos_kernel_el0_timer_hook")
 func swiftOSKernelEL0TimerHook(_ rawFrame: UnsafeMutableRawPointer) {
     KernelEL0Runtime.handleTimerInterrupt(rawFrame)
-    swiftOSServiceQEMUVirtIONetwork()
+    KernelDriverRuntime.runInterruptServices()
 }
 
 @_cdecl("swiftos_kernel_el0_synchronous_hook")

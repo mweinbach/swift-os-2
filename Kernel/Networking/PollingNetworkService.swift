@@ -147,6 +147,27 @@ struct PollingNetworkService<Link: NetworkLink> {
         )
     }
 
+    mutating func sendEcho(
+        destinationAddress: IPv4Address,
+        identifier: UInt16,
+        sequenceNumber: UInt16,
+        payload: UnsafeRawBufferPointer,
+        nowTicks: UInt64
+    ) -> IPv4UDPSendResult {
+        guard let transmit = scratch(at: transmitScratchAddress) else {
+            return .transmitScratchTooSmall(required: scratchByteCount)
+        }
+        return stack.sendEcho(
+            link: &link,
+            destinationAddress: destinationAddress,
+            identifier: identifier,
+            sequenceNumber: sequenceNumber,
+            payload: payload,
+            nowTicks: nowTicks,
+            transmitScratch: transmit
+        )
+    }
+
     private func scratch(
         at address: UInt64
     ) -> UnsafeMutableRawBufferPointer? {

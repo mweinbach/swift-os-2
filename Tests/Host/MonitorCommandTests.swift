@@ -8,6 +8,7 @@ struct MonitorCommandTests {
         expect(parse("clear") == .clear, "clear")
         expect(parse("about") == .about, "about")
         expect(parse("uptime") == .uptime, "uptime")
+        expect(parse("devices") == .devices, "devices")
         expect(parse("DNS swiftos.test") == .dns, "uppercase DNS command")
         expect(parse("dNs SwIfToS.TeSt.") == .dns,
                "case-insensitive DNS command preserved hostname bytes")
@@ -24,7 +25,7 @@ struct MonitorCommandTests {
         expectDNSArgument("dNs   SwIfToS.TeSt.", "SwIfToS.TeSt.")
         expect(parse("help ") == .unknown, "trailing bytes")
         expect(parse("nope") == .unknown, "unknown")
-        print("monitor command host tests: 18 passed")
+        print("monitor command host tests: 19 passed")
     }
 
     private static func parse(_ command: String) -> MonitorCommand {
